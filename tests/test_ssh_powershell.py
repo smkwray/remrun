@@ -978,25 +978,6 @@ def test_workers_running_no_patterns_is_false(monkeypatch):
 
 # --- filesystem ---------------------------------------------------------------
 
-def test_push_streams_base64_and_sets_mtime(monkeypatch, tmp_path: Path):
-    t = SSHPowerShellTransport(device())
-    t._address = "winbox"
-    f = tmp_path / "f.bin"
-    f.write_bytes(b"\x00\x01hello")
-    rec = Recorder(lambda a, i: cp(0))
-    monkeypatch.setattr(t, "_run", rec)
-    t.push_file(f, "C:\\proj\\sub\\f.bin")
-    assert rec.calls[-1]["input"] == base64.b64encode(b"\x00\x01hello")
-    script = decoded(rec.commands[-1])
-    assert "$p = 'C:\\proj\\sub\\f.bin'" in script
-    assert "FromBase64String" in script
-    assert "SetLastWriteTimeUtc" in script
-    assert "[IO.File]::Replace($tmp,$p,$backup,$true)" in script
-    assert "$null" not in script
-    assert ".remrun-backup-" in script
-    assert "Remove-Item -LiteralPath $backup" in script
-
-
 def test_materialize_input_uses_raw_stream_not_base64(monkeypatch):
     t = SSHPowerShellTransport(device())
     t._address = "winbox"
@@ -1045,7 +1026,7 @@ def test_fetch_output_streams_raw_bytes_not_base64(monkeypatch, tmp_path):
 
     script = decoded(seen["command"])
     assert destination.read_bytes() == payload and seen["address"] == "winbox"
-    assert "copyfileobj" in script and "ReadAllBytes" not in script
+    assert "CopyTo([Console]::OpenStandardOutput()" in script and "ReadAllBytes" not in script
     assert "ToBase64String" not in script
     assert receipt["route"] == "stream" and receipt["sha256"] == "sha256:" + digest
 
@@ -1093,19 +1074,6 @@ def test_push_files_streams_tar_archive(monkeypatch, tmp_path: Path):
         assert sorted(tf.getnames()) == ["a.txt", "sub/b.txt"]
 
 
-def test_pull_decodes_base64_and_sets_mtime(monkeypatch, tmp_path: Path):
-    t = SSHPowerShellTransport(device())
-    t._address = "winbox"
-    data = b"\x00\x01result-bytes"
-    ns = 1700000000000000000
-    stdout = (f"{ns}\r\n".encode() + base64.b64encode(data) + b"\r\n")
-    monkeypatch.setattr(t, "_run", Recorder(lambda a, i: cp(0, stdout)))
-    out = tmp_path / "local" / "f.bin"
-    t.pull_file("C:\\proj\\f.bin", out)
-    assert out.read_bytes() == data
-    assert abs(out.stat().st_mtime_ns - ns) < 1_000_000
-
-
 @pytest.mark.parametrize("code", [0, 1, 130])
 def test_short_control_preserves_native_exit_through_ssh(monkeypatch, code):
     t = SSHPowerShellTransport(device())
@@ -1143,28 +1111,23 @@ def test_large_control_argv_uses_stdin_without_losing_helper_exit(monkeypatch):
     assert result.stderr == ""
 
 
-def test_pull_empty_file(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize("data, ns", [(b"", 1700000000000000000), (b"x", -11644473600000000000)])
+def test_pull_handles_empty_file_and_early_windows_timestamp(monkeypatch, tmp_path, data, ns):
     t = SSHPowerShellTransport(device())
     t._address = "winbox"
-    # base64 of empty bytes is empty -> only the mtime line comes back.
-    stdout = b"1700000000000000000\r\n\r\n"
-    monkeypatch.setattr(t, "_run", Recorder(lambda a, i: cp(0, stdout)))
-    out = tmp_path / "e.bin"
-    t.pull_file("C:\\proj\\e.bin", out)
-    assert out.read_bytes() == b""
+    metadata = f"{ns} -1 {hashlib.sha256(data).hexdigest()}".encode()
+    monkeypatch.setattr(t, "_run", Recorder(lambda *_: cp(0, metadata)))
 
+    def download(_address, _command, temp):
+        temp.write_bytes(data)
+        return cp(0)
 
-def test_pull_does_not_narrow_windows_timestamp_to_int64(monkeypatch, tmp_path: Path):
-    t = SSHPowerShellTransport(device())
-    t._address = "winbox"
-    rec = Recorder(lambda _a, _i: cp(0, b"-11644473600000000000\r\neA==\r\n"))
-    monkeypatch.setattr(t, "_run", rec)
-    out = tmp_path / "old.bin"
-    t.pull_file("C:\\project\\old.bin", out)
-    assert out.read_bytes() == b"x"
-    script = decoded(rec.commands[-1])
-    assert "[long]" not in script
-    assert "[decimal]" in script
+    monkeypatch.setattr(t, "_remote_to_local_file", download)
+    out = tmp_path / "out"
+    t.pull_file(r"C:\\project\\file.bin", out)
+    assert out.read_bytes() == data
+    if ns > 0:
+        assert abs(out.stat().st_mtime_ns - ns) < 1_000_000
 
 
 @pytest.mark.parametrize("cancelled", [True, False])

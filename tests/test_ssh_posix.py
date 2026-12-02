@@ -174,23 +174,6 @@ def test_workers_running_no_patterns_is_false(monkeypatch):
     assert rec.calls == []
 
 
-def test_push_file_handles_spaces_and_commas_in_path(tmp_path, monkeypatch):
-    # Regression: a filename with spaces/commas must not
-    # break the EXIT-cleanup trap. The old `trap 'rm -f {shlex.quote(tmp)}' EXIT` nested single
-    # quotes -> `zsh: trap: undefined signal`, the push failed, and the job fell back off the device.
-    t = SSHPosixTransport(device())
-    rec = Recorder(lambda argv, inp: cp(0, b"remrun-ok\nDarwin\n"))
-    monkeypatch.setattr(t, "_run", rec)
-    local = tmp_path / "src.pdf"
-    local.write_bytes(b"data")
-    t.push_file(local, "/tmp/fleet-x/in/input file, with spaces - sample.pdf")
-    script = rec.scripts[-1]
-    assert 't=' in script and 'input file' in script       # temp path bound to a shell var
-    assert 'trap \'rm -f "$t"\' EXIT' in script            # trap references "$t", not nested quotes
-    assert 'cat > "$t"' in script
-    assert "trap 'rm -f '" not in script                   # the broken nested-quote form is gone
-
-
 def test_materialize_input_uses_raw_stream_and_verified_receipt(monkeypatch):
     t = SSHPosixTransport(device())
     t._address = "macbox"
@@ -608,31 +591,6 @@ def test_versioned_runner_install_and_rpc_use_framed_stdin(monkeypatch):
     assert rec.scripts[-1] == "python3 /state/runner.py rpc /state"
 
 
-def test_push_builds_mkdir_cat_and_mtime(monkeypatch, tmp_path: Path):
-    t = SSHPosixTransport(device())
-    t._address = "h"
-    f = tmp_path / "f.txt"
-    f.write_bytes(b"payload")
-    os.chmod(f, 0o755)
-    rec = Recorder(lambda a, i: cp(0))
-    monkeypatch.setattr(t, "_run", rec)
-    t.push_file(f, "/root/p/sub/f.txt")
-    script = rec.scripts[-1]
-    assert "mkdir -p /root/p/sub" in script
-    assert "t=/root/p/sub/f.txt.remrun-tmp" in script   # temp path bound to a shell var
-    assert 'cat > "$t"' in script
-    assert "os.utime" in script
-    assert "os.fchmod" in script
-    assert script.index("os.open") < script.index("os.fchmod")
-    # transport.py mirrors this rule: POSIX modes are propagated, and a Windows
-    # controller sends a fixed 0o644 because its st_mode carries no POSIX bits.
-    # Asserting a literal 0o755 tested the host's chmod, not the transport, and
-    # left the Windows branch of that conditional with no coverage at all.
-    expected_mode = stat.S_IMODE(f.stat().st_mode) if os.name == "posix" else 0o644
-    assert script.endswith(f" {expected_mode} && trap - EXIT")
-    assert rec.calls[-1]["input"] == b"payload"
-
-
 def test_push_files_streams_tar_archive(monkeypatch, tmp_path: Path):
     t = SSHPosixTransport(device())
     t._address = "h"
@@ -674,27 +632,6 @@ def test_pull_files_extracts_tar_archive(monkeypatch, tmp_path: Path):
     assert (out / "sub" / "b.txt").read_text() == "B"
     if os.name == "posix":
         assert (out / "sub" / "b.txt").stat().st_mode & 0o777 == 0o755
-
-
-def test_pull_writes_bytes_and_sets_mtime_and_mode(monkeypatch, tmp_path: Path):
-    t = SSHPosixTransport(device())
-    t._address = "h"
-
-    def responder(argv, _inp):
-        script = argv[-1]
-        if script.startswith("cat "):
-            return cp(0, b"remote-bytes")
-        if "st_mtime_ns" in script:
-            return cp(0, b"1700000000000000000 493\n")
-        return cp(0)
-
-    monkeypatch.setattr(t, "_run", Recorder(responder))
-    out = tmp_path / "local" / "f.txt"
-    t.pull_file("/root/p/f.txt", out)
-    assert out.read_bytes() == b"remote-bytes"
-    assert abs(out.stat().st_mtime_ns - 1700000000000000000) < 1_000_000
-    if os.name == "posix":
-        assert out.stat().st_mode & 0o777 == 0o755
 
 
 def test_delete_and_mkdir(monkeypatch):

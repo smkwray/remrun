@@ -593,9 +593,13 @@ def _stream_file_process(
         target=write_source, name="remrun-file-writer", daemon=True,
     )
     writer.start()
-    code, stdout, stderr = _stream_process(
-        proc, None, timeout, process_group=True,
-    )
+    try:
+        code, stdout, stderr = _stream_process(proc, None, timeout, process_group=True)
+    except KeyboardInterrupt:
+        _kill_stream_process(proc, process_group=True)
+        proc.wait()
+        writer.join(timeout=0.2)
+        raise
     writer.join(timeout=0.2)
     if writer.is_alive():
         _kill_stream_process(proc, process_group=True)
@@ -2944,6 +2948,77 @@ class _SSHCommon(BaseTransport):
         return self._run([*self._ssh_base(address), script], input_bytes, timeout,
                          on_stdout=on_stdout)
 
+    def _file_python_command(self, program: str, *args: str) -> str:
+        raise NotImplementedError
+
+    def _upload_file(
+        self, source: BinaryIO, remote_path: str, size: int, expected: str,
+        *metadata: str,
+    ) -> dict[str, Any]:
+        command = self._file_python_command(
+            _MATERIALIZE_INPUT_PROG, remote_path, str(size), expected, *metadata,
+        )
+        proc, copied, digest = self._remote_file(self._address_or_resolve(), command, source)
+        return _verified_input_receipt(proc, copied, digest, remote_path)
+
+    def materialize_input(
+        self, source: BinaryIO, remote_path: str, *, expected_bytes: int,
+        expected_sha256: str | None,
+    ) -> dict[str, Any]:
+        return self._upload_file(source, remote_path, expected_bytes, expected_sha256 or "")
+
+    def push_file(self, local_path: Path, remote_path: str) -> None:
+        with local_path.open("rb") as source:
+            info = os.fstat(source.fileno())
+            # The receiver needs the expected digest before it can commit the temp.
+            expected = hashlib.file_digest(source, "sha256").hexdigest()
+            source.seek(0)
+            mode = info.st_mode & 0o777 if os.name == "posix" else 0o644
+            self._upload_file(
+                source, remote_path, info.st_size, expected, str(info.st_mtime_ns), str(mode),
+            )
+
+    def _download_command(self, remote_path: str) -> str:
+        raise NotImplementedError
+
+    def _download_to(self, remote_path: str, tmp: Path) -> None:
+        proc = self._remote_to_local_file(
+            self._address_or_resolve(), self._download_command(remote_path), tmp,
+        )
+        if proc.returncode != 0:
+            detail = proc.stderr.decode("utf-8", "replace").strip()
+            raise TransportError(f"fetch {remote_path} failed: {detail or f'exit {proc.returncode}'}")
+
+    def pull_file(self, remote_path: str, local_path: Path) -> None:
+        command = self._file_python_command(_GET_FILE_METADATA_PROG, remote_path)
+        meta = self._remote(self._address_or_resolve(), command)
+        if meta.returncode != 0:
+            detail = meta.stderr.decode("utf-8", "replace").strip()
+            raise TransportError(f"pull {remote_path} failed: {detail or f'exit {meta.returncode}'}")
+        try:
+            ns_text, mode_text, digest = meta.stdout.decode("ascii").split()
+            ns, mode = int(ns_text), int(mode_text)
+            if mode < -1 or mode > 0o777 or len(digest) != 64 or len(bytes.fromhex(digest)) != 32:
+                raise ValueError("invalid mode or SHA-256")
+        except ValueError as exc:
+            raise TransportError(f"pull {remote_path} returned invalid file metadata") from exc
+
+        def fill(tmp: Path) -> None:
+            self._download_to(remote_path, tmp)
+            if sha256_file(tmp) != digest:
+                raise TransportError(f"pull {remote_path} digest disagrees with target")
+            try:
+                os.utime(tmp, ns=(ns, ns))
+            except (OSError, ValueError, OverflowError):
+                pass
+
+        _atomic_write_local(local_path, fill, mode=None if mode == -1 else mode)
+
+    def fetch_output(self, remote_path: str, local_path: Path) -> dict[str, Any]:
+        return _fetch_output_local(
+            local_path, self.hash_file(remote_path), lambda tmp: self._download_to(remote_path, tmp),
+        )
+
     def _remote_file(
         self, address: str, script: str, source: BinaryIO,
         timeout: float | None = None,
@@ -3018,8 +3093,12 @@ class _SSHCommon(BaseTransport):
 
 _SET_MTIME_PROG = "import os,sys;t=float(sys.argv[2]);os.utime(sys.argv[1],(t,t))"
 _GET_FILE_METADATA_PROG = (
-    "import os,stat,sys;s=os.stat(sys.argv[1]);"
-    "print(s.st_mtime_ns,stat.S_IMODE(s.st_mode))"
+    "import hashlib,os,sys\n"
+    "h=hashlib.sha256()\n"
+    "with open(sys.argv[1],'rb') as f:\n"
+    " s=os.fstat(f.fileno())\n"
+    " for block in iter(lambda:f.read(1048576),b''):h.update(block)\n"
+    "print(s.st_mtime_ns,s.st_mode & 0o777 if os.name=='posix' else -1,h.hexdigest())\n"
 )
 _READ_SMALL_FILE_PROG = (
     "import os,stat,sys\n"
@@ -3041,30 +3120,13 @@ _READ_SMALL_FILE_PROG = (
     "sys.stdout.buffer.write(data)\n"
 )
 
-# Remote-side atomic commit (POSIX): set mtime/mode on the temp, fsync it, atomically
-# replace the destination, then best-effort fsync the parent dir. Run as
-# `python -c PROG tmp dest ns mode`.
-_ATOMIC_COMMIT_PROG = (
-    "import os,sys\n"
-    "tmp,dest,ns,mode=sys.argv[1],sys.argv[2],int(sys.argv[3]),int(sys.argv[4])\n"
-    "os.utime(tmp,ns=(ns,ns))\n"
-    "fd=os.open(tmp,os.O_RDONLY)\n"
-    "try:\n os.fchmod(fd,mode)\n os.fsync(fd)\n"
-    "finally:\n os.close(fd)\n"
-    "os.replace(tmp,dest)\n"
-    "try:\n"
-    " d=os.open(os.path.dirname(dest) or '.',os.O_RDONLY)\n"
-    " try:\n  os.fsync(d)\n"
-    " finally:\n  os.close(d)\n"
-    "except OSError:\n pass\n"
-)
-
 # Target-side half of VerifiedInputV1. Raw stdin is copied in fixed chunks into a
 # target-private temp file, hashed while written, fsynced, then atomically committed.
 _INPUT_IDENTITY_MISMATCH = "__REMRUN_INPUT_IDENTITY_MISMATCH__"
 _MATERIALIZE_INPUT_PROG = (
     "import hashlib,json,os,sys,tempfile\n"
     "dest,size,expected=sys.argv[1],int(sys.argv[2]),sys.argv[3]\n"
+    "metadata=sys.argv[4:]\n"
     "parent=os.path.dirname(dest) or '.';os.makedirs(parent,exist_ok=True)\n"
     "fd,tmp=tempfile.mkstemp(prefix='.remrun-input-',suffix='.tmp',dir=parent)\n"
     "h=hashlib.sha256();count=0\n"
@@ -3074,11 +3136,27 @@ _MATERIALIZE_INPUT_PROG = (
     "   block=sys.stdin.buffer.read(1048576)\n"
     "   if not block:break\n"
     "   out.write(block);h.update(block);count+=len(block)\n"
-    "  out.flush();os.fsync(out.fileno())\n"
+    "  out.flush()\n"
+    "  if metadata and os.name=='posix':os.fchmod(out.fileno(),int(metadata[1]))\n"
+    "  os.fsync(out.fileno())\n"
     " digest=h.hexdigest()\n"
     " if count!=size or (expected and digest!=expected):\n"
     f"  sys.stderr.write('{_INPUT_IDENTITY_MISMATCH}\\n');raise SystemExit(47)\n"
-    " os.replace(tmp,dest)\n"
+    " if metadata:\n"
+    "  ns=int(metadata[0]);os.utime(tmp,ns=(ns,ns))\n"
+    " if metadata and os.name=='nt':\n"
+    "  if os.path.isfile(dest):\n"
+    # Preserve the Windows File.Replace metadata merge (including destination ACLs).
+    "   import ctypes\n"
+    "   backup=tmp+'.bak'\n"
+    "   if not ctypes.windll.kernel32.ReplaceFileW(dest,tmp,backup,2,None,None):\n"
+    "    error=ctypes.WinError()\n"
+    "    if os.path.exists(backup) and not os.path.lexists(dest):os.rename(backup,dest)\n"
+    "    raise error\n"
+    "   try:os.unlink(backup)\n"
+    "   except OSError:pass\n"
+    "  else:os.rename(tmp,dest)\n"
+    " else:os.replace(tmp,dest)\n"
     " try:\n"
     "  d=os.open(parent,os.O_RDONLY)\n"
     "  try:os.fsync(d)\n"
@@ -4490,48 +4568,8 @@ class SSHPosixTransport(_SSHCommon):
         if proc.returncode != 0:
             raise TransportError(f"mkdir -p failed: {proc.stderr.decode('utf-8', 'replace')}")
 
-    def push_file(self, local_path: Path, remote_path: str) -> None:
-        address = self._address_or_resolve()
-        parent = posixpath.dirname(remote_path) or "."
-        local_stat = local_path.stat()
-        mtime_ns = local_stat.st_mtime_ns
-        mode = (local_stat.st_mode & 0o777) if os.name == "posix" else 0o644
-        # Stream into a temp beside the final path, then atomically commit (replace) it, so
-        # an interrupted SSH stream never leaves a partial/truncated destination file.
-        tmp = f"{remote_path}.remrun-tmp-{uuid.uuid4().hex}.tmp"
-        # Bind the temp path to a shell var so the EXIT-cleanup trap can reference it safely.
-        # Embedding shlex.quote(tmp) (single-quoted) *inside* the single-quoted trap command
-        # breaks on paths with spaces/commas (single quotes can't nest) — a PDF named
-        # A filename with spaces and commas produced `zsh: trap: undefined signal` and the push
-        # failed. `t=<path>; trap 'rm -f "$t"' EXIT` defers expansion to exit time, when $t is set.
-        script = (
-            f"t={shlex.quote(tmp)} && "
-            f"mkdir -p {shlex.quote(parent)} && "
-            "trap 'rm -f \"$t\"' EXIT && "
-            'cat > "$t" && '
-            f"{shlex.quote(self.device.remote_python)} -c {shlex.quote(_ATOMIC_COMMIT_PROG)} "
-            f'"$t" {shlex.quote(remote_path)} {mtime_ns} {mode} && '
-            "trap - EXIT"
-        )
-        data = local_path.read_bytes()
-        proc = self._remote(address, script, input_bytes=data)
-        if proc.returncode != 0:
-            raise TransportError(
-                f"push {remote_path} failed: {proc.stderr.decode('utf-8', 'replace')}"
-            )
-
-    def materialize_input(
-        self, source: BinaryIO, remote_path: str, *, expected_bytes: int,
-        expected_sha256: str | None,
-    ) -> dict[str, Any]:
-        address = self._address_or_resolve()
-        expected = expected_sha256 or ""
-        script = shlex.join([
-            self.device.remote_python or "python3", "-S", "-c",
-            _MATERIALIZE_INPUT_PROG, remote_path, str(expected_bytes), expected,
-        ])
-        proc, copied, digest = self._remote_file(address, script, source)
-        return _verified_input_receipt(proc, copied, digest, remote_path)
+    def _file_python_command(self, program: str, *args: str) -> str:
+        return shlex.join([self.device.remote_python or "python3", "-S", "-c", program, *args])
 
     def materialize_shared_input(
         self, storage_root: str, source_path: str, remote_path: str, *,
@@ -4561,54 +4599,8 @@ class SSHPosixTransport(_SSHCommon):
                 f"push archive to {remote_root} failed: {proc.stderr.decode('utf-8', 'replace')}"
             )
 
-    def pull_file(self, remote_path: str, local_path: Path) -> None:
-        address = self._address_or_resolve()
-        proc = self._remote(address, f"cat {shlex.quote(remote_path)}")
-        if proc.returncode != 0:
-            raise TransportError(
-                f"pull {remote_path} failed: {proc.stderr.decode('utf-8', 'replace')}"
-            )
-        data = proc.stdout
-        # Best-effort remote mtime so large (unhashed) files stay "same" for `run`,
-        # plus POSIX mode so a pulled executable does not silently become 0644.
-        ns: int | None = None
-        mode: int | None = None
-        mt = self._remote(
-            address,
-            f"{shlex.quote(self.device.remote_python)} -c "
-            f"{shlex.quote(_GET_FILE_METADATA_PROG)} "
-            f"{shlex.quote(remote_path)}",
-        )
-        if mt.returncode == 0:
-            try:
-                ns_text, mode_text = mt.stdout.decode("utf-8", "replace").split()
-                ns = int(ns_text)
-                mode = int(mode_text)
-            except (ValueError, TypeError):
-                ns = mode = None
-
-        def fill(tmp: Path) -> None:
-            tmp.write_bytes(data)
-            if ns is not None:
-                try:
-                    os.utime(tmp, ns=(ns, ns))
-                except OSError:
-                    pass
-        install_mode = mode & 0o777 if mode is not None and os.name == "posix" else None
-        _atomic_write_local(local_path, fill, mode=install_mode)
-
-    def fetch_output(self, remote_path: str, local_path: Path) -> dict[str, Any]:
-        address = self._address_or_resolve()
-        remote_digest = self.hash_file(remote_path)
-
-        def fill(tmp: Path) -> None:
-            proc = self._remote_to_local_file(address, f"cat {shlex.quote(remote_path)}", tmp)
-            if proc.returncode != 0:
-                detail = proc.stderr.decode("utf-8", "replace").strip()
-                raise TransportError(
-                    f"fetch {remote_path} failed: {detail or f'exit {proc.returncode}'}"
-                )
-        return _fetch_output_local(local_path, remote_digest, fill)
+    def _download_command(self, remote_path: str) -> str:
+        return f"cat {shlex.quote(remote_path)}"
 
     def read_small_file(self, remote_path: str, max_bytes: int) -> bytes:
         limit = _validate_small_file_limit(max_bytes)
@@ -4773,9 +4765,7 @@ class SSHPowerShellTransport(_SSHCommon):
     command surface is native applications and positional-data ``.ps1`` entry
     points. PowerShell-language commands and top-level ``.cmd``/``.bat`` commands
     are rejected before user code because their parameter/argv semantics cannot be
-    represented exactly. File transfers stream base64
-    over stdin (push) / stdout (pull) so they are binary-safe and
-    need no scp.
+    represented exactly. Single-file transfers stream raw bytes over SSH stdin or stdout.
 
     The PowerShell transport keeps quoting and telemetry handling generic;
     deployment validation belongs in the user's own fleet notes/config.
@@ -5657,59 +5647,10 @@ class SSHPowerShellTransport(_SSHCommon):
         if proc.returncode != 0:
             raise TransportError(f"mkdir failed: {proc.stderr.decode('utf-8', 'replace')}")
 
-    def push_file(self, local_path: Path, remote_path: str) -> None:
-        address = self._address_or_resolve()
-        b64 = base64.b64encode(local_path.read_bytes()).decode("ascii")
-        # ticks (100 ns) computed here to avoid PowerShell float division precision loss.
-        mtime_ticks = local_path.stat().st_mtime_ns // 100
-        # Write to a temp beside the final path (Flush($true) = durable), then atomically
-        # File.Replace/Move it — an interrupted write never leaves a partial destination.
-        # Some Windows/.NET combinations reject a null File.Replace backup path, so use
-        # a same-directory temporary backup and delete it after a successful replacement.
-        script = (
-            "$ErrorActionPreference='Stop'\n"
-            f"$p = {_ps_squote(remote_path)}\n"
-            "$dir = [System.IO.Path]::GetDirectoryName($p)\n"
-            "if ($dir) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }\n"
-            "$tmp = [IO.Path]::Combine($dir, '.remrun-tmp-' + [IO.Path]::GetFileName($p) + "
-            "'-' + [guid]::NewGuid().ToString('N') + '.tmp')\n"
-            "$backup = [IO.Path]::Combine($dir, '.remrun-backup-' + [IO.Path]::GetFileName($p) + "
-            "'-' + [guid]::NewGuid().ToString('N') + '.bak')\n"
-            "try {\n"
-            "  $bytes = [Convert]::FromBase64String(([Console]::In.ReadToEnd()).Trim())\n"
-            "  $fs = [IO.File]::Open($tmp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,"
-            "[IO.FileShare]::None)\n"
-            "  try { $fs.Write($bytes,0,$bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }\n"
-            "  $epoch = [DateTime]::new(1970,1,1,0,0,0,[DateTimeKind]::Utc)\n"
-            f"  [IO.File]::SetLastWriteTimeUtc($tmp, $epoch.AddTicks([int64]{mtime_ticks}))\n"
-            "  if ([IO.File]::Exists($p)) { "
-            "[IO.File]::Replace($tmp,$p,$backup,$true); "
-            "Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue } "
-            "else { [IO.File]::Move($tmp,$p) }\n"
-            "} catch { "
-            "Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; "
-            "Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue; throw }\n"
-        )
-        proc = self._ps_remote(address, script, input_bytes=b64.encode("ascii"))
-        if proc.returncode != 0:
-            raise TransportError(
-                f"push {remote_path} failed: {proc.stderr.decode('utf-8', 'replace')}"
-            )
-
-    def materialize_input(
-        self, source: BinaryIO, remote_path: str, *, expected_bytes: int,
-        expected_sha256: str | None,
-    ) -> dict[str, Any]:
-        address = self._address_or_resolve()
-        argv = [
-            self.device.remote_python or "python", "-S", "-c",
-            _MATERIALIZE_INPUT_PROG, remote_path, str(expected_bytes),
-            expected_sha256 or "",
-        ]
+    def _file_python_command(self, program: str, *args: str) -> str:
+        argv = [self.device.remote_python or "python", "-S", "-c", program, *args]
         script = "& " + " ".join(_ps_squote(token) for token in argv) + "; exit $LASTEXITCODE"
-        command = _ps_remote_command(self._ps_exe(), script)
-        proc, copied, digest = self._remote_file(address, command, source)
-        return _verified_input_receipt(proc, copied, digest, remote_path)
+        return _ps_remote_command(self._ps_exe(), script)
 
     def materialize_shared_input(
         self, storage_root: str, source_path: str, remote_path: str, *,
@@ -5742,57 +5683,15 @@ class SSHPowerShellTransport(_SSHCommon):
                 f"push archive to {remote_root} failed: {proc.stderr.decode('utf-8', 'replace')}"
             )
 
-    def pull_file(self, remote_path: str, local_path: Path) -> None:
-        address = self._address_or_resolve()
+    def _download_command(self, remote_path: str) -> str:
+        # Write raw bytes to the handle, bypassing PowerShell's text output pipeline.
         script = (
             "$ErrorActionPreference='Stop'\n"
-            f"$p = {_ps_squote(remote_path)}\n"
-            "$ts = [IO.File]::GetLastWriteTimeUtc($p)\n"
-            "$epoch = [DateTime]::new(1970,1,1,0,0,0,[DateTimeKind]::Utc)\n"
-            "Write-Output (([decimal]($ts.Ticks - $epoch.Ticks) * 100).ToString('0', "
-            "[Globalization.CultureInfo]::InvariantCulture))\n"
-            "Write-Output ([Convert]::ToBase64String([IO.File]::ReadAllBytes($p)))\n"
+            f"$src = [IO.File]::OpenRead({_ps_squote(remote_path)})\n"
+            "try { $src.CopyTo([Console]::OpenStandardOutput(), 1048576) } "
+            "finally { $src.Dispose() }"
         )
-        proc = self._ps_remote(address, script)
-        if proc.returncode != 0:
-            raise TransportError(
-                f"pull {remote_path} failed: {proc.stderr.decode('utf-8', 'replace')}"
-            )
-        lines = [ln.strip() for ln in proc.stdout.decode("utf-8", "replace").splitlines()
-                 if ln.strip()]
-        if not lines:
-            raise TransportError(f"pull {remote_path}: empty response")
-        ns = int(lines[0])
-        data = base64.b64decode("".join(lines[1:]) or "")
-
-        def fill(tmp: Path) -> None:
-            tmp.write_bytes(data)
-            try:
-                os.utime(tmp, ns=(ns, ns))
-            except (ValueError, OSError):
-                pass
-        _atomic_write_local(local_path, fill)
-
-    def fetch_output(self, remote_path: str, local_path: Path) -> dict[str, Any]:
-        address = self._address_or_resolve()
-        remote_digest = self.hash_file(remote_path)
-
-        argv = [
-            self.device.remote_python or "python", "-S", "-c",
-            "import shutil,sys;shutil.copyfileobj(open(sys.argv[1],'rb'),sys.stdout.buffer,1048576)",
-            remote_path,
-        ]
-        script = "& " + " ".join(_ps_squote(token) for token in argv) + "; exit $LASTEXITCODE"
-        command = _ps_remote_command(self._ps_exe(), script)
-
-        def fill(tmp: Path) -> None:
-            proc = self._remote_to_local_file(address, command, tmp)
-            if proc.returncode != 0:
-                detail = proc.stderr.decode("utf-8", "replace").strip()
-                raise TransportError(
-                    f"fetch {remote_path} failed: {detail or f'exit {proc.returncode}'}"
-                )
-        return _fetch_output_local(local_path, remote_digest, fill)
+        return _ps_remote_command(self._ps_exe(), script)
 
     def read_small_file(self, remote_path: str, max_bytes: int) -> bytes:
         limit = _validate_small_file_limit(max_bytes)
