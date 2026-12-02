@@ -1768,3 +1768,35 @@ def test_native_observe_sweep_checks_child_group(tmp_path, monkeypatch, capsys, 
     assert observer.main(["query", "--state-root", str(tmp_path), "--retire-ended"]) == 0
     row, = json.loads(capsys.readouterr().out)["retirements"]
     assert row["status"] == ("cannot prove ended" if group_exists else "retired")
+
+
+def test_observer_publishes_registry_schema_and_tables_together(tmp_path, monkeypatch):
+    connect = observer.sqlite3.connect
+    visible = []
+
+    def observed_connect(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+
+        def sample(statement):
+            if statement.startswith("CREATE TABLE IF NOT EXISTS active_jobs"):
+                reader = connect(observer._db_path(tmp_path))
+                try:
+                    visible.append({row[0] for row in reader.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )})
+                finally:
+                    reader.close()
+
+        conn.set_trace_callback(sample)
+        return conn
+
+    monkeypatch.setattr(observer.sqlite3, "connect", observed_connect)
+    conn = observer._writer(tmp_path)
+    try:
+        assert visible == [set()]
+        assert conn.execute("SELECT value FROM registry_meta WHERE key='schema'").fetchone() == ("1",)
+        assert {row[0] for row in conn.execute("SELECT name FROM sqlite_master")} >= {
+            observer.LEGACY_TABLE, observer.OWNED_TABLE,
+        }
+    finally:
+        conn.close()

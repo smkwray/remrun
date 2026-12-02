@@ -211,7 +211,15 @@ def _writer(root: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=DELETE")
     conn.execute("PRAGMA synchronous=FULL")
     conn.execute("PRAGMA busy_timeout=5000")
-    _ensure_schema(conn)
+    try:
+        # Publish the version and both record tables as one generation to readers
+        # opening the registry while its first writer is registering a job.
+        conn.execute("BEGIN IMMEDIATE")
+        _ensure_schema(conn)
+        conn.commit()
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
