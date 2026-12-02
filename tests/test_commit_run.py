@@ -1057,6 +1057,27 @@ def test_durable_resume_retries_a_failed_tree_removal(commit_env, monkeypatch):
     assert _work_dirs(env) == set() and _registry(env) == {}
 
 
+def test_durable_commit_pullback_failure_records_the_process_exit(commit_env, monkeypatch):
+    env = commit_env
+    transports = _detached_commit_transport(monkeypatch)
+    _, run_id = _launch(env["state"], [
+        "run", "--durable", "TEST", "--transfer", "commit", "--output", "out/", "--",
+        *_py(_write("out/r.txt", "durable")),
+    ])
+    transports["TEST"].unreachable = False
+    transports["TEST"].finish(run_id)
+
+    def broken_pull(self, remote_path, local_path):  # noqa: ANN001
+        raise TransportError("injected pull failure")
+
+    monkeypatch.setattr(LocalSimTransport, "pull_file", broken_pull)
+    status = main(["resume", run_id])
+    assert status == 3  # EXIT_TRANSFER
+    summary = _summary(env["state"], run_id)
+    assert summary["completion_state"] == "finalization_failed"
+    assert (summary["exit_code"], summary["command_exit_code"]) == (status, 0)
+
+
 def test_resume_never_removes_a_work_path_its_summary_was_given(commit_env, monkeypatch):
     """The retry takes the tree's path from the run's summary. A path there that is
     not this target's `<state_root>/work/<id>` is refused, and nothing is deleted."""

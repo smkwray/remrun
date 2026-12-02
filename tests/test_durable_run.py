@@ -424,6 +424,25 @@ def test_resume_completes_finalization_checkpoint_without_second_pullback(
     assert not list((durable_env["state"] / "hazards" / "project").glob("*/unknown.json"))
 
 
+def test_durable_pullback_failure_records_the_process_exit_in_its_summary(
+    durable_env, monkeypatch
+):
+    _install_fake(monkeypatch)
+
+    def fail_pullback(**_kwargs):  # noqa: ANN003
+        raise TransportError("injected pullback failure")
+
+    monkeypatch.setattr(cli, "postrun_pullback", fail_pullback)
+    code = main(["run", "--durable", "TEST", "--", sys.executable, "-c", "print('ok')"])
+
+    assert code == cli.EXIT_TRANSFER
+    run_id = _only_run_id(durable_env["state"])
+    summary = json.loads((durable_env["state"] / "runs" / run_id / "summary.json").read_text())
+    assert summary["completion_state"] == "finalization_failed"
+    assert summary["exit_code"] == code
+    assert summary["command_exit_code"] == 0
+
+
 def test_lost_connection_after_ack_detaches_nonzero_blocks_new_run_and_rejects_mismatch(
     durable_env, monkeypatch, capsys
 ):

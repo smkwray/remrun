@@ -3643,10 +3643,11 @@ def _run_locked(
                 report=reporter.event,
             )
         except TransportError as exc:
+            failed_exit = EXIT_GUARD if guard_failed else EXIT_TRANSFER
             reporter.event("transfer_error", phase="pullback", message=str(exc))
             pullback_summary = {
                 "run_id": run_id,
-                "exit_code": EXIT_GUARD if guard_failed else result.exit_code,
+                "exit_code": failed_exit,
                 "command_exit_code": command_exit_code,
                 "error": str(exc),
                 "phase": "pullback",
@@ -3664,10 +3665,10 @@ def _run_locked(
                     "retained": True,
                 }
             write_json(summary_path, pullback_summary)
-            # A later pullback failure must not erase the primary safety result.
-            # The summary still records the transfer error, while the process exit
-            # remains the distinct guard outcome required by automation.
-            return EXIT_GUARD if guard_failed else EXIT_TRANSFER
+            # A later pullback failure must not erase the primary safety result: the
+            # guard outcome outranks the transfer error in both the summary and the
+            # process exit, and the summary still records the error.
+            return failed_exit
 
         write_manifest(rdir / "post_remote_manifest.json", post.post_remote_manifest)
         if post.conflicts:
@@ -4780,6 +4781,7 @@ def _finalize_durable_run(
             )
         except TransportError as exc:
             # The fence (and the output lease) stands, so `resume` retries this pullback.
+            failed_exit = EXIT_GUARD if guard_failed else EXIT_TRANSFER
             reporter.event("transfer_error", phase="pullback", message=str(exc))
             write_json(summary_path, {
                 "run_id": run_id,
@@ -4788,13 +4790,14 @@ def _finalize_durable_run(
                 "phase": "pullback",
                 "completion_state": "finalization_failed",
                 "terminal": True,
+                "exit_code": failed_exit,
                 "command_exit_code": command_exit_code,
                 "error": str(exc),
                 "durable": True,
                 **verify_fields,
                 "plan": plan.as_dict(),
             })
-            return EXIT_GUARD if guard_failed else EXIT_TRANSFER
+            return failed_exit
         post = commit_final.post
         verify_fields = {**verify_fields, "work": commit_final.work}
         for rel in post.conflicts:
@@ -4823,6 +4826,7 @@ def _finalize_durable_run(
                 report=reporter.event,
             )
         except TransportError as exc:
+            failed_exit = EXIT_GUARD if guard_failed else EXIT_TRANSFER
             reporter.event("transfer_error", phase="pullback", message=str(exc))
             write_json(summary_path, {
                 "run_id": run_id,
@@ -4831,12 +4835,13 @@ def _finalize_durable_run(
                 "phase": "pullback",
                 "completion_state": "finalization_failed",
                 "terminal": True,
+                "exit_code": failed_exit,
                 "command_exit_code": command_exit_code,
                 "error": str(exc),
                 "durable": True,
                 "plan": plan.as_dict(),
             })
-            return EXIT_GUARD if guard_failed else EXIT_TRANSFER
+            return failed_exit
         write_manifest(rdir / "post_remote_manifest.json", post.post_remote_manifest)
         if post.conflicts:
             for rel in post.conflicts:

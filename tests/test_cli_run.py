@@ -1129,9 +1129,50 @@ def test_pullback_transport_failure_keeps_completed_command_conclusive(
     assert summary["phase"] == "pullback"
     assert summary["completion_state"] == "finalization_failed"
     assert summary["command_started"] is True
+    # Automation reads either the process exit or the summary; both must say the
+    # run failed in transfer, while the command's own success stays recorded.
+    assert summary["exit_code"] == code
     assert summary["command_exit_code"] == 0
     assert summary["terminal"] is True
     assert not list((env["state"] / "hazards" / "project").glob("*/unknown.json"))
+
+
+def test_pullback_failure_after_guard_failure_keeps_guard_exit_in_summary(
+    env, monkeypatch
+):
+    import remrun.cli as climod
+
+    configure_memory_guard(env)
+
+    def guard_terminated(self, command, cwd, **kwargs):
+        del self, command, cwd
+        reservation = kwargs["memory_reservation"]
+        guard = {
+            "schema": 1, "status": "terminated", "reason": "host_memory_reserve",
+            "detail": "test", "command_started": True, "command_exit_code": None,
+            "helper_exit_code": 125, "max_command_bytes": None,
+            "command_limit_enforced": False, "command_limit_bytes": None,
+            "enforced_command_limit_bytes": None,
+            "min_available_bytes": reservation.min_available_bytes,
+            "peak_command_bytes": 1, "cleanup_complete": True,
+            "min_host_available_bytes": reservation.min_available_bytes + 1,
+        }
+        return ExecResult(125, "", "", None, guard, memory_reservation=reservation)
+
+    def fail_pullback(**_kwargs):
+        raise TransportError("injected locked local temp")
+
+    monkeypatch.setattr(LocalSimTransport, "exec", guard_terminated)
+    monkeypatch.setattr(climod, "postrun_pullback", fail_pullback)
+    code = main(["run", "LOCAL_SIM", "--no-telemetry", "--", "python", "-c", "pass"])
+
+    # The guard outcome outranks the later transfer error in both places.
+    assert code == EXIT_GUARD
+    summary_path = next((env["state"] / "runs").glob("*/summary.json"))
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary["phase"] == "pullback"
+    assert summary["exit_code"] == EXIT_GUARD
+    assert "injected locked local temp" in summary["error"]
 
 
 def test_auto_resolves_target(env):
