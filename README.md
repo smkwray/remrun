@@ -77,6 +77,7 @@ Other commands, documented in [docs/USAGE.md](docs/USAGE.md):
 | `run --durable` | Leaves the command with a supervisor on the target, so it survives the controller sleeping; `resume` collects it |
 | `run --transfer none` | Runs in the target's existing copy of the project and moves no files |
 | `run --transfer commit` | Runs the committed `HEAD` in a private folder on the target and returns only named outputs |
+| `clean --work` | Removes the private folders that `--transfer commit` runs kept on targets |
 | `sync` | Syncs a folder outside any project with a device |
 | `git-sync` | Exchanges Git commits with a device without syncing `.git/` |
 | `action` | Places files in a target inbox and runs a named, allowlisted command there |

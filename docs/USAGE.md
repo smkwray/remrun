@@ -22,6 +22,7 @@ remrun resolve-unknown <run_id> --confirmed-ended   # clear a completion fence a
 remrun status [DEVICE] [--limit N]      # recent runs
 remrun logs [last|<run_id>]             # a run's output
 remrun clean [--older-than 30d] [--keep N] [--dry-run]   # prune the state folder
+remrun clean --work [--target NAME] [--dry-run]          # remove kept commit-run trees
 
 remrun bench [macbox,winbox] [--no-local] -- <cmd>  # time local vs. remote
 remrun sync <tree>/<sub> macbox [--pull|--push|--both] [--dry-run]
@@ -126,6 +127,8 @@ remrun keeps its own records outside the project: `~/.local/state/remrun` on mac
 | `max_backup_mb` | 1024 | Remove the oldest backups beyond this total |
 
 `remrun clean --older-than DAYS`, `--keep N` and `--dry-run` prune on demand.
+
+`remrun clean --work` instead removes the private trees that `--transfer commit` runs kept on their targets ([TRANSFER_MODEL.md](TRANSFER_MODEL.md)), on every target this controller has seeded, or only on `--target NAME`. A kept tree goes once it is older than `failed_log_retention_days`, and a tree whose removal failed goes at once. Every tree it keeps is reported with its reason: `fenced` (its run still holds its completion fence or output lease), `seeding` (its controller may still be writing it) or `retention`. `--dry-run` removes nothing and lists each tree it would remove with its size in bytes (`null` when the target could not measure it). With `--json`, each tree is a `work_kept`, `work_prunable` or `work_pruned` event, and a final `clean_work` event gives the totals. A target that cannot be reached is reported as `work_target_failed` and the other targets are still cleaned; the command exits `4` if any target failed or any tree could not be removed.
 
 Each run records `peak_rss_mb` and `avg_cpu_pct` for the command's whole process tree. Turn this off with `--no-telemetry` or `[telemetry] enabled = false`; on a device with a memory guard, that turns off only the metrics, not the guard.
 

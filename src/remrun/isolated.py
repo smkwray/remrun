@@ -16,8 +16,9 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from ._durable_runner import pid_liveness
 from .config import RemrunConfig, work_min_free_fraction
@@ -36,11 +37,12 @@ from .manifest import (
     sha256_file,
     should_exclude,
 )
-from .models import RunPlan
+from .models import Device, RunPlan
 from .planner import paths_overlap
 from .reconcile import PullbackResult, postrun_pullback
 from .state import (
     RetentionPolicy,
+    UnknownCompletionHazardError,
     _safe_component,
     conflict_dir,
     default_state_root,
@@ -53,7 +55,7 @@ from .state import (
     write_json,
     write_manifest,
 )
-from .transport import BaseTransport, TransportError
+from .transport import BaseTransport, TransportError, make_transport
 
 # Commit-cache refs, one per seeded run; the newest few stay as incremental bases.
 _CACHE_REFS = "refs/remrun/runs/"
@@ -293,8 +295,11 @@ def work_paths(transport: BaseTransport, plan: RunPlan) -> CommitWork:
 
 # --- controller-local registry of this controller's work trees -------------------
 
+_REGISTRY = "commit-work"
+
+
 def _registry_dir(target: str, state_root: Path | None = None) -> Path:
-    return (state_root or default_state_root()) / "commit-work" / _safe_component(target)
+    return (state_root or default_state_root()) / _REGISTRY / _safe_component(target)
 
 
 def _registry_path(target: str, work_id: str) -> Path:
@@ -315,6 +320,28 @@ def record_work(
     })
 
 
+def _work_dir(
+    transport: BaseTransport, work_id: object, path: object, report: Callable[..., None],
+    *, tree: object = None,
+) -> str | None:
+    """``path`` when it is exactly ``<state_root>/work/<work_id>`` (with its ``tree``)
+    for an id remrun allocates; otherwise ``None``, reported as ``work_remove_refused``.
+
+    The path comes from a record or summary, and a wrong one would be deleted
+    recursively. ``ValueError`` when the state root cannot be resolved right now.
+    """
+    if not isinstance(work_id, str) or not _WORK_ID.fullmatch(work_id):
+        report("work_remove_refused", work_id=work_id, path=path,
+               reason="not a work id remrun allocates")
+        return None
+    expected = transport.native_join(_state_root(transport), "work", work_id)
+    if path != expected or tree not in {None, transport.native_join(expected, "tree")}:
+        report("work_remove_refused", work_id=work_id, path=path, tree=tree,
+               reason=f"not this target's work directory {expected} and its tree")
+        return None
+    return expected
+
+
 def remove_work(
     transport: BaseTransport, target: str, work_id: object, path: object,
     report: Callable[..., None], *, tree: object = None,
@@ -322,55 +349,43 @@ def remove_work(
     """Remove one work tree and its registry record: ``removed``, ``remove_failed`` or
     ``remove_refused``.
 
-    Only ``<state_root>/work/<work_id>`` (with its ``tree``), for an id remrun
-    allocates, is ever removed: the path comes from a record or summary, and a wrong
-    one would be deleted recursively. Any other is refused and reported, and its
-    record is left untouched, so ``prune_work_trees`` reaches it again on later commit
-    launches on this target and refuses it again. A summary's ``remove_refused`` is final:
-    ``resume`` does not retry it. A failed removal, or a state root that cannot be
-    resolved right now, keeps the record (state ``remove_failed``) so the next commit
-    launch on this target, or ``resume``, retries it.
+    Only what ``_work_dir`` confirms is ever removed. Any other path is refused and
+    reported, and its record is left untouched, so ``prune_work_trees`` reaches it again
+    on later commit launches on this target and refuses it again. A summary's
+    ``remove_refused`` is final: ``resume`` does not retry it. A failed removal, or a
+    state root that cannot be resolved right now, keeps the record (state
+    ``remove_failed``) so the next commit launch on this target, or ``resume``, retries it.
     """
-    if not isinstance(work_id, str) or not _WORK_ID.fullmatch(work_id):
-        report("work_remove_refused", work_id=work_id, path=path,
-               reason="not a work id remrun allocates")
-        return "remove_refused"
-    record_path = _registry_path(target, work_id)
     try:
-        expected = transport.native_join(_state_root(transport), "work", work_id)
-        if path != expected or tree not in {None, transport.native_join(expected, "tree")}:
-            report("work_remove_refused", work_id=work_id, path=path, tree=tree,
-                   reason=f"not this target's work directory {expected} and its tree")
+        expected = _work_dir(transport, work_id, path, report, tree=tree)
+        if expected is None:
             return "remove_refused"
         transport.remove_remote_tree(expected)
     except (ValueError, TransportError, NotImplementedError, OSError) as exc:
+        record_path = _registry_path(target, str(work_id))
         record = read_json(record_path) or {"version": 1, "work_id": work_id, "path": path}
         record.update(state="remove_failed", reason=f"removal failed: {exc}",
                       updated_at=utc_now_iso())
         write_json(record_path, record)
         return "remove_failed"
-    record_path.unlink(missing_ok=True)
+    _registry_path(target, str(work_id)).unlink(missing_ok=True)
     return "removed"
 
 
-def prune_work_trees(
-    transport: BaseTransport,
-    plan: RunPlan,
-    policy: RetentionPolicy,
-    report: Callable[..., None],
-    *,
-    only_run: str | None = None,
-    now: datetime | None = None,
-) -> None:
-    """Remove this controller's leftover trees on ``plan.target``.
+def _work_records(
+    target: str, policy: RetentionPolicy, *, now: datetime | None = None,
+) -> Iterator[tuple[Path, dict[str, Any] | None, str | None]]:
+    """This controller's work-tree records on ``target``, each with why its tree stays.
 
-    A failed removal is retried at once; a retained tree, or one orphaned by a crash
-    before its run finished, only after ``[logging] failed_log_retention_days``. A
-    tree whose run still holds a completion fence may be in use and is never touched,
-    nor is an ``active`` one whose controller may still be seeding it. A record whose
-    removal ``remove_work`` refuses is kept, so every later launch reports it again.
+    Yields ``(registry path, None, None)`` for a record that does not parse, and
+    ``(registry path, record, reason)`` otherwise, with ``reason`` ``None`` when the tree
+    may be removed: a failed removal at once; a retained tree, or one orphaned by a crash
+    before its run finished, only after ``[logging] failed_log_retention_days``
+    (``retention`` until then). A tree whose run still holds its completion fence, and
+    with it any output lease, may be in use (``fenced``), as may an ``active`` one whose
+    controller may still be seeding it (``seeding``). A fence that does not parse raises.
     """
-    directory = _registry_dir(plan.target.name)
+    directory = _registry_dir(target)
     if not directory.is_dir():
         return
     now = now or datetime.now(timezone.utc)
@@ -381,12 +396,11 @@ def prune_work_trees(
             isinstance(record.get(key), str) and record[key]
             for key in ("path", "project_id", "run_id")
         ) or record.get("work_id") != path.stem:
-            report("work_record_unreadable", path=str(path))
-            continue
-        if only_run is not None and record["run_id"] != only_run:
+            yield path, None, None
             continue
         # Any project's run on this target may own the record; its fence is checked.
         if read_unknown_completion_hazard(record["project_id"], run_id=record["run_id"]):
+            yield path, record, "fenced"
             continue
         # A tree is recorded `active` before seeding but fenced only at dispatch, so in
         # between only its controller protects it: while that pid runs, or cannot be
@@ -394,6 +408,7 @@ def prune_work_trees(
         # would hold the output lease through every pre-dispatch refusal, and a crash
         # there would leave it for a manual resolve-unknown; a dead pid needs no cleanup.
         if record.get("state") == "active" and pid_liveness(record.get("pid")) is not False:
+            yield path, record, "seeding"
             continue
         if record.get("state") != "remove_failed":
             try:
@@ -401,15 +416,145 @@ def prune_work_trees(
                     str(record.get("created_at")), "%Y-%m-%dT%H:%M:%SZ"
                 ).replace(tzinfo=timezone.utc)
             except ValueError:
-                report("work_record_unreadable", path=str(path))
+                yield path, None, None
                 continue
             if created > cutoff:
+                yield path, record, "retention"
                 continue
-        outcome = remove_work(
-            transport, plan.target.name, record["work_id"], record["path"], report,
-        )
-        report("work_pruned", work_id=record.get("work_id"), run_id=record.get("run_id"),
-               path=record["path"], previous_state=record.get("state"), outcome=outcome)
+        yield path, record, None
+
+
+def prune_work_trees(
+    transport: BaseTransport,
+    plan: RunPlan,
+    policy: RetentionPolicy,
+    report: Callable[..., None],
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Remove this controller's leftover trees on ``plan.target`` that ``_work_records``
+    clears. A record whose removal ``remove_work`` refuses is kept, so every later launch
+    reports it again."""
+    for path, record, keep in _work_records(plan.target.name, policy, now=now):
+        if record is None:
+            report("work_record_unreadable", path=str(path))
+        elif keep is None:
+            outcome = remove_work(
+                transport, plan.target.name, record["work_id"], record["path"], report,
+            )
+            report("work_pruned", work_id=record["work_id"], run_id=record["run_id"],
+                   path=record["path"], previous_state=record.get("state"), outcome=outcome)
+
+
+def _reach(device: Device | None) -> tuple[BaseTransport | None, str | None]:
+    """A transport to ``device`` with its state root resolved, or why there is none."""
+    if device is None:
+        return None, "not a configured device"
+    try:
+        transport = make_transport(device)
+        probe = transport.probe()
+        if not probe.reachable:
+            return None, probe.detail or "unreachable"
+        _state_root(transport)
+    except (ValueError, TransportError, NotImplementedError, OSError) as exc:
+        return None, str(exc)
+    return transport, None
+
+
+def _tree_bytes(transport: BaseTransport, work_dir: str) -> int | None:
+    """Bytes of the regular files under ``work_dir`` on the target; ``None`` if unknown."""
+    try:
+        return sum(entry.size for entry in transport.manifest(work_dir, (), 0).values())
+    except (ManifestError, TransportError, NotImplementedError, OSError):
+        return None
+
+
+def _work_fields(record: dict[str, Any]) -> dict[str, Any]:
+    return {key: record.get(key) for key in ("work_id", "run_id", "project_id", "path", "state")}
+
+
+def clean_work_trees(
+    devices: dict[str, Device],
+    policy: RetentionPolicy,
+    report: Callable[..., None],
+    *,
+    target: str | None = None,
+    dry_run: bool = False,
+) -> bool:
+    """``remrun clean --work``: prune this controller's trees on every target it keeps
+    records for, or only ``target``, by the rules of ``_work_records``.
+
+    Every kept tree is reported with its reason. A dry run removes nothing and measures
+    each tree it would remove. A target that cannot be reached, is no longer configured,
+    or whose records or fences do not parse is reported, and the others still go on.
+    Returns ``False`` when any target failed or any due tree was not (or, in a dry run,
+    could not be) removed.
+    """
+    if target is not None and target not in devices:
+        raise ValueError(f"unknown device {target!r}")
+    root = default_state_root() / _REGISTRY
+    folders = sorted(
+        path.name for path in root.iterdir() if path.is_dir()
+    ) if root.is_dir() else []
+    if target is not None:
+        folders = [name for name in folders if name == _safe_component(target)]
+    by_folder = {_safe_component(name): device for name, device in devices.items()}
+    kept = done = failed = measured = unmeasured = 0
+    failed_targets: list[str] = []
+    for folder in folders:
+        tell = partial(report, target=folder)
+        try:
+            records = list(_work_records(folder, policy))
+        except (UnknownCompletionHazardError, ValueError, OSError) as exc:
+            tell("work_target_failed", detail=f"cannot read its records: {exc}")
+            failed_targets.append(folder)
+            continue
+        due: list[tuple[Path, dict[str, Any]]] = []
+        for path, record, keep in records:
+            if record is None:
+                tell("work_record_unreadable", path=str(path))
+                failed += 1
+            elif keep is not None:
+                tell("work_kept", reason=keep, **_work_fields(record))
+                kept += 1
+            else:
+                due.append((path, record))
+        if not due:
+            continue
+        transport, detail = _reach(by_folder.get(folder))
+        if transport is None:
+            tell("work_target_failed", detail=detail,
+                 work_ids=[record["work_id"] for _path, record in due])
+            failed_targets.append(folder)
+            continue
+        for path, record in due:
+            fields = _work_fields(record)
+            if dry_run:
+                work_dir = _work_dir(transport, record["work_id"], record["path"], tell)
+                if work_dir is None:
+                    failed += 1
+                    continue
+                size = _tree_bytes(transport, work_dir)
+                if size is None:
+                    unmeasured += 1
+                else:
+                    measured += size
+                tell("work_prunable", bytes=size, **fields)
+                done += 1
+                continue
+            outcome = remove_work(transport, folder, record["work_id"], record["path"], tell)
+            if outcome == "removed":
+                done += 1
+            else:
+                failed += 1
+            if outcome == "remove_failed":  # the record now holds why
+                fields["reason"] = (read_json(path) or {}).get("reason")
+            tell("work_pruned", outcome=outcome, **fields)
+    report("clean_work", dry_run=dry_run, targets=len(folders), kept=kept, failed=failed,
+           failed_targets=failed_targets,
+           **({"prunable": done, "bytes": measured, "unmeasured": unmeasured}
+              if dry_run else {"removed": done}))
+    return not failed and not failed_targets
 
 
 # --- output leases --------------------------------------------------------------

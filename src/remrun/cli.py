@@ -33,6 +33,7 @@ from .isolated import (
     CandidateRefusal,
     CommitSourceError,
     CommitWork,
+    clean_work_trees,
     commit_source,
     discard_unstarted_work,
     finalize_commit_outputs,
@@ -545,6 +546,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Delete whole runs older than DAYS (e.g. 30 or 30d)")
     p.add_argument("--keep", type=int, metavar="N",
                    help="Keep only the most recent N runs; delete older")
+    p.add_argument("--work", action="store_true",
+                   help="Instead, remove the private trees that --transfer commit runs kept "
+                        "on targets, once they may be pruned")
+    p.add_argument("--target", metavar="NAME", help="with --work, only this device")
     p.add_argument("--dry-run", action="store_true", help="Report what would be removed")
     p.add_argument("--json", action="store_true")
 
@@ -5876,6 +5881,15 @@ def _parse_days(value: str | None) -> int | None:
 def cmd_clean(args: argparse.Namespace, reporter: Reporter) -> int:
     config = load_config()
     policy = load_retention(config)
+    if args.work:
+        if args.older_than is not None or args.keep is not None:
+            raise ValueError("--older-than and --keep prune the run journal, not --work")
+        done = clean_work_trees(
+            config.devices, policy, reporter.event, target=args.target, dry_run=args.dry_run,
+        )
+        return EXIT_OK if done else EXIT_INFRA
+    if args.target is not None:
+        raise ValueError("--target applies only with --work")
     report = prune_state(
         policy,
         older_than_days=_parse_days(args.older_than),

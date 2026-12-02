@@ -161,7 +161,11 @@ updates the learned job costs.
 A kept tree records its reason in `summary.json` (`work.state = "retained"`). The next
 commit run from this controller to that target removes kept trees older than
 `[logging] failed_log_retention_days`, and `resume` or the next commit run retries a
-removal that failed. remrun only ever removes `<state_root>/work/<id>`.
+removal that failed. `remrun clean --work` applies the same rules on every target this
+controller has seeded, without waiting for another commit run there
+([USAGE.md](USAGE.md#status-logs-and-the-state-folder)). Neither removes a tree whose run
+still holds its fence or output lease, or one whose controller may still be seeding it, and
+remrun only ever removes `<state_root>/work/<id>`.
 
 The command runs in `tree/<your relative directory>` with the target's usual virtual
 environment for the project, so a declared `[run.bootstrap]` must already be ready there;
