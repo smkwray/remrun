@@ -123,6 +123,23 @@ def _nonregular_result(proc: subprocess.CompletedProcess) -> list[str]:
     return paths
 
 
+_PATH_EXISTS = "__REMRUN_EXISTS__"
+_PATH_ABSENT = "__REMRUN_ABSENT__"
+
+
+def _path_exists_result(remote_path: str, proc: subprocess.CompletedProcess) -> bool:
+    """Parse an existence probe. Only the target's own answer counts: a connection
+    or shell failure raises, so an unreachable target never reads as a missing path."""
+    answer = proc.stdout.decode("utf-8", "replace").split() if proc.returncode == 0 else []
+    if _PATH_EXISTS in answer:
+        return True
+    if _PATH_ABSENT in answer:
+        return False
+    detail = proc.stderr.decode("utf-8", "replace").strip() or "no answer"
+    what = "ssh connection failed" if proc.returncode == 255 else "existence check failed"
+    raise TransportError(f"{what} (exit {proc.returncode}) checking {remote_path}: {detail}")
+
+
 @dataclass(frozen=True)
 class ExecResult:
     exit_code: int
@@ -1924,9 +1941,9 @@ class BaseTransport:
         raise NotImplementedError
 
     def remote_path_exists(self, remote_path: str) -> bool:
-        """Whether ``remote_path`` exists on the remote. Used only by the
-        vanished-root safety guard, so it must be precise: return True only when
-        existence is confirmed."""
+        """Whether ``remote_path`` exists on the remote. True only when existence is
+        confirmed and False only when the target confirms the path is absent; a
+        target that cannot answer raises ``TransportError``."""
         raise NotImplementedError
 
     def manifest(
@@ -4550,8 +4567,10 @@ class SSHPosixTransport(_SSHCommon):
     def remote_path_exists(self, remote_path: str) -> bool:
         address = self._address_or_resolve()
         p = self._expand_remote(remote_path)
-        proc = self._remote(address, f"test -e {shlex.quote(p)} && echo __REMRUN_EXISTS__")
-        return proc.returncode == 0 and b"__REMRUN_EXISTS__" in proc.stdout
+        proc = self._remote(
+            address, f"test -e {shlex.quote(p)} && echo {_PATH_EXISTS} || echo {_PATH_ABSENT}"
+        )
+        return _path_exists_result(remote_path, proc)
 
     def resolve_managed_executable(
         self,
@@ -5763,9 +5782,10 @@ class SSHPowerShellTransport(_SSHCommon):
         address = self._address_or_resolve()
         p = self._expand_remote(remote_path)
         script = (f"if (Test-Path -LiteralPath {_ps_squote(p)}) "
-                  "{ Write-Output '__REMRUN_EXISTS__' }")
+                  f"{{ Write-Output '{_PATH_EXISTS}' }} "
+                  f"else {{ Write-Output '{_PATH_ABSENT}' }}")
         proc = self._ps_remote(address, script)
-        return proc.returncode == 0 and b"__REMRUN_EXISTS__" in proc.stdout
+        return _path_exists_result(remote_path, proc)
 
     def resolve_managed_executable(
         self,

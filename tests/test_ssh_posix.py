@@ -78,6 +78,34 @@ def test_ssh_opts_expand_controller_home():
     assert "~/.ssh/id_mesh" not in argv
 
 
+def test_unreachable_target_is_never_reported_as_a_missing_path(monkeypatch):
+    # WHY: `--transfer none` refuses with target-checkout-missing when this says False;
+    # an SSH failure must surface as a transport error instead.
+    t = SSHPosixTransport(device())
+    t._address = "macbox"
+    refused = b"ssh: connect to host macbox port 22: Connection refused"
+    monkeypatch.setattr(t, "_run", Recorder(lambda argv, inp: cp(255, stderr=refused)))
+    with pytest.raises(TransportError, match="ssh connection failed.*Connection refused"):
+        t.remote_path_exists("/srv/missing")
+    # A shell that answers nothing is no answer either.
+    monkeypatch.setattr(t, "_run", Recorder(lambda argv, inp: cp(0)))
+    with pytest.raises(TransportError, match="existence check failed"):
+        t.remote_path_exists("/srv/missing")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="runs the target's POSIX shell script")
+def test_remote_path_exists_reads_the_target_shell_answer(monkeypatch, tmp_path):
+    t = SSHPosixTransport(device())
+    t._address = "macbox"
+    rec = Recorder(lambda argv, inp: subprocess.run(
+        ["/bin/sh", "-c", argv[-1]], capture_output=True, timeout=30,
+    ))
+    monkeypatch.setattr(t, "_run", rec)
+    (tmp_path / "it has spaces").mkdir()
+    assert t.remote_path_exists(str(tmp_path / "it has spaces")) is True
+    assert t.remote_path_exists(str(tmp_path / "missing")) is False
+
+
 def test_remove_remote_tree_requires_verified_absence(monkeypatch):
     t = SSHPosixTransport(device())
     t._address = "h"

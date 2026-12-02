@@ -324,7 +324,11 @@ def run_sync_result(config: RemrunConfig, *, arg: str, device_name: str,
                                "(check [sync_roots]/--remote, or use --push to create it)")
                 result.exit_code = EXIT_INFRA
                 return result
-        except (TransportError, NotImplementedError):
+        except TransportError as exc:
+            reporter.event("transfer_error", phase="remote_root", message=str(exc))
+            result.exit_code = EXIT_TRANSFER
+            return result
+        except NotImplementedError:
             pass
 
     excludes = list(global_excludes(config)) + list(extra_excludes or [])

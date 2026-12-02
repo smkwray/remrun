@@ -12,6 +12,7 @@ from remrun.sync import (
     EXIT_INFRA,
     EXIT_INTERNAL,
     EXIT_OK,
+    EXIT_TRANSFER,
     SyncError,
     classify_sync,
     device_os_key,
@@ -435,6 +436,28 @@ class _BatchingLocalTransport:
 
     def delete_remote(self, remote_path):
         Path(remote_path).unlink(missing_ok=True)
+
+
+def test_sync_refuses_when_the_remote_root_check_cannot_answer(tmp_path: Path, monkeypatch):
+    # The root check is what keeps a wrong or absent remote root from reading as an
+    # empty tree, so a target that cannot answer it must stop the sync.
+    from remrun.transport import TransportError
+
+    local, remote = tmp_path / "L", tmp_path / "R"
+    local.mkdir()
+    remote.mkdir()
+
+    class _NoAnswer(_BatchingLocalTransport):
+        def remote_path_exists(self, p):
+            raise TransportError("ssh connection failed (exit 255)")
+
+        def manifest(self, root, excludes, hash_below_bytes=0):
+            raise AssertionError("listed a remote root that was never confirmed")
+
+    monkeypatch.setattr("remrun.sync.make_transport", lambda d: _NoAnswer(remote))
+    rc = run_sync(_config(), arg=str(local), device_name="LOCAL_SIM",
+                  remote_override=str(remote), direction="pull", state_root=tmp_path / "st")
+    assert rc == EXIT_TRANSFER
 
 
 def test_sync_batches_multi_file_pull(tmp_path: Path, monkeypatch):

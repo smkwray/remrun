@@ -142,6 +142,32 @@ def test_ps_encode_roundtrip():
     assert base64.b64decode(_ps_encode("Write-Output 1")).decode("utf-16-le") == "Write-Output 1"
 
 
+def test_unreachable_target_is_never_reported_as_a_missing_path(monkeypatch):
+    # WHY: `--transfer none` refuses with target-checkout-missing when this says False;
+    # an SSH failure must surface as a transport error instead.
+    t = SSHPowerShellTransport(device())
+    t._address = "winbox"
+    refused = b"ssh: connect to host winbox port 22: Connection refused"
+    monkeypatch.setattr(t, "_run", Recorder(lambda argv, inp: cp(255, stderr=refused)))
+    with pytest.raises(TransportError, match="ssh connection failed.*Connection refused"):
+        t.remote_path_exists(r"C:\proj\missing")
+    monkeypatch.setattr(t, "_run", Recorder(lambda argv, inp: cp(0)))
+    with pytest.raises(TransportError, match="existence check failed"):
+        t.remote_path_exists(r"C:\proj\missing")
+
+
+def test_remote_path_exists_reads_an_explicit_answer(monkeypatch):
+    t = SSHPowerShellTransport(device())
+    t._address = "winbox"
+    for answer, expected in ((b"__REMRUN_EXISTS__\r\n", True), (b"__REMRUN_ABSENT__\r\n", False)):
+        rec = Recorder(lambda argv, inp, answer=answer: cp(0, answer))
+        monkeypatch.setattr(t, "_run", rec)
+        assert t.remote_path_exists(r"C:\proj\out") is expected
+        script = decoded(rec.commands[-1])
+        assert "Test-Path -LiteralPath 'C:\\proj\\out'" in script
+        assert "__REMRUN_EXISTS__" in script and "__REMRUN_ABSENT__" in script
+
+
 def test_remove_remote_tree_requires_verified_absence(monkeypatch):
     t = SSHPowerShellTransport(device())
     t._address = "h"

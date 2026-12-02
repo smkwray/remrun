@@ -1039,6 +1039,26 @@ def test_verify_mismatch_refuses_before_dispatch_without_fence(
     assert not list((state / "hazards").glob("**/*.json"))
 
 
+def test_untransferred_run_reports_an_unreachable_target_not_a_missing_checkout(
+    durable_env, monkeypatch
+):
+    state = durable_env["state"]
+    holder = _install_fake(monkeypatch)
+
+    def unreachable(self, remote_path):  # noqa: ANN001
+        raise TransportError("ssh connection failed (exit 255) checking it: refused")
+
+    monkeypatch.setattr(_FakeDurableTransport, "remote_path_exists", unreachable)
+    code, run_id = _launch(state, ["run", "TEST", "--transfer", "none", "--", *LONG_JOB])
+
+    assert code == cli.EXIT_TRANSFER
+    assert holder["transport"].exec_calls == 0
+    summary = _summary(state, run_id)
+    assert (summary["phase"], summary["command_started"]) == ("verify", False)
+    assert "ssh connection failed" in summary["error"]
+    assert not (state / "conflicts" / run_id).exists()
+
+
 def test_resume_finalizes_one_untransferred_run_and_clears_only_its_fence(
     durable_env, monkeypatch
 ):
