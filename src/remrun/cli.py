@@ -4977,6 +4977,9 @@ def _poll_durable(
     status = initial_status
     acknowledged = bool(status.get("acknowledged"))
     ownership_checked = False
+    # durable.json keeps the run's --verify proof (or its commit source and tree); a
+    # summary rewritten here after a failure must not lose it.
+    saved = {key: record[key] for key in ("verify", "source", "work") if key in record}
     if acknowledged:
         reporter.event("durable_acknowledged", run_id=run_id, state=status.get("state"))
     if status.get("detached_after_ack") and acknowledged:
@@ -5030,6 +5033,7 @@ def _poll_durable(
                 "terminal": True,
                 "error": status.get("error", "durable target state failed closed"),
                 "durable": True,
+                **saved,
                 "plan": plan.as_dict(),
             })
             reporter.event(
@@ -5063,6 +5067,7 @@ def _poll_durable(
                     "terminal": True,
                     "error": str(exc),
                     "durable": True,
+                    **saved,
                     "plan": plan.as_dict(),
                 })
                 reporter.event(
@@ -5118,6 +5123,7 @@ def _poll_durable(
                 "terminal": True,
                 "error": str(exc),
                 "durable": True,
+                **saved,
                 "plan": plan.as_dict(),
             })
             reporter.event(
@@ -5152,6 +5158,7 @@ def _poll_durable(
                 "terminal": True,
                 "error": str(exc),
                 "durable": True,
+                **saved,
                 "plan": plan.as_dict(),
             })
             return EXIT_INFRA
@@ -5336,6 +5343,7 @@ def _run_durable_locked(
             "terminal": True,
             "error": str(exc),
             "durable": True,
+            **verify_fields,
             "plan": plan.as_dict(),
         })
         return EXIT_INFRA

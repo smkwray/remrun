@@ -1059,6 +1059,40 @@ def test_untransferred_run_reports_an_unreachable_target_not_a_missing_checkout(
     assert not (state / "conflicts" / run_id).exists()
 
 
+@pytest.mark.parametrize("failure", ["invalid_state", "failed_state", "lost_before_ack"])
+def test_polling_failure_keeps_the_verify_proof_in_the_summary(
+    durable_env, monkeypatch, failure
+):
+    """--verify is the only proof of which code an untransferred run ran. A failed poll
+    or a launch lost before acknowledgement leaves the run unknown, and its summary
+    must still say what was verified."""
+    state = durable_env["state"]
+    durable_env["remote_project"].mkdir()
+    for root in (durable_env["project"], durable_env["remote_project"]):
+        (root / "model.py").write_text("v2")
+    _install_fake(monkeypatch, "preack_loss" if failure == "lost_before_ack" else "reconnect")
+    monkeypatch.setattr(cli.time, "sleep", lambda _seconds: None)
+
+    def failing_status(self, run_id, resume_token, *, include_logs=False):  # noqa: ANN001
+        if failure == "invalid_state":
+            raise cli.DurableStateError("injected status validation failure")
+        return {**self.status, "state": "failed", "error": "injected failed state"}
+
+    monkeypatch.setattr(_FakeDurableTransport, "durable_status", failing_status)
+    code, run_id = _launch(state, [
+        "run", "--durable", "TEST", "--transfer", "none", "--verify", "model.py", "--",
+        *LONG_JOB,
+    ])
+
+    assert code == EXIT_INFRA
+    summary = _summary(state, run_id)
+    assert summary["completion_state"] == "unknown"
+    assert "injected" in summary["error"]
+    proof = [{"path": "model.py", "sha256": hashlib.sha256(b"v2").hexdigest()}]
+    assert json.loads((state / "runs" / run_id / "durable.json").read_text())["verify"] == proof
+    assert summary["verify"] == proof
+
+
 def test_resume_finalizes_one_untransferred_run_and_clears_only_its_fence(
     durable_env, monkeypatch
 ):
