@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
+import errno
 import json
 import ntpath
 import os
@@ -920,11 +921,19 @@ def _wait_for_keeper_ready(
 ) -> None:
     path = _win_keeper_ready_path(root, token)
     deadline = time.monotonic() + _WIN_KEEPER_READY_TIMEOUT
+    denied: PermissionError | None = None
     while time.monotonic() < deadline:
+        denied = None
         try:
             raw = path.read_text(encoding="utf-8")
         except FileNotFoundError:
             raw = ""
+        except PermissionError as exc:
+            # The keeper may still hold the file it is replacing (a sharing
+            # violation): not ready yet. A denial that never clears is raised below.
+            if getattr(exc, "winerror", None) != 32 and exc.errno != errno.EACCES:
+                raise
+            denied, raw = exc, ""
         if raw:
             try:
                 payload = json.loads(raw)
@@ -949,6 +958,8 @@ def _wait_for_keeper_ready(
                 f"Windows handle keeper failed before readiness (exit {exit_code})"
             )
         time.sleep(0.02)
+    if denied is not None:
+        raise denied
     raise RegistryError("Windows handle keeper did not become ready")
 
 

@@ -1035,6 +1035,66 @@ def test_windows_observed_root_breaks_from_ssh_job_before_named_job_assignment(
     assert seen["flags"] & observer._WIN_DETACHED_PROCESS == 0
 
 
+def _keeper_ready_reads(monkeypatch, tmp_path, token, failures):
+    """Count reads of the keeper's ready file, raising ``failures(n)`` on read n."""
+    import errno
+
+    ready = observer._win_keeper_ready_path(tmp_path, token)
+    real_read = Path.read_text
+    reads = []
+
+    def read_text(self, *args, **kwargs):
+        if self == ready:
+            reads.append(self)
+            message = failures(len(reads))
+            if message:
+                exc = PermissionError(errno.EACCES, message, str(self))
+                exc.winerror = 32  # ERROR_SHARING_VIOLATION, as Windows reports it
+                raise exc
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(observer, "_win_process_exit_if_done", lambda _keeper: None)
+    return reads
+
+
+def test_windows_keeper_ready_file_held_by_the_keeper_is_not_yet_ready(
+    tmp_path, monkeypatch
+):
+    """The keeper writes its ready file by replace; a read that meets the keeper still
+    holding it is a sharing violation, which must not fail the durable launch."""
+    from types import SimpleNamespace
+
+    token = "sharing-violation-token"
+    observer._write_keeper_ready(tmp_path, token, "job-name")
+    reads = _keeper_ready_reads(
+        monkeypatch, tmp_path, token, lambda n: "file in use" if n == 1 else ""
+    )
+
+    keeper = SimpleNamespace(dwProcessId=os.getpid())
+    assert observer._wait_for_keeper_ready(tmp_path, token, "job-name", keeper) is None
+    assert len(reads) == 2
+
+
+def test_windows_keeper_ready_denial_that_never_clears_surfaces_at_the_deadline(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    token = "persistent-denial-token"
+    observer._write_keeper_ready(tmp_path, token, "job-name")
+    reads = _keeper_ready_reads(monkeypatch, tmp_path, token, lambda _n: "Access is denied")
+    monkeypatch.setattr(observer, "_WIN_KEEPER_READY_TIMEOUT", 0.2)
+
+    keeper = SimpleNamespace(dwProcessId=os.getpid())
+    started = time.monotonic()
+    with pytest.raises(PermissionError, match="Access is denied"):
+        observer._wait_for_keeper_ready(tmp_path, token, "job-name", keeper)
+    # Retried until the deadline, then reported as the real error.
+    assert time.monotonic() - started >= 0.2
+    assert len(reads) > 1
+
+
 def test_windows_keeper_ready_failure_falls_back_once_before_user_resume(
     tmp_path, monkeypatch
 ):
