@@ -620,6 +620,57 @@ def test_tree_is_removed_only_after_a_clean_pullback(commit_env, monkeypatch):
     assert len(_work_dirs(env)) == 2
 
 
+def test_an_overlap_with_a_running_holder_says_to_wait(commit_env, capsys):
+    """A holder that may still be running releases its lease when it finishes."""
+    holder = "20260101T000000Z-LOCAL_SIM-proj1-aaaaaa"
+    write_unknown_completion_hazard(
+        "proj1", "LOCAL_SIM", holder, per_run=True, outputs=["out/"],
+    )
+    capsys.readouterr()
+    assert _launch(commit_env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/x.txt", "--",
+        *_py("print(1)"),
+    ]) == (EXIT_CONFLICT, None)
+    err = capsys.readouterr().err
+    assert f"commit run {holder} on LOCAL_SIM holds --output out/" in err
+    assert "wait for it" in err and "resolve-unknown" not in err
+
+
+@pytest.mark.parametrize("ended_by", ["pullback_failure", "saved_conflict"])
+def test_an_overlap_with_an_ended_holder_says_how_to_release_its_lease(
+    commit_env, monkeypatch, capsys, ended_by
+):
+    """An ended run's kept lease never clears by itself: waiting would wait forever."""
+    env = commit_env
+    if ended_by == "pullback_failure":
+        def broken_pull(self, remote_path, local_path):  # noqa: ANN001
+            raise TransportError("injected pull failure")
+
+        monkeypatch.setattr(LocalSimTransport, "pull_file", broken_pull)
+        status, holder = _launch(env["state"], [
+            "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+            *_py(_write("out/r.txt", "kept")),
+        ])
+        assert status == 3  # EXIT_TRANSFER: the lease is kept
+    else:
+        # The pullback saved a conflicting output before the summary recorded an outcome.
+        holder = "20260101T000000Z-LOCAL_SIM-proj1-aaaaaa"
+        write_unknown_completion_hazard(
+            "proj1", "LOCAL_SIM", holder, per_run=True, outputs=["out/"],
+        )
+        (env["state"] / "conflicts" / holder / "remote" / "out").mkdir(parents=True)
+    capsys.readouterr()
+
+    assert _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/x.txt", "--",
+        *_py("print(1)"),
+    ]) == (EXIT_CONFLICT, None)
+    err = capsys.readouterr().err
+    assert f"commit run {holder} on LOCAL_SIM has ended but keeps its lease" in err
+    assert f"remrun resolve-unknown {holder} --confirmed-ended" in err
+    assert "wait for it" not in err
+
+
 def test_retained_trees_are_pruned_after_the_failed_log_retention(commit_env):
     env = commit_env
     status, run_id = _launch(env["state"], [
@@ -1057,7 +1108,9 @@ def test_durable_resume_retries_a_failed_tree_removal(commit_env, monkeypatch):
     assert _work_dirs(env) == set() and _registry(env) == {}
 
 
-def test_durable_commit_pullback_failure_records_the_process_exit(commit_env, monkeypatch):
+def test_durable_commit_pullback_failure_records_the_process_exit(
+    commit_env, monkeypatch, capsys
+):
     env = commit_env
     transports = _detached_commit_transport(monkeypatch)
     _, run_id = _launch(env["state"], [
@@ -1076,6 +1129,15 @@ def test_durable_commit_pullback_failure_records_the_process_exit(commit_env, mo
     summary = _summary(env["state"], run_id)
     assert summary["completion_state"] == "finalization_failed"
     assert (summary["exit_code"], summary["command_exit_code"]) == (status, 0)
+    # The run has ended; its lease stands until resume retries the pullback.
+    capsys.readouterr()
+    assert _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/x.txt", "--",
+        *_py("print(1)"),
+    ]) == (EXIT_CONFLICT, None)
+    err = capsys.readouterr().err
+    assert f"remrun resume {run_id}` from this project to retry its pullback" in err
+    assert "wait for it" not in err
 
 
 def test_resume_never_removes_a_work_path_its_summary_was_given(commit_env, monkeypatch):

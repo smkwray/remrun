@@ -106,7 +106,9 @@ Refusals before the target is chosen (exit 2, nothing written anywhere):
 
 ```text
 source-dirty   -> a tracked file differs from HEAD outside --output/--input
-output-leased  -> a live commit run of the project holds an overlapping --output
+output-leased  -> another commit run of the project holds an overlapping --output;
+                 for one that has ended and kept its lease, the refusal says how
+                 to release it
 ```
 
 An `--input` that is not a regular file, or has a symlink at or above it in the working

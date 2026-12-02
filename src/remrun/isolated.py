@@ -48,6 +48,7 @@ from .state import (
     read_json,
     read_manifest,
     read_unknown_completion_hazard,
+    run_dir,
     utc_now_iso,
     write_json,
     write_manifest,
@@ -414,7 +415,12 @@ def prune_work_trees(
 # --- output leases --------------------------------------------------------------
 
 def lease_conflicts(project_id: str, outputs: tuple[str, ...]) -> list[dict[str, str]]:
-    """Other live commit runs of the project whose leased outputs overlap ours."""
+    """Other commit runs of the project whose leased outputs overlap ours.
+
+    A holder that may still be running is waited for. One that has ended but kept its
+    lease, because its outputs were not all delivered, never releases it by itself, so
+    the refusal says how to release it instead.
+    """
     conflicts: list[dict[str, str]] = []
     for fence in per_run_completion_fences(project_id):
         for mine in outputs:
@@ -422,14 +428,48 @@ def lease_conflicts(project_id: str, outputs: tuple[str, ...]) -> list[dict[str,
                 (other for other in fence.get("outputs", []) if paths_overlap(mine, other)),
                 None,
             )
-            if theirs is not None:
-                conflicts.append({
-                    "path": mine,
-                    "state": "output-leased",
-                    "reason": f"commit run {fence['run_id']} on {fence['target']} holds "
-                              f"--output {theirs}; wait for it or choose other outputs",
-                })
+            if theirs is None:
+                continue
+            holder = f"commit run {fence['run_id']} on {fence['target']}"
+            release = _ended_lease_guidance(fence["run_id"])
+            conflicts.append({
+                "path": mine,
+                "state": "output-leased",
+                "reason": (
+                    f"{holder} holds --output {theirs}; wait for it or choose other outputs"
+                    if release is None else
+                    f"{holder} has ended but keeps its lease on --output {theirs}: {release}"
+                ),
+            })
     return conflicts
+
+
+def _ended_lease_guidance(run_id: str) -> str | None:
+    """How to release an ended commit run's kept lease; None while it may still run.
+
+    The run has ended once its summary records a final outcome, or once its pullback
+    saved an output conflict. A summary that cannot be read proves nothing, so the run
+    is then treated as possibly running.
+    """
+    try:
+        summary = read_json(run_dir(run_id) / "summary.json")
+    except (OSError, ValueError):
+        summary = None
+    summary = summary if isinstance(summary, dict) else {}
+    ended = summary.get("terminal") is True and summary.get("completion_state") in {
+        "complete", "finalization_failed",
+    }
+    if not ended and not (conflict_dir(run_id) / "remote").is_dir():
+        return None
+    guidance = summary.get("guidance")
+    if isinstance(guidance, str) and guidance:
+        return guidance
+    if summary.get("durable") is True and summary.get("completion_state") != "complete":
+        return f"run `remrun resume {run_id}` from this project to retry its pullback"
+    return (
+        f"copy the outputs you need from its retained private tree, then run "
+        f"`remrun resolve-unknown {run_id} --confirmed-ended` to release the lease"
+    )
 
 
 # --- seeding ----------------------------------------------------------------------
