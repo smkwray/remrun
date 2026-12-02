@@ -1140,7 +1140,6 @@ def finalize_commit_outputs(
         raise TransportError(
             "the commit run's launch manifests are missing; its outputs cannot be attributed"
         )
-    registry = {"work_id": work["id"], "path": work["path"]}
     try:
         # A vanished tree would read as every file deleted; never attribute that.
         if not transport.remote_path_exists(work["tree"]):
@@ -1175,7 +1174,7 @@ def finalize_commit_outputs(
             report=report,
         )
     except TransportError as exc:
-        _retain(plan, run_id, registry, f"pullback failed: {exc}", report)
+        retain_commit_work(plan, run_id, work, f"pullback failed: {exc}", report)
         raise
     write_manifest(rdir / "post_remote_manifest.json", post.post_remote_manifest)
     # An output in another spelling only (`Results/x` from a command given --output
@@ -1208,7 +1207,7 @@ def finalize_commit_outputs(
         reasons.append(f"{len(unsupported)} unsupported output(s) (symlink or special file)")
     reason = "; ".join(reasons) or None
     state = (
-        _retain(plan, run_id, registry, reason, report) if reason else "pending_removal"
+        retain_commit_work(plan, run_id, work, reason, report) if reason else "pending_removal"
     )
     return CommitFinal(post=post, scratch=scratch, unexpected=unexpected, work={
         **work, "state": state, "reason": reason,
@@ -1237,10 +1236,11 @@ def remove_commit_work(
     return {**work, "state": state}
 
 
-def _retain(
-    plan: RunPlan, run_id: str, registry: dict[str, str], reason: str,
+def retain_commit_work(
+    plan: RunPlan, run_id: str, work: dict[str, str], reason: str,
     report: Callable[..., None],
 ) -> str:
+    registry = {"work_id": work["id"], "path": work["path"]}
     record_path = _registry_path(plan.target.name, registry["work_id"])
     record = read_json(record_path) or {"version": 1, **registry, "run_id": run_id,
                                         "created_at": utc_now_iso()}

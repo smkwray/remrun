@@ -9,12 +9,14 @@ import argparse
 import json
 import math
 import platform
+import re
 import signal
 import subprocess
 import sys
 import threading
 from pathlib import Path
 
+from ..job_observation import RegistryRetirement
 from ..config import load_config
 from ..output import Reporter, emit_json_document
 from ..state import default_state_root
@@ -1480,8 +1482,21 @@ def cmd_jobs(args, reporter: Reporter) -> int:
         reporter.event("no_devices")
         return EXIT_ERROR
 
+    row_id = getattr(args, "retire_row", None)
+    dry_run = getattr(args, "dry_run", False)
+    confirmed = getattr(args, "confirmed_ended", False)
+    if row_id is not None and (len(wanted) != 1 or not re.fullmatch(r"[0-9a-f]{64}", row_id)):
+        raise ValueError("--retire-row requires one --device and an exact row ID from --retire-ended")
+    if confirmed != (row_id is not None):
+        raise ValueError("--retire-row requires --confirmed-ended after verifying the row ended")
+    retirement = None
+    if getattr(args, "retire_ended", False) or row_id is not None:
+        retirement = RegistryRetirement(dry_run, row_id)
+    elif dry_run:
+        raise ValueError("--dry-run requires --retire-ended or --retire-row")
+
     quiet = getattr(args, "json", False) or getattr(args, "no_progress", False)
-    stream = not quiet and sys.stdout.isatty()
+    stream = not retirement and not quiet and sys.stdout.isatty()
     incremental = IncrementalTable([d.name for d in targets]) if stream else None
     if incremental is not None:
         print(incremental.header(), flush=True)
@@ -1524,6 +1539,7 @@ def cmd_jobs(args, reporter: Reporter) -> int:
         sample_interval=getattr(args, "sample_interval", 0.2),
         timeout=getattr(args, "timeout", 45.0),
         local_names=local_names,
+        retirement=retirement,
         on_event=on_event,
     )
     if show and last_width:
@@ -1535,11 +1551,20 @@ def cmd_jobs(args, reporter: Reporter) -> int:
             "jobs": jobs.flatten_jobs(views),
             "targets": [jobs.to_dict(v) for v in views],
         }, indent=2, sort_keys=True))
+    elif retirement:
+        for view in views:
+            print(f"{view.name}  {view.status}  {view.detail}".rstrip())
+            for row in view.payload.get("retirements", []):
+                print(f"  {row['project']}  {row['job_id']}  {row['status']}  {row['detail']}")
+                if row.get("command"):
+                    print(f"    {row['command']}")
     elif incremental is None:
         print(render_table(views))
 
     # One offline target is normal. The command fails only when no target
     # supplied a supported observation document, avoiding a plausible empty fleet.
+    if retirement and (unknown or any(view.status != "ok" for view in views)):
+        return EXIT_ERROR
     if not any(view.status in {"ok", "partial"} for view in views):
         return EXIT_ERROR
     return EXIT_OK
@@ -1776,6 +1801,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="limit to this target (repeatable; default is all configured targets)")
     pj.add_argument("--enabled-only", dest="enabled_only", action="store_true",
                     help="only targets with enabled = true")
+    retire = pj.add_mutually_exclusive_group()
+    retire.add_argument("--retire-ended", action="store_true", help="remove verifiably ended rows")
+    retire.add_argument("--retire-row", metavar="ROW_ID", help="retire one exact registry generation")
+    pj.add_argument("--confirmed-ended", action="store_true", help="confirm the selected row ended")
+    pj.add_argument("--dry-run", action="store_true", help="preview registry retirement")
     pj.add_argument("--sample-interval", dest="sample_interval", type=float, default=0.2,
                     help="bounded CPU sampling interval per target in seconds (default 0.2)")
     pj.add_argument("--timeout", type=float, default=45.0,

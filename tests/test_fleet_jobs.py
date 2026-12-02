@@ -347,3 +347,48 @@ def test_executor_observation_is_dormant_by_default(tmp_path, monkeypatch):
         observation_id="batch-default-off",
     )
     assert result["ok"] is True
+
+
+def test_fleet_retire_requires_exact_generation_and_reports_offline_target(tmp_path, monkeypatch,
+                                                                          capsys):
+    import shlex
+    from dataclasses import replace
+
+    from remrun import _job_observer as observer
+    from remrun.cli import main
+    from remrun.job_observation import JobObservation
+
+    local = replace(device("macbox"), state_root=str(tmp_path))
+    offline = device("winbox")
+    monkeypatch.setattr(cli, "load_config", lambda: SimpleNamespace(
+        devices={d.name: d for d in (local, offline)}))
+    monkeypatch.setattr(cli.platform, "node", lambda: "macbox")
+    monkeypatch.setattr(jobs, "make_transport", lambda _: (_ for _ in ()).throw(OSError("offline")))
+    metadata = JobObservation.for_command(job_id="job", project="example-project", target="macbox",
+                                          phase="command", command=["tool"])
+    row = observer._processes()[observer.os.getpid()]
+    token = observer._register(tmp_path, metadata.payload(), row)
+    conn = observer._writer(tmp_path)
+    try:
+        conn.execute("UPDATE owned_jobs_v2 SET root_identity=''")
+        assert main(["fleet", "jobs", "--retire-ended", "--json"]) != 0
+        local_report, remote_report = json.loads(capsys.readouterr().out)["targets"]
+        assert remote_report["reachable"] is False and "offline" in remote_report["detail"]
+        entry, = local_report["retirements"]
+        assert entry["status"] == "cannot prove ended"
+        command = shlex.split(entry["command"])[1:]
+        # Updating the same token to a new generation invalidates the earlier confirmation.
+        conn.execute("UPDATE owned_jobs_v2 SET started_at_ns=started_at_ns+1")
+        assert main([*command, "--json"]) != 0
+        assert "generation_missing" in capsys.readouterr().out
+        assert main(["fleet", "jobs", "--device", "macbox", "--retire-ended", "--json"]) == 0
+        entry, = json.loads(capsys.readouterr().out)["targets"][0]["retirements"]
+        command = shlex.split(entry["command"])[1:]
+        assert main([*command, "--dry-run", "--json"]) == 0
+        assert "would retire" in capsys.readouterr().out
+        assert conn.execute("SELECT token FROM owned_jobs_v2").fetchone() == (token,)
+        assert main([*command, "--json"]) == 0
+        assert "retired" in capsys.readouterr().out
+        assert conn.execute("SELECT token FROM owned_jobs_v2").fetchone() is None
+    finally:
+        conn.close()

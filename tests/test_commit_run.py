@@ -2489,3 +2489,24 @@ def test_a_windows_target_places_inputs_from_its_cache_by_native_paths(commit_en
     assert {r["state_root"] for r in requests} == {"D:\\remrun\\state"}
     assert all(r["owner"] == work.owner and r["work_id"] == work.work_id
                for r in requests[1:])
+
+
+def test_missing_checkout_preserves_durable_commit_outputs(commit_env, monkeypatch):
+    env = commit_env
+    transports = _detached_commit_transport(monkeypatch)
+    _, run_id = _launch(env["state"], [
+        "run", "--durable", "TEST", "--transfer", "commit", "--output", "out/", "--",
+        *_py(_write("out/result.txt", "result")),
+    ])
+    transports["TEST"].unreachable = False
+    transports["TEST"].finish(run_id)
+    project = env["project"]
+    monkeypatch.chdir(project.parent)
+    project.rename(project.with_name("archived"))
+    assert main(["resume", run_id]) == cli.EXIT_TRANSFER
+    assert not project.exists()
+    summary = _summary(env["state"], run_id)
+    assert summary["work"]["state"] == "retained"
+    assert (Path(summary["work"]["tree"]) / "out" / "result.txt").read_text() == "result"
+    assert _lease_fences(env) == {run_id: ["out/"]}
+    assert main(["resolve-unknown", run_id, "--confirmed-ended"]) == EXIT_OK

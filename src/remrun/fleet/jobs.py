@@ -7,6 +7,8 @@ collapsed into an empty list.
 """
 from __future__ import annotations
 
+import re
+import shlex
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from threading import Lock
@@ -14,7 +16,7 @@ from typing import Any, Callable
 
 from .. import _job_observer
 from ..models import Device
-from ..job_observation import device_registry_root
+from ..job_observation import RegistryRetirement, device_registry_root
 from ..transport import TransportError, make_transport
 
 _QUERY_STATUSES = {"ok", "partial", "unknown", "unsupported"}
@@ -105,11 +107,17 @@ def probe_device(
     sample_interval: float = 0.2,
     timeout: float = 45.0,
     local: bool = False,
+    retirement: RegistryRetirement | None = None,
 ) -> TargetJobsView:
     """Query one target. Never raises and never maps failure to zero jobs."""
     try:
         if local:
-            payload = _job_observer._query(device_registry_root(device), sample_interval)
+            root = device_registry_root(device)
+            if retirement:
+                payload = _job_observer._retire_rows(root, dry_run=retirement.dry_run,
+                                                     row_id=retirement.row_id)
+            else:
+                payload = _job_observer._query(root, sample_interval)
         else:
             transport = make_transport(device)
             query = getattr(transport, "query_observed_jobs", None)
@@ -120,12 +128,25 @@ def probe_device(
                     status="unsupported",
                     detail="transport has no target-local active-job query",
                 )
-            payload = query(sample_interval=sample_interval, timeout=timeout)
+            options = {"retirement": retirement} if retirement else {}
+            payload = query(sample_interval=sample_interval, timeout=timeout, **options)
         if not isinstance(payload, dict) or payload.get("schema") != 1:
             raise ValueError("observer returned an invalid document")
         status = str(payload.get("status", "unknown")).lower()
         if status not in _QUERY_STATUSES:
             raise ValueError("observer returned an invalid status")
+        if retirement and status in {"ok", "partial"}:
+            rows = payload.get("retirements")
+            if not isinstance(rows, list):
+                raise ValueError("observer omitted the retirement report")
+            for row in rows:
+                if (not isinstance(row, dict) or not isinstance(row.get("row_id"), str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", row["row_id"])
+                        or row.get("status") not in {"retired", "would retire", "live", "cannot prove ended"}):
+                    raise ValueError("observer returned an invalid retirement row")
+                if row["status"] == "cannot prove ended":
+                    row["command"] = shlex.join(["remrun", "fleet", "jobs", "--device", device.name,
+                                                 "--retire-row", row["row_id"], "--confirmed-ended"])
         raw_jobs = payload.get("jobs")
         if not isinstance(raw_jobs, list):
             raise ValueError("observer jobs is not a list")
@@ -199,6 +220,7 @@ def probe_fleet(
     sample_interval: float = 0.2,
     timeout: float = 45.0,
     local_names: set[str] | None = None,
+    retirement: RegistryRetirement | None = None,
     on_event: Callable[[str, str, TargetJobsView | None], None] | None = None,
 ) -> list[TargetJobsView]:
     """Query targets concurrently while returning views in configured order."""
@@ -215,6 +237,7 @@ def probe_fleet(
             device,
             sample_interval=sample_interval,
             timeout=timeout,
+            retirement=retirement,
             local=device.name.casefold() in (local_names or set()),
         )
         if on_event:

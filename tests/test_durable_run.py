@@ -2050,7 +2050,7 @@ def test_cancel_of_a_run_that_already_finished_behaves_like_resume(durable_env, 
     assert "cancel" not in summary
 
 
-def test_cancel_is_restricted_to_the_creating_controller_and_project(
+def test_cancel_is_restricted_to_the_creating_controller(
     durable_env, monkeypatch
 ):
     holder = _install_fake(monkeypatch, "detached")
@@ -2067,8 +2067,11 @@ def test_cancel_is_restricted_to_the_creating_controller_and_project(
     other = durable_env["project"].parent / "proj2"
     other.mkdir()
     monkeypatch.chdir(other)
-    assert main(["cancel", run_id]) == EXIT_INTERNAL
     assert fake.cancel_calls == []
+    assert main(["cancel", run_id]) == 137
+    assert len(fake.cancel_calls) == 1
+    assert not (other / "partial.txt").exists()
+    assert (durable_env["project"] / "partial.txt").exists()
 
 
 def test_confirmed_stop_without_a_recorded_exit_stays_unknown(
@@ -2309,3 +2312,48 @@ def test_posix_cancel_observed_requires_the_exact_confirmed_receipt(tmp_path, mo
          "--metadata-b64", observation.encoded()],
         "/projects/project",
     )
+
+
+@pytest.mark.parametrize("verb", ["resume", "cancel", "resolve-unknown"])
+def test_recover_by_id_after_checkout_removed(durable_env, monkeypatch, verb):
+    project = durable_env["project"]
+    # A checkout-specific rule cannot be rebuilt from its parent after removal.
+    cfg = project / "do" / "remrun"
+    cfg.mkdir(parents=True)
+    (cfg / "remrun.toml").write_text('[transfer]\nexclude = ["scratch/**"]\n')
+    fake, run_id = _detached_untransferred_run(durable_env, monkeypatch)
+    monkeypatch.chdir(project.parent)
+    project.rename(project.with_name("archived"))
+    if verb == "resolve-unknown":
+        assert main([verb, run_id, "--confirmed-ended"]) == EXIT_OK
+        assert _run_fences(durable_env["state"]) == set()
+    else:
+        fake.stdout = "recovered output"
+        if verb == "resume":
+            fake.status.update(state="complete", wrapper_exit_code=0)
+        assert main([verb, run_id]) == (137 if verb == "cancel" else EXIT_OK)
+        journal = durable_env["state"] / "runs" / run_id
+        assert (journal / "stdout.log").read_text() == fake.stdout
+        assert _summary(durable_env["state"], run_id)["plan"] == json.loads(
+            (journal / "durable.json").read_text()
+        )["plan"]
+        assert fake.cleanup_calls == 1
+    assert not project.exists()
+
+
+def test_missing_checkout_refuses_durable_pullback(durable_env, monkeypatch, capsys):
+    project = durable_env["project"]
+    fake, run_id = _detached_run(durable_env, monkeypatch)
+    fake.stdout = "completed remotely"
+    fake.status.update(state="complete", wrapper_exit_code=0)
+    (durable_env["remote_project"] / "result.txt").write_text("remote result")
+    monkeypatch.chdir(project.parent)
+    project.rmdir()
+    assert main(["resume", run_id]) == cli.EXIT_TRANSFER
+    assert "pullback refused" in capsys.readouterr().err
+    assert not project.exists()
+    assert (durable_env["state"] / "runs" / run_id / "stdout.log").read_text() == fake.stdout
+    assert _summary(durable_env["state"], run_id)["command_exit_code"] == 0
+    assert fake.cleanup_calls == 1
+    assert main(["resume", run_id]) == cli.EXIT_TRANSFER
+    assert fake.cleanup_calls == 1

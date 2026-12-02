@@ -23,6 +23,7 @@ import argparse
 import base64
 import ctypes
 import errno
+import hashlib
 import json
 import ntpath
 import os
@@ -501,6 +502,8 @@ def _windows_processes() -> dict[int, ProcessRow]:
             )
             entry.dwSize = ctypes.sizeof(entry)
             ok = bool(k32.Process32NextW(snap, ctypes.byref(entry)))
+        if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+            raise OSError(ctypes.get_last_error(), "incomplete process snapshot")
     finally:
         k32.CloseHandle(snap)
     return rows
@@ -1165,62 +1168,151 @@ def _identity_state(
     return "missing"
 
 
-def _cleanup_stale_table_locked(
-    conn: sqlite3.Connection, table: str, snapshot: dict[int, ProcessRow]
+def _retirement_state(row: dict, snapshot: dict[int, ProcessRow]) -> tuple[str, str]:
+    """Use raw recorded identities: a missing witness must never inherit the root PID."""
+    if (not isinstance(row.get("token"), str) or not _SAFE.fullmatch(row["token"])
+            or not isinstance(row.get("started_at_ns"), int) or row["started_at_ns"] <= 0
+            or not isinstance(row.get("command_sha256"), str)
+            or not _HEX64.fullmatch(row["command_sha256"])):
+        return "cannot prove ended", "the registered job generation is incomplete"
+    kind = row.get("owner_kind", "legacy_child")
+    platform = "windows" if os.name == "nt" else sys.platform
+    fields = ("root",) if kind == "legacy_child" else ("root", "witness", "owner")
+    states = {}
+    for field in fields:
+        pid, identity = row.get(field + "_pid"), row.get(field + "_identity")
+        if (not isinstance(pid, int) or not 0 < pid <= 0x7fffffff
+                or not isinstance(identity, str)
+                or not re.fullmatch(rf"{platform}:{pid}:[1-9][0-9]*", identity)):
+            states[field] = "unknown"
+        else:
+            states[field] = _identity_state(pid, identity, snapshot)
+    if states["root"] == "match":
+        return "live", "the registered root PID and start time match"
+    if "unknown" in states.values():
+        return "cannot prove ended", "a recorded process generation is missing or inaccessible"
+    if kind in {"windows_job", "windows_job_v2"}:
+        if (os.name != "nt" or row.get("owner_key") != _win_job_name(row["token"])
+                or kind != "windows_job_v2"):
+            return "cannot prove ended", "the exact Windows Job Object is unverified"
+        if states["owner"] != "match":
+            return "cannot prove ended", "the Windows Job Object keeper generation is unavailable"
+        # Pin the named object before rechecking its keeper: a lost handle/name
+        # is compatible with surviving descendants even after the root exits.
+        handle = _win_open_job(row["owner_key"])
+        if handle is None:
+            return "cannot prove ended", "the registered Windows Job Object name is unavailable"
+        try:
+            if _identity_state(row["owner_pid"], row["owner_identity"]) != "match":
+                return "cannot prove ended", "the Windows Job Object keeper generation is unavailable"
+            if _win_job_pids(handle):
+                return "live", "the verified Windows Job Object has live members"
+        finally:
+            _win_close(handle)
+        return "ended", "the verified Windows Job Object is empty and the root ended"
+    if "match" in states.values():
+        return "live", "a registered process generation is still present"
+    if kind == "posix_pgid":
+        # Native observe gives the child a new group. A remote observer makes
+        # itself the group leader before publishing the child generation.
+        pgid = row.get("owner_key")
+        if os.name != "posix" or pgid not in {str(row["owner_pid"]), str(row["root_pid"])}:
+            return "cannot prove ended", "the recorded process group is unverified"
+        try:
+            os.killpg(int(pgid), 0)
+        except ProcessLookupError:
+            pass
+        else:
+            return "cannot prove ended", "a process group with the recorded ID still exists"
+    elif kind not in {"legacy_child", "controller_operation"}:
+        return "cannot prove ended", "the ownership kind is unverified"
+    return "ended", "the registered processes ended or their PIDs have different start times"
+
+
+def _retire_table_locked(
+    conn: sqlite3.Connection, table: str, snapshot: dict[int, ProcessRow] | None, *,
+    dry_run: bool = False, row_id: str | None = None, report: list[dict] | None = None,
 ) -> int:
     if table not in {LEGACY_TABLE, OWNED_TABLE}:
         raise RegistryError("unsupported active-job table")
-    rows = conn.execute(
-        f"SELECT token,root_pid,root_identity,owner_kind,owner_key,"
-        f"witness_pid,witness_identity FROM {table} LIMIT ?",
-        (MAX_DB_ROWS_READ,),
+    cursor = conn.cursor()
+    cursor.row_factory = sqlite3.Row
+    rows = cursor.execute(
+        f"SELECT * FROM {table} ORDER BY token LIMIT ?", (MAX_DB_ROWS_READ,)
     ).fetchall()
     if len(rows) > MAX_ACTIVE_JOBS:
         raise RegistryError(f"{table} exceeds its hard row bound")
     removed = 0
-    for token, pid, identity, owner_kind, owner_key, witness_pid, witness_identity in rows:
-        kind = str(owner_kind or "legacy_child")
-        stale = False
-        if kind == "legacy_child":
-            stale = _identity_state(int(pid), str(identity), snapshot) in {"missing", "mismatch"}
-        elif kind == "posix_pgid":
-            try:
-                pgid = int(str(owner_key))
-            except (TypeError, ValueError):
-                pgid = -1
-            witness_state = _identity_state(
-                int(witness_pid or pid), str(witness_identity or identity), snapshot
-            )
-            if witness_state == "match":
-                stale = False
-            elif pgid > 0 and any(row.pgid == pgid for row in snapshot.values()):
-                # A surviving group without its exact witness is retained but will
-                # be reported UNKNOWN; launch-time cleanup must not turn doubt into
-                # a false completion claim.
-                stale = False
+    for raw in rows:
+        row = dict(raw)
+        if report is not None:
+            # Bind manual confirmation to one physical table and the entire
+            # published generation, including subsequent root/witness updates.
+            generation = hashlib.sha256(json.dumps([table, row], sort_keys=True).encode()).hexdigest()
+            if row_id is not None and generation != row_id:
+                continue
+        expected_schema = REGISTRY_SCHEMA if table == LEGACY_TABLE else OWNED_REGISTRY_SCHEMA
+        if row["schema"] != expected_schema:
+            raise RegistryError(f"unsupported record schema in {table}")
+        try:
+            if snapshot is None:
+                state, detail = "cannot prove ended", "the process snapshot is unavailable"
             else:
-                stale = witness_state in {"missing", "mismatch"}
-        elif kind == "controller_operation":
-            stale = _identity_state(
-                int(witness_pid or pid), str(witness_identity or identity), snapshot
-            ) in {"missing", "mismatch"}
-        elif kind in {"windows_job", "windows_job_v2"}:
-            if os.name != "nt":
-                stale = False
+                state, detail = _retirement_state(row, snapshot)
+        except (OSError, RegistryError) as exc:
+            state, detail = "cannot prove ended", str(exc)
+        if state == "ended" or (row_id is not None and state == "cannot prove ended"):
+            if row_id is not None:
+                detail = "operator confirmed this registry generation ended"
+            if dry_run:
+                state = "would retire"
             else:
-                try:
-                    pids = _windows_job_pids_by_name(str(owner_key))
-                except Exception:
-                    stale = False
-                else:
-                    # A missing name is not proof of completion. Windows removes a
-                    # temporary object's namespace entry when the last handle closes
-                    # even while process references keep the Job alive.
-                    stale = pids is not None and not pids
-        if stale:
-            conn.execute(f"DELETE FROM {table} WHERE token=?", (token,))
-            removed += 1
+                conn.execute(f"DELETE FROM {table} WHERE token=?", (row["token"],))
+                removed += 1
+                state = "retired"
+        if report is not None:
+            report.append({"row_id": generation, "job_id": row["job_id"], "project": row["project"],
+                           "status": state, "detail": detail})
     return removed
+
+
+def _retire_rows(root: Path, *, dry_run: bool, row_id: str | None) -> dict:
+    path = _db_path(root)
+    rows = []
+    errors = []
+    if path.exists():
+        # Never create or migrate a registry to inspect it. Hold the writer lock
+        # across reading the rows, sampling ownership and removing exact generations.
+        mode = "ro" if dry_run else "rw"
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=" + mode, uri=True)
+        try:
+            conn.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
+            schema = conn.execute("SELECT value FROM registry_meta WHERE key='schema'").fetchone()
+            if schema != (str(REGISTRY_SCHEMA),):
+                raise RegistryError("unsupported active-job registry schema")
+            tables = [entry[0] for entry in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN (?,?) ORDER BY name",
+                (LEGACY_TABLE, OWNED_TABLE),
+            )]
+            if not tables:
+                raise RegistryError("active-job registry contains no recognized record table")
+            try:
+                snapshot = _processes()
+            except (OSError, RuntimeError) as exc:
+                snapshot = None
+                errors.append({"kind": "process_query_failed", "detail": str(exc)})
+            for table in tables:
+                _retire_table_locked(conn, table, snapshot, dry_run=dry_run, row_id=row_id,
+                                     report=rows)
+            conn.commit()
+        finally:
+            conn.close()
+    if row_id is not None and not rows:
+        errors.append({"kind": "generation_missing", "detail": "no row matches the confirmed generation"})
+    if row_id is not None and rows and rows[0]["status"] == "live":
+        errors.append({"kind": "still_live", "detail": "the confirmed row still has a live process"})
+    return {"schema": QUERY_SCHEMA, "status": "partial" if errors else "ok", "jobs": [],
+            "retirements": rows, "errors": errors}
 
 
 def _cleanup_stale_locked(conn: sqlite3.Connection) -> int:
@@ -1231,7 +1323,7 @@ def _cleanup_stale_locked(conn: sqlite3.Connection) -> int:
         # never evidence that every registered job ended.
         return 0
     return sum(
-        _cleanup_stale_table_locked(conn, table, snapshot)
+        _retire_table_locked(conn, table, snapshot)
         for table in (LEGACY_TABLE, OWNED_TABLE)
     )
 
@@ -2741,6 +2833,11 @@ def _parser() -> argparse.ArgumentParser:
     query_parser = sub.add_parser("query")
     query_parser.add_argument("--state-root", required=True)
     query_parser.add_argument("--sample-interval", type=float, default=0.2)
+    retire = query_parser.add_mutually_exclusive_group()
+    retire.add_argument("--retire-ended", action="store_true")
+    retire.add_argument("--retire-row")
+    query_parser.add_argument("--confirmed-ended", action="store_true")
+    query_parser.add_argument("--dry-run", action="store_true")
     keeper = sub.add_parser("hold-windows-job")
     keeper.add_argument("--state-root", required=True)
     keeper.add_argument("--token", required=True)
@@ -2785,7 +2882,16 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("Windows keeper job name does not match its token")
         return _run_windows_handle_keeper(root, token, expected)
     try:
-        payload = _query(root, args.sample_interval)
+        if args.retire_row is not None and not _HEX64.fullmatch(args.retire_row):
+            raise ValueError("invalid row generation")
+        if args.confirmed_ended != (args.retire_row is not None):
+            raise ValueError("--retire-row requires --confirmed-ended")
+        if args.retire_ended or args.retire_row is not None:
+            payload = _retire_rows(root, dry_run=args.dry_run, row_id=args.retire_row)
+        elif args.dry_run:
+            raise ValueError("--dry-run requires retirement")
+        else:
+            payload = _query(root, args.sample_interval)
     except Exception as exc:
         payload = {
             "schema": QUERY_SCHEMA,

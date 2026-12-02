@@ -45,6 +45,7 @@ from .isolated import (
     forget_work_target,
     lease_conflicts,
     remove_commit_work,
+    retain_commit_work,
     seed_commit_tree,
     work_paths,
 )
@@ -54,7 +55,7 @@ from .job_observation import (
 )
 from .manifest import sha256_file
 from .memory_guard import MIB, MemoryAdmissionResult, MemoryReservation
-from .models import RunPlan, WorkloadSpec
+from .models import ProjectContext, RunPlan, WorkloadSpec
 from .output import Reporter, emit_json_document
 from .planner import TRANSFER_MODES, make_run_plan
 from .project import (
@@ -254,6 +255,12 @@ def split_command(argv: list[str]) -> tuple[list[str], list[str]]:
 
 
 _JOB_LABEL_LIMIT = 64
+
+
+def _recovery_id(value: str) -> str:
+    if not value or value in {".", ".."} or any(c in value for c in "/\\:\x00"):
+        raise argparse.ArgumentTypeError("expected a run ID, not a path")
+    return value
 
 
 def _job_label(value: str) -> str:
@@ -538,7 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="short label shown by `fleet jobs`, e.g. 'regen 2019'")
 
     p = sub.add_parser("resume", help="Resume an exact controller-owned durable run")
-    p.add_argument("run_id", help="the exact durable run ID")
+    p.add_argument("run_id", type=_recovery_id, help="the exact durable run ID")
     p.add_argument("--no-wait", action="store_true", help="report a running state and return")
     p.add_argument("--json", action="store_true")
 
@@ -546,7 +553,7 @@ def build_parser() -> argparse.ArgumentParser:
         "cancel",
         help="Stop an exact controller-owned durable run, then finalize it like resume",
     )
-    p.add_argument("run_id", help="the exact durable run ID")
+    p.add_argument("run_id", type=_recovery_id, help="the exact durable run ID")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("status", help="Show recent remrun status")
@@ -580,7 +587,7 @@ def build_parser() -> argparse.ArgumentParser:
         "resolve-unknown",
         help="Clear a controller-local unknown-completion hazard after confirming the run ended",
     )
-    p.add_argument("run_id", help="the exact unknown run ID reported by remrun")
+    p.add_argument("run_id", type=_recovery_id, help="the exact unknown run ID reported by remrun")
     p.add_argument(
         "--confirmed-ended",
         action="store_true",
@@ -1508,7 +1515,7 @@ def _unknown_completion_guidance(hazard: dict[str, object], *, per_run: bool = F
         # also leases its declared outputs, which resume pulls back.
         outputs = hazard.get("outputs")
         first = (
-            f"run `remrun resume {run_id}` from this project: it reattaches, waits and "
+            f"run `remrun resume {run_id}` on this controller: it reattaches, waits and "
             "finalizes. Only if resume reports the target's durable state is missing or "
             "failed, use"
             if _durable_record_path(run_dir(run_id)).is_file()
@@ -1532,7 +1539,7 @@ def _unknown_completion_guidance(hazard: dict[str, object], *, per_run: bool = F
         return (
             f"project is blocked by durable run {run_id}, whose completion this controller "
             "has not yet confirmed; do not retry this project. First run "
-            f"`remrun resume {run_id}` from this project: it reattaches, waits, finalizes "
+            f"`remrun resume {run_id}` on this controller: it reattaches, waits, finalizes "
             "and pulls outputs back. Only if resume reports the target's durable state is "
             "missing or failed, use a read-only process/artifact probe to prove the command "
             f"ended, then run `remrun resolve-unknown {run_id} --confirmed-ended`"
@@ -4809,7 +4816,7 @@ def _detached_durable(
     """
     guidance = (
         f"the job keeps running on {record['target']}; run `remrun resume {record['run_id']}` "
-        "from this project to wait for it, finalize, and pull its outputs back"
+        "to wait for it, finalize, and pull its outputs back"
     )
     summary = read_json(summary_path) or {"run_id": record["run_id"]}
     summary.update(
@@ -4929,14 +4936,14 @@ def _finalize_durable_run(
     if blocked is not None:
         guidance = (
             f"if that `remrun cancel {run_id}` is still running, run `remrun resume "
-            f"{run_id}` from this project after it ends; otherwise use a read-only "
+            f"{run_id}` after it ends; otherwise use a read-only "
             "process/artifact probe to prove the command's processes ended, then run "
             f"`remrun resolve-unknown {run_id} --confirmed-ended`"
         )
         summary = existing if isinstance(existing, dict) else {"run_id": run_id}
         summary.update(
             phase="durable_wait", completion_state="unknown", terminal=True,
-            error=blocked, guidance=guidance, durable=True, plan=plan.as_dict(),
+            error=blocked, guidance=guidance, durable=True, plan=record["plan"],
         )
         write_json(summary_path, summary)
         reporter.event("completion_unknown", run_id=run_id, reason=blocked, guidance=guidance)
@@ -4989,7 +4996,7 @@ def _finalize_durable_run(
             "terminal": True,
             "exit_code": EXIT_INFRA,
             "durable": True,
-            "plan": plan.as_dict(),
+            "plan": record["plan"],
         })
         try:
             transport.durable_cleanup(run_id, _durable_record_token(record))
@@ -5025,7 +5032,7 @@ def _finalize_durable_run(
         "durable": True,
         "bootstrap": record.get("bootstrap"),
         **verify_fields,
-        "plan": plan.as_dict(),
+        "plan": record["plan"],
     })
 
     if commit and plan.admission is not None:
@@ -5067,7 +5074,17 @@ def _finalize_durable_run(
     backup_root = conflict_dir(run_id) / "backup"
     post = None
     commit_final = None
-    if untransferred:
+    needs_pullback = commit or (not untransferred and not record["no_pullback"])
+    missing_destination = needs_pullback and (
+        plan.checkout_missing or not plan.project.local_project_root.is_dir()
+    )
+    if missing_destination:
+        refusal = f"pullback refused: saved checkout {plan.project.local_project_root} is missing"
+        reporter.event("transfer_error", phase="pullback", message=refusal)
+        if commit:
+            retained = retain_commit_work(plan, run_id, work, refusal, reporter.event)
+            verify_fields["work"] = {**work, "state": retained, "reason": refusal}
+    elif untransferred:
         # No launch manifests exist for this run (both read back empty), so a pullback
         # here would treat every target path as a command output. Outputs stay put.
         pass
@@ -5098,7 +5115,7 @@ def _finalize_durable_run(
                 "error": str(exc),
                 "durable": True,
                 **verify_fields,
-                "plan": plan.as_dict(),
+                "plan": record["plan"],
             })
             return failed_exit
         post = commit_final.post
@@ -5142,7 +5159,7 @@ def _finalize_durable_run(
                 "command_exit_code": command_exit_code,
                 "error": str(exc),
                 "durable": True,
-                "plan": plan.as_dict(),
+                "plan": record["plan"],
             })
             return failed_exit
         write_manifest(rdir / "post_remote_manifest.json", post.post_remote_manifest)
@@ -5167,6 +5184,8 @@ def _finalize_durable_run(
     )
     if guard_failed:
         final_exit = EXIT_GUARD
+    elif missing_destination:
+        final_exit = EXIT_TRANSFER
     elif result.exit_code != 0:
         final_exit = result.exit_code
     elif postrun_unresolved:
@@ -5198,9 +5217,17 @@ def _finalize_durable_run(
         "durable": True,
         "bootstrap": record.get("bootstrap"),
         **verify_fields,
-        "plan": plan.as_dict(),
+        "plan": record["plan"],
     }
-    if commit_final is not None and commit_final.undelivered:
+    if missing_destination:
+        checkpoint["error"] = refusal
+        checkpoint["guidance"] = (
+            f"outputs remain at {work['tree'] if commit else remote_root} on {plan.target.name}; "
+            f"recover them before clearing the fence with "
+            f"`remrun resolve-unknown {run_id} --confirmed-ended`"
+        )
+        reporter.event("pullback_refused", run_id=run_id, guidance=checkpoint["guidance"])
+    elif commit_final is not None and commit_final.undelivered:
         # An output not cleanly delivered lives only in the retained tree: the fence
         # stays, and the summary goes straight to complete, so `resume` never reaches
         # the finalization_complete step that clears it.
@@ -5342,7 +5369,7 @@ def _poll_durable(
                 "error": status.get("error", "durable target state failed closed"),
                 "durable": True,
                 **saved,
-                "plan": plan.as_dict(),
+                "plan": record["plan"],
             })
             reporter.event(
                 "completion_unknown",
@@ -5376,7 +5403,7 @@ def _poll_durable(
                     "error": str(exc),
                     "durable": True,
                     **saved,
-                    "plan": plan.as_dict(),
+                    "plan": record["plan"],
                 })
                 reporter.event(
                     "completion_unknown", run_id=run_id,
@@ -5432,7 +5459,7 @@ def _poll_durable(
                 "error": str(exc),
                 "durable": True,
                 **saved,
-                "plan": plan.as_dict(),
+                "plan": record["plan"],
             })
             reporter.event(
                 "completion_unknown",
@@ -5467,7 +5494,7 @@ def _poll_durable(
                 "error": str(exc),
                 "durable": True,
                 **saved,
-                "plan": plan.as_dict(),
+                "plan": record["plan"],
             })
             return EXIT_INFRA
 
@@ -5710,41 +5737,57 @@ def _load_resume_plan(
     ):
         raise UnknownCompletionHazardError("saved durable plan is malformed")
     config = load_config()
+    project_id = record.get("project_id")
+    if (not isinstance(project_id, str) or not project_id
+            or project_id != saved_project.get("project_id")
+            or not isinstance(saved_target.get("name"), str)
+            or record.get("target") != saved_target.get("name")
+            or not isinstance(record.get("no_pullback"), bool)
+            or not all(isinstance(token, str) for token in command)):
+        raise UnknownCompletionHazardError("saved durable identity is malformed")
+    base = project_root_base(config)
+    root = (base / project_id).resolve()
     local_cwd = Path(str(saved_project.get("local_cwd", "")))
-    plan = make_run_plan(
-        cwd=local_cwd,
-        config=config,
-        target_name=str(saved_target.get("name", "")),
-        command=[str(token) for token in command],
-        scope_name=saved_plan.get("write_scope"),
-        json_events=False,
-        requested_workload=None,
-        allow_default_workload=False,
-        transfer_mode=saved_mode,
-        verify=saved_paths["verify"],
-        outputs=saved_paths["outputs"],
-        inputs=saved_paths["inputs"],
-    )
-    plan = replace(plan, target_reason=saved_reason, label=saved_label,
-                   admission=saved_admission)
-    if plan.as_dict() != saved_plan:
-        raise UnknownCompletionHazardError(
-            "current project/config no longer matches the exact saved durable plan"
+    if (not root.is_relative_to(base) or root == base
+            or root.relative_to(base).as_posix() != project_id
+            or str(root) != saved_project.get("local_project_root")
+            or local_cwd != local_cwd.resolve() or not local_cwd.is_relative_to(root)
+            or local_cwd.relative_to(root).as_posix() != saved_project.get("relative_cwd")):
+        raise UnknownCompletionHazardError("saved durable project path does not match its identity")
+    if root.is_dir():
+        plan = make_run_plan(
+            cwd=local_cwd, config=config, target_name=saved_target["name"],
+            command=command, scope_name=saved_plan.get("write_scope"), json_events=False,
+            requested_workload=None, allow_default_workload=False, transfer_mode=saved_mode,
+            verify=saved_paths["verify"], outputs=saved_paths["outputs"], inputs=saved_paths["inputs"],
         )
+        plan = replace(plan, target_reason=saved_reason, label=saved_label, admission=saved_admission)
+        if plan.as_dict() != saved_plan:
+            raise UnknownCompletionHazardError(
+                "current project/config no longer matches the exact saved durable plan"
+            )
+    else:
+        # Only the recovery lock, target and admission grant are actionable. The
+        # serialized launch plan remains authoritative in every recovery checkpoint.
+        target = config.devices.get(saved_target["name"])
+        scope = saved_plan.get("write_scope")
+        if (target is None or saved_mode not in TRANSFER_MODES
+                or (scope is not None and not isinstance(scope, str))):
+            raise UnknownCompletionHazardError("saved durable plan is malformed")
+        plan = RunPlan(
+            target=target, project=ProjectContext(root, project_id, saved_project["relative_cwd"],
+                                                  local_cwd),
+            command=command, transfer_mode=saved_mode, project_config_path=None,
+            write_scope=scope, admission=saved_admission, checkout_missing=True,
+        )
+        if plan.as_dict()["target"] != saved_target:
+            raise UnknownCompletionHazardError("current target differs from saved durable target")
     if plan.target.kind not in {"ssh-posix", "ssh-powershell"}:
         raise UnknownCompletionHazardError("saved durable target transport is unsupported")
     saved_controller = record.get("controller")
     if not isinstance(saved_controller, str) or controller_label() != saved_controller:
         raise UnknownCompletionHazardError(
             "resume is restricted to the controller that created the durable run"
-        )
-    current = detect_project(Path.cwd(), config)
-    if (
-        current.project_id != plan.project.project_id
-        or current.local_project_root.resolve() != plan.project.local_project_root.resolve()
-    ):
-        raise UnknownCompletionHazardError(
-            "resume must run from the same saved controller project"
         )
     summary_path = rdir / "summary.json"
     return plan, record, rdir, summary_path, config
@@ -6084,7 +6127,7 @@ def cmd_cancel(args: argparse.Namespace, reporter: Reporter) -> int:
                         "completion_unknown", run_id=run_id,
                         reason="the stop was confirmed but the target has not recorded "
                                "the command's exit yet",
-                        guidance=f"run `remrun resume {run_id}` from this project",
+                        guidance=f"run `remrun resume {run_id}`",
                     )
                     return EXIT_INFRA
                 time.sleep(0.5)
@@ -6121,32 +6164,40 @@ def cmd_resolve_unknown(args: argparse.Namespace, reporter: Reporter) -> int:
     """
     if not args.confirmed_ended:  # argparse requires it; retain a direct-call guard.
         raise ValueError("--confirmed-ended is required")
-    config = load_config()
-    project = detect_project(Path.cwd(), config)
-    hazard = read_unknown_completion_hazard(project.project_id)
+    summary_path = run_dir(args.run_id) / "summary.json"
+    summary = read_json(summary_path)
+    if not isinstance(summary, dict) or summary.get("run_id") != args.run_id:
+        raise UnknownCompletionHazardError(
+            f"cannot record resolution because the original summary is missing at {summary_path}"
+        )
+    # Some interrupted durable summaries carry identity only in their saved plan.
+    project_id = summary.get("project_id")
+    plan = summary.get("plan")
+    if isinstance(plan, dict) and isinstance(plan.get("project"), dict):
+        saved_id = plan["project"].get("project_id")
+        if project_id is not None and project_id != saved_id:
+            raise UnknownCompletionHazardError("saved project identities disagree")
+        project_id = saved_id
+    if not isinstance(project_id, str) or not project_id:
+        raise UnknownCompletionHazardError("original summary has no project identity")
+    hazard = read_unknown_completion_hazard(project_id)
     # An untransferred run's fence is its own record; it never blocks the project.
     per_run = hazard is None or hazard["run_id"] != args.run_id
     if per_run:
-        run_fence = read_unknown_completion_hazard(project.project_id, run_id=args.run_id)
+        run_fence = read_unknown_completion_hazard(project_id, run_id=args.run_id)
         if run_fence is not None:
             hazard = run_fence
         elif hazard is None:
             raise UnknownCompletionHazardError(
-                f"project {project.project_id!r} has no unknown-completion hazard "
+                f"project {project_id!r} has no unknown-completion hazard "
                 f"for run {args.run_id!r}"
             )
         else:
             raise UnknownCompletionHazardError(
-                f"project {project.project_id!r} is blocked by run {hazard['run_id']!r}, "
+                f"project {project_id!r} is blocked by run {hazard['run_id']!r}, "
                 f"not {args.run_id!r}"
             )
 
-    summary_path = run_dir(args.run_id) / "summary.json"
-    summary = read_json(summary_path)
-    if not isinstance(summary, dict):
-        raise UnknownCompletionHazardError(
-            f"cannot record resolution because the original summary is missing at {summary_path}"
-        )
     existing = summary.get("unknown_resolution")
     if not isinstance(existing, dict) or existing.get("action") != "confirmed-ended":
         summary["unknown_resolution"] = {
@@ -6155,14 +6206,14 @@ def cmd_resolve_unknown(args: argparse.Namespace, reporter: Reporter) -> int:
         }
         write_json(summary_path, summary)
 
-    if not clear_unknown_completion_hazard(project.project_id, args.run_id, per_run=per_run):
+    if not clear_unknown_completion_hazard(project_id, args.run_id, per_run=per_run):
         raise UnknownCompletionHazardError(
             f"unknown-completion hazard changed while resolving run {args.run_id!r}"
         )
     _release_confirmed_ended(args.run_id, str(hazard["target"]), reporter)
     reporter.event(
         "unknown_completion_resolved",
-        project_id=project.project_id,
+        project_id=project_id,
         target=hazard["target"],
         run_id=args.run_id,
         note=(

@@ -1682,3 +1682,89 @@ def test_durable_supervisor_records_a_cancelled_observed_job_as_complete(tmp_pat
                 os.killpg(int(row["owner_key"]), signal.SIGKILL)
             except (ProcessLookupError, PermissionError, ValueError):
                 pass
+
+
+@pytest.mark.parametrize(("observed", "decision"), [
+    ("absent", "retired"), ("reused", "retired"), ("live", "live"),
+    ("no-start", "cannot prove ended"),
+])
+def test_retire_ended_checks_exact_process_generation(tmp_path, monkeypatch, capsys,
+                                                     observed, decision):
+    pid = 900001
+    platform_id = {"macos": "darwin"}.get(observer._platform_name(), observer._platform_name())
+    original = observer.ProcessRow(pid, 1, f"{platform_id}:{pid}:100", 100, 0, 0, 1)
+    observer._register(tmp_path, _metadata().payload(), original)
+    if observed == "no-start":
+        conn = observer._writer(tmp_path)
+        conn.execute("UPDATE owned_jobs_v2 SET root_identity=''")
+        conn.close()
+    current = observer.ProcessRow(pid, 1, f"{platform_id}:{pid}:101", 101, 0, 0, 1)
+    rows = {pid: original} if observed == "live" else {pid: current} if observed == "reused" else {}
+    monkeypatch.setattr(observer, "_processes", lambda: rows)
+
+    def absent(_pid, _sig):
+        raise ProcessLookupError()
+
+    monkeypatch.setattr(observer.os, "kill", absent)
+    args = ["query", "--retire-ended", "--state-root", str(tmp_path)]
+    assert observer.main([*args, "--dry-run"]) == 0
+    preview = json.loads(capsys.readouterr().out)["retirements"][0]
+    assert preview["status"] == ("would retire" if decision == "retired" else decision)
+    assert len(observer._read_records(tmp_path)[0]) == 1
+    assert observer.main(args) == 0
+    row = json.loads(capsys.readouterr().out)["retirements"][0]
+    assert row["status"] == decision
+    assert len(observer._read_records(tmp_path)[0]) == int(decision != "retired")
+
+
+@pytest.mark.parametrize(("handle", "keeper_alive", "members", "status"), [
+    (None, False, set(), "cannot prove ended"),
+    (None, True, set(), "cannot prove ended"),
+    (1, False, set(), "cannot prove ended"),
+    (1, True, {301}, "live"),
+    (1, True, set(), "retired"),
+])
+def test_windows_sweep_requires_verified_job_boundary(tmp_path, monkeypatch, capsys,
+                                                     handle, keeper_alive, members, status):
+    token = "generation"
+    child = observer.ProcessRow(300, 1, "windows:300:100", 100, 0, 0, 1)
+    keeper = observer.ProcessRow(302, 1, "windows:302:101", 101, 0, 0, 1)
+    observer._register(tmp_path, _metadata().payload(), child, token=token,
+                       owner_kind="windows_job_v2", owner_key=observer._win_job_name(token),
+                       owner_process=keeper, witness=keeper)
+    monkeypatch.setattr(observer.os, "name", "nt")
+    monkeypatch.setattr(observer, "_processes", lambda: {302: keeper} if keeper_alive else {})
+    monkeypatch.setattr(observer, "_win_open_job", lambda _name: handle)
+    monkeypatch.setattr(observer, "_win_job_pids", lambda _handle: members)
+    monkeypatch.setattr(observer, "_win_close", lambda _handle: None)
+    # Pass the native Path before simulating Windows on a POSIX test host.
+    monkeypatch.setattr(observer, "_state_root", lambda _root: tmp_path)
+    assert observer.main(["query", "--state-root", str(tmp_path), "--retire-ended"]) == 0
+    assert json.loads(capsys.readouterr().out)["retirements"][0]["status"] == status
+    assert len(observer._read_records(tmp_path)[0]) == int(status != "retired")
+
+
+@pytest.mark.parametrize("group_exists", [False, True])
+def test_native_observe_sweep_checks_child_group(tmp_path, monkeypatch, capsys, group_exists):
+    child = observer.ProcessRow(300, 302, "linux:300:100", 100, 0, 0, 1, 300)
+    owner = observer.ProcessRow(302, 1, "linux:302:90", 90, 0, 0, 1, 200)
+    observer._register(tmp_path, _metadata().payload(), child, owner_kind="posix_pgid",
+                       owner_key="300", owner_process=owner, witness=child)
+    monkeypatch.setattr(observer, "_processes", lambda: {})
+
+    def absent(_pid, _signal):
+        raise ProcessLookupError()
+
+    def probe_group(pgid, sig):
+        assert (pgid, sig) == (300, 0)
+        if not group_exists:
+            raise ProcessLookupError()
+
+    monkeypatch.setattr(observer.os, "kill", absent)
+    monkeypatch.setattr(observer.os, "name", "posix")
+    monkeypatch.setattr(observer.sys, "platform", "linux")
+    monkeypatch.setattr(observer, "_state_root", lambda _root: tmp_path)
+    monkeypatch.setattr(observer.os, "killpg", probe_group, raising=False)
+    assert observer.main(["query", "--state-root", str(tmp_path), "--retire-ended"]) == 0
+    row, = json.loads(capsys.readouterr().out)["retirements"]
+    assert row["status"] == ("cannot prove ended" if group_exists else "retired")

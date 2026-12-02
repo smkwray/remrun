@@ -27,7 +27,7 @@ from typing import Any, BinaryIO, Callable, Iterable
 
 from ._durable_runner import MAX_TOKEN_CHARS
 from .frame import decode_file_frame, encode_file_frame
-from .job_observation import JobObservation, observation_warning
+from .job_observation import JobObservation, RegistryRetirement, observation_warning
 from .manifest import FileEntry, Manifest, build_manifest, sha256_file
 from .memory_guard import (
     RESERVATION_TTL_SECONDS,
@@ -2049,10 +2049,11 @@ class BaseTransport:
         )
 
     def query_observed_jobs(
-        self, *, sample_interval: float = 0.2, timeout: float = 45.0
+        self, *, sample_interval: float = 0.2, timeout: float = 45.0,
+        retirement: RegistryRetirement | None = None,
     ) -> dict[str, object]:
         """Return a target-local active-job document, or explicit unsupported."""
-        del sample_interval, timeout
+        del sample_interval, timeout, retirement
         return {
             "schema": 1,
             "status": "unsupported",
@@ -4504,7 +4505,8 @@ class SSHPosixTransport(_SSHCommon):
         )
 
     def query_observed_jobs(
-        self, *, sample_interval: float = 0.2, timeout: float = 45.0
+        self, *, sample_interval: float = 0.2, timeout: float = 45.0,
+        retirement: RegistryRetirement | None = None,
     ) -> dict[str, object]:
         address = self._address_or_resolve()
         state_root, helper = self._ensure_job_observer()
@@ -4518,6 +4520,7 @@ class SSHPosixTransport(_SSHCommon):
                 state_root,
                 "--sample-interval",
                 str(float(sample_interval)),
+                *(retirement.arguments() if retirement else ()),
             ]
         )
         # Deliberately bypass exec(): an observation query must not reserve,
@@ -5423,18 +5426,20 @@ class SSHPowerShellTransport(_SSHCommon):
         return replace(result, stderr=stderr, exit_code=code)
 
     def query_observed_jobs(
-        self, *, sample_interval: float = 0.2, timeout: float = 45.0
+        self, *, sample_interval: float = 0.2, timeout: float = 45.0,
+        retirement: RegistryRetirement | None = None,
     ) -> dict[str, object]:
         if self._ps_exe().lower() == "powershell":
             raise TransportError(_WINDOWS_POWERSHELL_UNSUPPORTED)
         address = self._address_or_resolve()
         state_root, helper = self._ensure_job_observer()
+        extra = "".join(" " + _ps_squote(arg) for arg in retirement.arguments()) if retirement else ""
         py = _ps_squote(self.device.remote_python or "python")
         script = (
             "$ErrorActionPreference='Stop'\n"
             f"& {py} '-S' {_ps_squote(helper)} 'query' '--state-root' "
             f"{_ps_squote(state_root)} '--sample-interval' "
-            f"{_ps_squote(str(float(sample_interval)))}\n"
+            f"{_ps_squote(str(float(sample_interval)))}{extra}\n"
             "exit $LASTEXITCODE"
         )
         # Raw control path: do not touch the memory-guard ledger or register the query.

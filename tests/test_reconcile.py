@@ -1636,3 +1636,26 @@ def test_batched_member_that_disagrees_with_the_manifest_is_refused(tmp_path: Pa
         pullback(transport)
     assert not (local / "out" / "part-0001.csv").exists()
     assert not list((local / "out").glob(".remrun-tmp-*"))
+
+
+def test_pullback_rechecks_checkout_after_wait_for_write_lock(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    local, remote, transport, backup = setup(tmp_path)
+    pre = reconcile(local, remote, transport, backup)
+    (Path(remote) / "result.txt").write_text("remote result")
+
+    @contextmanager
+    def removed_while_waiting(*args):
+        local.rename(local.with_name("archived"))
+        yield
+
+    monkeypatch.setattr(reconcile_module, "_local_writes", removed_while_waiting)
+    with pytest.raises(TransportError, match="pullback refused"):
+        postrun_pullback(
+            transport=transport, local_root=local, remote_root=remote, excludes=[],
+            hash_below_bytes=1000, pre_remote_manifest=pre.remote_manifest,
+            pre_local_manifest=pre.local_manifest, backup_root=backup,
+            conflict_remote_root=tmp_path / "conflicts",
+        )
+    assert not local.exists()

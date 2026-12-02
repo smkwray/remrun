@@ -846,6 +846,11 @@ def postrun_pullback(
     the same path first is seen as a local change: a saved conflict, never an
     overwrite. ``report`` receives the lock's wait and reclaim events.
     """
+    def require_checkout() -> None:
+        if not local_root.is_dir():
+            raise TransportError(f"pullback refused: saved checkout {local_root} is missing")
+
+    require_checkout()
     result = PullbackResult()
 
     post_remote = _remote_manifest(
@@ -975,6 +980,8 @@ def postrun_pullback(
                 )
             _save_remote_copies(transport, remote_root, conflict_remote_root, saves)
             result.conflicts.extend(saves)
+            if pulls:
+                require_checkout()
             outcomes = (
                 transport.pull_files(remote_root, local_root, list(pulls), destinations=pulls)
                 if pulls else {}
@@ -1022,6 +1029,7 @@ def postrun_pullback(
             next_local.pop(rel, None)
             next_remote.pop(rel, None)
 
+    require_checkout()
     result.post_remote_manifest = post_remote
     result.local_manifest_after = _build_local_manifest(
         local_root,

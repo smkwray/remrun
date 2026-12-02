@@ -20,6 +20,17 @@ from typing import Iterator
 _SAFE = re.compile(r"[^A-Za-z0-9._:@+-]+")
 
 
+@dataclass(frozen=True)
+class RegistryRetirement:
+    dry_run: bool
+    row_id: str | None = None
+
+    def arguments(self) -> list[str]:
+        args = (["--retire-row", self.row_id, "--confirmed-ended"]
+                if self.row_id is not None else ["--retire-ended"])
+        return [*args, "--dry-run"] if self.dry_run else args
+
+
 def job_observation_enabled(device: object) -> bool:
     """Return whether runs on ``device`` register in its active-job registry.
 

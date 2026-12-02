@@ -77,7 +77,7 @@ The steps that write into the local project tree (an ordinary run's preflight an
 
 ### When completion is unknown
 
-If the SSH connection resets after `command_started`, the remote command may still be running. remrun exits `4`, records `completion_state=unknown`, and refuses further runs of the project until you clear it. Check the target's processes or outputs first, then run `remrun resolve-unknown <run_id> --confirmed-ended`. For a durable run, run `remrun resume <run_id>` first; use `resolve-unknown` only if `resume` reports that the target's record is missing or failed. The fence is local to this controller's state folder.
+If the SSH connection resets after `command_started`, the remote command may still be running. remrun exits `4`, records `completion_state=unknown`, and refuses further runs of the project until you clear it. Check the target's processes or outputs first, then run `remrun resolve-unknown <run_id> --confirmed-ended`. For a durable run, run `remrun resume <run_id>` first; follow its guidance before clearing a remaining fence. The fence is local to this controller's state folder.
 
 To stop such a command by hand, signal its own process IDs. On POSIX targets, remrun's remote helper gives the command a process group of its own when job observation wraps the run, and also for telemetry or the memory guard when the SSH session has no terminal. Otherwise the command stays in the SSH session's process group, which some SSH servers share with other sessions, so never signal that group.
 
@@ -99,11 +99,13 @@ After the target acknowledges the run (the `durable_acknowledged` event), a supe
 
 While waiting, a failed status check is retried with a growing delay for up to five minutes. If the target stays unreachable, remrun stops waiting with `durable_detached` and exit `4`, and its guidance names the `remrun resume <run_id>` command to use later. `resume --no-wait`, or an interrupt after acknowledgement, stops waiting with exit `0`.
 
-`remrun resume <run_id>`, from the same controller and project, checks the saved identity, waits if needed, restores the exit code and logs, pulls outputs back once, and removes the target's record. Repeating it never runs the command or pulls outputs a second time. `--no-wait` reports the current state and returns.
+`remrun resume <run_id>`, from any directory on the creating controller, checks the saved identity, waits if needed, restores the exit code and logs, pulls outputs back once, and removes the target's record. Repeating it never runs the command or pulls outputs a second time. `--no-wait` reports the current state and returns.
+
+If the saved checkout has been removed, `resume` and `cancel` still recover the logs and command exit status and remove the completed target record. If outputs were due back, remrun reports a transfer failure, leaves the outputs on the target, and keeps the completion fence. Recover the outputs from the location in the summary, then clear the fence with `remrun resolve-unknown <run_id> --confirmed-ended` from any directory on the controller.
 
 With `--auto`, remrun may try other candidates only until it records `durable_target_bound`, just before launch. From then on the target is fixed, and an unclear launch result stops the run rather than risk starting it twice.
 
-`remrun cancel <run_id>`, from the same controller and project, stops a durable run's own processes and then finalizes it like `resume`:
+`remrun cancel <run_id>`, from any directory on the creating controller, stops a durable run's own processes and then finalizes it like `resume`:
 
 - On POSIX targets it sends SIGTERM to the run's process group, so the command can flush or checkpoint, and SIGKILL to anything still there ten seconds later. The stopped command usually reports exit code 143, or 137 if it had to be killed. On Windows it terminates the run's Job Object at once.
 - Processes the command moved to another process group, session or Job Object are not stopped.
@@ -230,6 +232,7 @@ Tasks are defined under `[fleet.tasks.<name>]` in `config/devices.toml`; start f
 
 - `resources`, `jobs`, `mesh` and `presence` only read. Resource probes read operating-system counters and never scan files. RAM, VRAM and disk show as percentages; set `[fleet.resources] usage_display = "amounts"` for used and total. On Windows, `LOAD` is ready threads per core (`q`); on POSIX it is the one-minute run queue per core (`x`), so the two are related but not equal.
 - `fleet jobs` lists runs only from targets that set `observe_jobs = true`. Set it after `native-gates/fleet_jobs_native_gate.py` passes for that target. Jobs from before the target's last boot are counted in `registry.stale_hidden` rather than shown (with a 10-minute margin for clock corrections). On Windows, a shutdown with Fast Startup enabled does not count as a boot.
+- `remrun fleet jobs --retire-ended [--device NAME] [--dry-run]` reports each registry row and retires jobs whose recorded process generations and ownership boundary prove they ended. Use `--json` for the per-target report. An unreachable target makes the sweep exit nonzero. For a row marked `cannot prove ended`, verify the job and its descendants have exited, then use the printed `--retire-row ROW_ID --confirmed-ended` command. It removes only that registry generation. A changed row requires a new check.
 - `remrun observe [--label TEXT] -- <cmd>` runs a command on this machine and registers it, so it appears in every controller's `fleet jobs` with its project, label, threads and memory. It keeps your terminal (prompts, input and Ctrl-C work normally) and returns the command's exit status. This machine must be a configured device with `observe_jobs = true`; otherwise the command still runs, unregistered, with a warning. When this controller observes jobs, each `git-sync` in progress also shows as one row.
 - A saved plan (`plan --save`) succeeds only when every item is placed exactly once. Submitting the same `PLAN_ID` again returns the original submission instead of queueing twice. `--request-id` tags a submission so `fleet status --request-id` can find it; reusing one for different work is refused. `--priority` given to `plan --save` is stored in the plan. `--preview-route` adds a live placement preview to `submit --json`.
 - `--memory-limit-mib N` on `plan`, `submit`, `run` and `fleet command` sets a hard memory limit for the job; the target must have a memory guard and room for it.
