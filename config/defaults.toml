@@ -78,7 +78,6 @@ global_exclude = [
   "**/.claude/worktrees/**",
   "**/.delegate-worktrees/**"
 ]
-large_file_warn_above_mb = 2048
 hash_small_files_below_mb = 64
 # Push guard: preflight refuses, before transferring anything, a push of more files or
 # more total bytes than this (exit 5, phase "preflight", summary `push_guard`), and

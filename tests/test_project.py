@@ -218,6 +218,15 @@ def test_malformed_deployment_excludes_raise(tmp_path: Path, devices_toml, messa
         load_config(tmp_path)
 
 
+def test_shipped_transfer_defaults_offer_no_large_file_warning():
+    # Nothing warns about large files, so the shipped config must not offer a threshold
+    # for it: a setting that cannot change behavior misleads whoever tunes it.
+    from remrun.config import load_toml
+
+    shipped = load_toml(Path(__file__).resolve().parents[1] / "config" / "defaults.toml")
+    assert "large_file_warn_above_mb" not in shipped["transfer"]
+
+
 def test_push_limits_project_overrides_defaults_and_rejects_malformed(tmp_path: Path):
     from remrun.config import push_limits
 

@@ -372,15 +372,6 @@ def admission_settings(config: RemrunConfig) -> dict[str, Any]:
     return settings
 
 
-def large_file_warn_bytes(config: RemrunConfig) -> int:
-    transfer = config.defaults.get("transfer", {})
-    mb = transfer.get("large_file_warn_above_mb", 0)
-    try:
-        return int(float(mb) * 1024 * 1024)
-    except (TypeError, ValueError):
-        return 0
-
-
 def push_limits(
     config: RemrunConfig, project_config: dict[str, Any]
 ) -> tuple[int | None, int | None]:
