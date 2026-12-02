@@ -81,7 +81,7 @@ from .resource_envelope import (
     parse_device_resource_policy,
 )
 from .resource_probe import probe_target_resources, unavailable_snapshot
-from .runenv import resolve_run_env
+from .runenv import local_command_env, resolve_run_env
 from .scopes import configured_scope_names
 from .state import (
     ProjectLock,
@@ -3993,7 +3993,7 @@ def _observe_posix(command: list[str], root: Path, observation: JobObservation) 
     terminal = None
     try:
         terminal = _claim_terminal()
-        proc = subprocess.Popen(command, process_group=0)
+        proc = subprocess.Popen(command, process_group=0, env=local_command_env())
         started.append(proc)
         if terminal is not None:
             try:
@@ -4061,7 +4061,7 @@ def _observe_windows(command: list[str], root: Path, observation: JobObservation
     proc = subprocess.Popen([
         sys.executable, "-S", str(Path(_job_observer.__file__)), "run",
         "--state-root", str(root), "--metadata-b64", observation.encoded(), "--", *command,
-    ])
+    ], env=local_command_env())
     while True:
         try:
             return _exit_status(proc.wait())
@@ -4088,7 +4088,7 @@ def cmd_observe(args: argparse.Namespace, reporter: Reporter) -> int:
             ),
             detail="command runs unobserved",
         )
-        return _exit_status(subprocess.call(command))
+        return _exit_status(subprocess.call(command, env=local_command_env()))
     project = _observed_project(Path.cwd(), config, device)
     observation = JobObservation.for_command(
         job_id=new_run_id(device.name, project),
@@ -4159,7 +4159,9 @@ def cmd_bench(args: argparse.Namespace, reporter: Reporter) -> int:
         reporter.event("bench_local_started", command=" ".join(command), cwd=str(project.local_cwd))
         t0 = time.monotonic()
         try:
-            rc = subprocess.run(command, cwd=str(project.local_cwd)).returncode
+            rc = subprocess.run(
+                command, cwd=str(project.local_cwd), env=local_command_env()
+            ).returncode
         except OSError as exc:
             reporter.event("bench_local_error", message=str(exc))
             rc = None

@@ -16,6 +16,12 @@ done
 SCRIPT_DIR="$(cd "$(dirname "$SELF")" && pwd)"
 REMRUN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 export REMRUN_ROOT
+# Commands remrun launches here get the caller's PYTHONPATH back, not this one.
+if [ -n "${PYTHONPATH+set}" ]; then
+  export REMRUN_CALLER_PYTHONPATH="set:$PYTHONPATH"
+else
+  export REMRUN_CALLER_PYTHONPATH=unset
+fi
 export PYTHONPATH="$REMRUN_ROOT/src:${PYTHONPATH:-}"
 # The project requires Python 3.11+. Some macOS hosts expose Apple's older
 # /usr/bin/python3 before a compatible Homebrew or project-tools interpreter.

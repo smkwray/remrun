@@ -36,6 +36,7 @@ from .memory_guard import (
     parse_memory_guard,
 )
 from .models import Device, ProjectContext
+from .runenv import local_command_env
 from .state import manifest_from_json
 
 # Suppress the console window that ssh/local subprocesses would otherwise flash on Windows when
@@ -2120,14 +2121,13 @@ class LocalSimTransport(BaseTransport):
             reservation = admission.reservation
         elif self.memory_guard is None and reservation is not None:
             raise TransportError("memory reservation supplied for an unguarded target")
-        merged_env = None
-        if env or path_prepend:
-            merged_env = {**os.environ, **(env or {})}
-            if path_prepend:
-                expanded = [str(Path(p).expanduser()) for p in path_prepend]
-                existing = merged_env.get("PATH", "")
-                merged_env["PATH"] = os.pathsep.join([*expanded, existing]) if existing \
-                    else os.pathsep.join(expanded)
+        # A real target never sees this controller's launcher PYTHONPATH; nor does the sim.
+        merged_env = {**local_command_env(), **(env or {})}
+        if path_prepend:
+            expanded = [str(Path(p).expanduser()) for p in path_prepend]
+            existing = merged_env.get("PATH", "")
+            merged_env["PATH"] = os.pathsep.join([*expanded, existing]) if existing \
+                else os.pathsep.join(expanded)
         Path(cwd).mkdir(parents=True, exist_ok=True)
         detailed = telemetry_request is not None
         detailed_error = ""

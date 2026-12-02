@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -3872,6 +3873,46 @@ def test_observe_in_a_terminal_lets_the_command_use_it_instead_of_stopping(env):
         pytest.fail("observe hung: the command was stopped touching its terminal")
     os.close(master)
     assert os.waitstatus_to_exitcode(status) == 3
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX launcher")
+@pytest.mark.parametrize("caller", ["libs", "", None], ids=["set", "empty", "unset"])
+def test_observed_command_gets_the_callers_pythonpath_not_the_launchers(env, caller):
+    """The launcher puts remrun's src first on PYTHONPATH. A command importing a package
+    named remrun, such as a remrun checkout's own tests, must import its own copy."""
+    repo = Path(__file__).resolve().parents[1]
+    launcher = env["remrun_root"] / "bin" / "remrun"
+    launcher.parent.mkdir()
+    shutil.copy2(repo / "bin" / "remrun", launcher)
+    (env["remrun_root"] / "src").symlink_to(repo / "src", target_is_directory=True)
+    environment = {**_observe_subprocess_env(env), "REMRUN_PYTHON": sys.executable}
+    environment.pop("PYTHONPATH")
+    if caller is not None:
+        environment["PYTHONPATH"] = caller and str(env["proj"] / caller)
+    seen = env["proj"] / "seen.json"
+    script = (
+        "import json, os, pathlib\n"
+        f"pathlib.Path({str(seen)!r}).write_text(json.dumps("
+        "[os.environ.get('PYTHONPATH'), 'REMRUN_CALLER_PYTHONPATH' in os.environ]))\n"
+    )
+
+    result = subprocess.run(
+        ["/bin/bash", str(launcher), "observe", "--", sys.executable, "-c", script],
+        cwd=env["proj"], env=environment, capture_output=True, text=True, timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "observation_unavailable" not in result.stderr  # the observed path ran
+    assert json.loads(seen.read_text()) == [environment.get("PYTHONPATH"), False]
+
+
+def test_local_sim_command_gets_the_callers_pythonpath(env, monkeypatch):
+    monkeypatch.setenv("REMRUN_CALLER_PYTHONPATH", "unset")
+    monkeypatch.setenv("PYTHONPATH", "/launcher/src:")
+    code = main(["run", "LOCAL_SIM", "--", "python", "-c",
+                 "import os; open('seen.txt', 'w').write(repr(os.environ.get('PYTHONPATH')))"])
+    assert code == EXIT_OK
+    assert (env["proj"] / "seen.txt").read_text() == "None"
 
 
 @pytest.mark.parametrize("declared", [False, None])

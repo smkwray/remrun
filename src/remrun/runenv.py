@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ntpath
+import os
 import posixpath
 import re
 from dataclasses import dataclass, field
@@ -21,6 +22,32 @@ def _check_env_name(name: str) -> str:
             "underscore are allowed (must not start with a digit)"
         )
     return name
+
+
+# The bin/remrun launchers record the caller's PYTHONPATH here, as "set:<value>" or
+# "unset", before they put remrun's own src first on it.
+CALLER_PYTHONPATH = "REMRUN_CALLER_PYTHONPATH"
+
+
+def local_command_env() -> dict[str, str]:
+    """This process's environment as a user command launched on this machine gets it.
+
+    The command sees the caller's PYTHONPATH, never the launcher's: with remrun's src
+    first on it, a command importing any package named ``remrun`` (such as a remrun
+    checkout's own tests) would import the launcher's copy. Without a launcher record
+    the environment passes unchanged.
+    """
+    env = dict(os.environ)
+    saved = env.pop(CALLER_PYTHONPATH, None)
+    if saved is None:
+        return env
+    if saved == "unset":
+        env.pop("PYTHONPATH", None)
+    elif saved.startswith("set:"):
+        env["PYTHONPATH"] = saved[len("set:"):]
+    else:
+        raise ValueError(f"{CALLER_PYTHONPATH} must be 'unset' or 'set:<value>'; got {saved!r}")
+    return env
 
 
 @dataclass(frozen=True)
