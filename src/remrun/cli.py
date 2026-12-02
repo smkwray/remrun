@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import partial
@@ -112,7 +113,7 @@ from .state import (
     write_unknown_completion_hazard,
 )
 from .transport import (
-    CommandCancelledError, CommandNotStartedError, DurablePrestartError, DurableStateError, TelemetryRequest,
+    CommandCancelledError, CommandNotStartedError, DurablePrestartError, DurableStateError, ExecResult, TelemetryRequest,
     TransportError, finalize_durable_result, make_transport,
 )
 
@@ -2087,22 +2088,53 @@ def cmd_run(args: argparse.Namespace, reporter: Reporter) -> int:
     held: dict = {}
     with ExitStack() as handlers:
         if fields is not None and threading.current_thread() is threading.main_thread():
-            for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
-                if sig is not None:
-                    handlers.callback(signal.signal, sig, signal.getsignal(sig))
-                    signal.signal(sig, signal.default_int_handler)
+            from .admission import DeclaredRunInterrupt
+
+            interrupt = DeclaredRunInterrupt()
+            for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None), signal.SIGINT):
+                if sig is None:
+                    continue
+                previous = signal.getsignal(sig)
+                if sig != signal.SIGINT or previous is signal.default_int_handler:
+                    handlers.callback(signal.signal, sig, previous)
+                    signal.signal(sig, interrupt)
         try:
             return _cmd_run(args, reporter, held, fields)
         finally:
             if "admission" in held:
                 release = partial(_release_admission, held["admission"], held["project_id"],
-                                  sorted(held["run_ids"]), reporter, held["config"])
+                                  sorted(held["run_ids"]), reporter, held["config"],
+                                  target=held["target"])
                 try:
-                    release(check_released=held["commit"])
+                    release()
                 except KeyboardInterrupt:
                     # A signal during release can lose its reply as well.
-                    release(check_released=True)
+                    release()
                     raise
+
+
+def _command_end_proven(code: object, started: object, guard: object) -> bool:
+    if guard is None:
+        return type(code) is int or started is False
+    if not isinstance(guard, dict) or guard.get("cleanup_complete", True) is not True:
+        return False
+    refused = guard.get("status") == "refused" and guard.get("command_started") is False
+    return refused or type(guard.get("command_exit_code")) is int
+
+
+def _checkpoint_unknown_result(result: ExecResult, summary_path: Path, reporter: Reporter) -> bool:
+    guard = result.memory_guard
+    if _command_end_proven(result.exit_code, True, guard):
+        return False
+    summary = read_json(summary_path)
+    summary.update(completion_state="unknown", terminal=True, ended_at=utc_now_iso(),
+                   error="target result could not confirm command completion", memory_guard=guard)
+    if isinstance(guard, dict):
+        summary["command_started"] = guard.get("command_started")
+    write_json(summary_path, summary)
+    reporter.event("completion_unknown", run_id=summary["run_id"], reason=summary["error"],
+                   guidance=summary.get("guidance"))
+    return True
 
 
 def _possibly_running(
@@ -2122,6 +2154,12 @@ def _possibly_running(
                 return run_id
             fence = read_unknown_completion_hazard(project_id, run_id=run_id)
             summary = None if confirmed_ended else read_json(run_dir(run_id) / "summary.json")
+            if isinstance(summary, dict) and summary.get("completion_state") in {
+                "command_complete", "finalization_complete", "complete", "finalization_failed",
+            } and not _command_end_proven(summary.get("command_exit_code"),
+                                          summary.get("command_started"), summary.get("memory_guard")):
+                # Older finalizers could checkpoint a guard stop with surviving processes.
+                return run_id
             if fence is not None:
                 # Only an output lease with this command's own completion checkpoint
                 # may stand after its compute grant goes back to the queue.
@@ -2154,7 +2192,7 @@ def _release_admission(
     config=None,  # noqa: ANN001
     *,
     confirmed_ended: bool = False,
-    check_released: bool = False,
+    target: str,
 ) -> None:
     """Release a run's grant unless its command may still run; never raise."""
     request_id = admission.get("request_id")
@@ -2170,9 +2208,24 @@ def _release_admission(
         from .admission import AdmissionClient
 
         client = AdmissionClient(config or load_config(), admission.get("coordinator"))
-        if check_released and client.status(str(request_id))["state"] == "released":
-            return
-        client.release(str(request_id))
+        # A declared run selects exactly one candidate. Before it has a run id,
+        # only its launcher can release. Afterwards, cancel and recovery can race it.
+        if run_ids:
+            run_id, = run_ids
+            receipt = run_dir(run_id) / "admission-released.json"
+            lock = _cancel_lock(project_id, target, run_id, reporter)
+            lock.acquire(wait_seconds=DURABLE_CANCEL_PENDING_SECONDS)
+            try:
+                if receipt.exists():
+                    if read_json(receipt) != admission:
+                        raise ValueError(f"release receipt does not match the grant at {receipt}")
+                    return
+                client.release(str(request_id))
+                write_json(receipt, admission)
+            finally:
+                lock.release()
+        else:
+            client.release(str(request_id))
     except Exception as exc:  # noqa: BLE001 - never mask the run's own outcome
         reporter.event(
             "admission_release_failed", request_id=request_id, message=str(exc),
@@ -2207,10 +2260,10 @@ def _release_after_recovery(
         )
         return
     _release_admission(plan.admission, plan.project.project_id, [run_id], reporter, config,
-                       check_released=True)
+                       target=plan.target.name)
 
 
-def _release_confirmed_ended(run_id: str, reporter: Reporter) -> None:
+def _release_confirmed_ended(run_id: str, target: str, reporter: Reporter) -> None:
     """After `resolve-unknown --confirmed-ended`: release the grant the run recorded."""
     rdir = run_dir(run_id)
     try:
@@ -2229,7 +2282,7 @@ def _release_confirmed_ended(run_id: str, reporter: Reporter) -> None:
                        message=str(exc))
         return
     _release_admission(admission, str(project.get("project_id")), [run_id], reporter, config,
-                       confirmed_ended=True, check_released=True)
+                       confirmed_ended=True, target=target)
 
 
 def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
@@ -2395,7 +2448,7 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
         def hold_grant(request: AdmissionRequest) -> None:
             grant = {"request_id": request.request_id, "coordinator": client.coordinator}
             held.update(admission=grant, project_id=plan.project.project_id, config=config,
-                        run_ids=set(), commit=plan.transfer_mode == "commit")
+                        run_ids=set(), target=request.device)
 
         try:
             document = admit_first(
@@ -2622,11 +2675,19 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
 
         t0 = time.monotonic()
         reservation_ref: dict[str, MemoryReservation | None] = {"value": reservation}
+        dispatch_begun = False
+
+        def begin_dispatch() -> None:
+            nonlocal dispatch_begun
+            if work is not None:
+                work.dispatched = True
+            dispatch_begun = True
+
         try:
             return _run_locked(args, reporter, plan, transport, remote_root, remote_cwd,
                                run_id, rdir, summary_path, started_at, t0, policy,
                                telemetry_default, attempt > 0, attempted_run_ids,
-                               resource_policy, reservation,
+                               resource_policy, reservation, begin_dispatch,
                                memory_limit_mib=memory_limit_mib,
                                predicted_rss_mb=(prediction.get("rss_mb") if prediction else None),
                                memory_reservation_ref=reservation_ref,
@@ -2647,7 +2708,15 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
                 "ended_at": utc_now_iso(),
             })
             completion_state = checkpoint.get("completion_state")
-            if completion_state == "command_complete":
+            if not dispatch_begun:
+                clear_unknown_completion_hazard(plan.project.project_id, run_id,
+                                                per_run=plan.transfer_mode != "safe")
+                _durable_record_path(rdir).unlink(missing_ok=True)
+                if work is not None:
+                    work.dispatched = False
+                checkpoint.pop("guidance", None)
+                checkpoint.update(completion_state="cancelled", command_started=False)
+            elif completion_state == "command_complete":
                 # The command's checkpoint remains authoritative: cancellation while
                 # finalizing must never turn a completed mutating command into a retry.
                 checkpoint["completion_state"] = "finalization_failed"
@@ -2709,6 +2778,7 @@ def _run_locked(
     attempted_run_ids: set[str],
     resource_policy: ResourcePolicy | None,
     memory_reservation: MemoryReservation | None,
+    begin_dispatch: Callable[[], None],
     memory_limit_mib: int | None = None,
     predicted_rss_mb: object = None,
     memory_reservation_ref: dict[str, MemoryReservation | None] | None = None,
@@ -3284,7 +3354,7 @@ def _run_locked(
             policy=policy, telemetry_default=telemetry_default, pre=pre,
             backup_root=backup_root, memory_reservation=memory_reservation,
             bootstrap_result=bootstrap_result, command=dispatch_command,
-            verify_fields=verify_fields, work=work,
+            verify_fields=verify_fields, work=work, begin_dispatch=begin_dispatch,
         )
 
     # --- execute -------------------------------------------------------------
@@ -3339,8 +3409,6 @@ def _run_locked(
         reporter=reporter, plan=plan, run_id=run_id, summary_path=summary_path,
         started_at=started_at, verified=verified,
     )
-    if work is not None:
-        work.dispatched = True  # from here the command may run; its tree is kept
     guidance = _unknown_completion_guidance(hazard, per_run=untransferred or commit)
     write_json(summary_path, {
         "run_id": run_id,
@@ -3386,6 +3454,7 @@ def _run_locked(
         if not job_observation_enabled(plan.target) or observed_exec is None:
             # Observation is dormant unless the target declares observe_jobs.
             # Third-party/test doubles continue through their established exec seam.
+            begin_dispatch()
             result = transport.exec(dispatch_command, cwd=remote_cwd, **exec_kwargs)
         else:
             observation = JobObservation.for_command(
@@ -3396,6 +3465,7 @@ def _run_locked(
                 command=dispatch_command,
                 declared_label=getattr(args, "label", None),
             )
+            begin_dispatch()
             result = observed_exec(
                 dispatch_command,
                 cwd=remote_cwd,
@@ -3486,9 +3556,9 @@ def _run_locked(
     finally:
         live_log.close()
 
-    # The transport returned a conclusive exit status. Checkpoint that fact before
-    # removing the pre-dispatch fence; pullback/receipt/profile finalization can still
-    # fail, but it cannot make the command outcome unknown again.
+    if plan.admission is not None and _checkpoint_unknown_result(result, summary_path, reporter):
+        return EXIT_INFRA
+    # Checkpoint the conclusive result before removing the fence or pulling outputs.
     command_exit_code_checkpoint = (
         result.memory_guard.get("command_exit_code")
         if isinstance(result.memory_guard, dict)
@@ -3514,7 +3584,8 @@ def _run_locked(
         "plan": plan.as_dict(),
     })
     if commit and plan.admission is not None:
-        _release_admission(plan.admission, plan.project.project_id, [run_id], reporter)
+        _release_admission(plan.admission, plan.project.project_id, [run_id], reporter,
+                           target=plan.target.name)
     if not commit:
         # A commit run's fence is also its output lease: it stands through the pullback.
         clear_unknown_completion_hazard(
@@ -4758,6 +4829,8 @@ def _finalize_durable_run(
             )
         return EXIT_INFRA
 
+    if plan.admission is not None and _checkpoint_unknown_result(result, summary_path, reporter):
+        return EXIT_INFRA
     command_exit_code_checkpoint = (
         result.memory_guard.get("command_exit_code")
         if isinstance(result.memory_guard, dict)
@@ -4787,7 +4860,7 @@ def _finalize_durable_run(
 
     if commit and plan.admission is not None:
         _release_admission(plan.admission, plan.project.project_id, [run_id], reporter,
-                           check_released=True)
+                           target=plan.target.name)
 
     for log_name, text in (("stdout.log", result.stdout), ("stderr.log", result.stderr)):
         try:
@@ -5242,6 +5315,7 @@ def _run_durable_locked(
     pre,
     backup_root: Path,
     memory_reservation: MemoryReservation | None,
+    begin_dispatch: Callable[[], None],
     bootstrap_result=None,
     command: list[str] | None = None,
     verify_fields: dict[str, object] | None = None,
@@ -5296,8 +5370,6 @@ def _run_durable_locked(
         # Refused before launch: a run that never started keeps no launch record.
         _durable_record_path(rdir).unlink(missing_ok=True)
         raise
-    if work is not None:
-        work.dispatched = True  # from here the command may run; its tree is kept
     write_json(summary_path, {
         "run_id": run_id,
         "project_id": plan.project.project_id,
@@ -5316,6 +5388,7 @@ def _run_durable_locked(
     telemetry_on = telemetry_default and not args.no_telemetry
     reporter.event("durable_launch", run_id=run_id, target=plan.target.name)
     try:
+        begin_dispatch()
         status, execution = transport.launch_durable(
             dispatch_command,
             remote_cwd,
@@ -5636,6 +5709,11 @@ def _durable_observation(record: dict[str, object], plan: RunPlan) -> JobObserva
     )
 
 
+def _cancel_lock(project_id: str, target: str, run_id: str, reporter: Reporter) -> ProjectLock:
+    return ProjectLock(f"{project_id} cancel {run_id}", target, run_id=run_id,
+                       report=reporter.event)
+
+
 def _request_durable_stop(
     *,
     reporter: Reporter,
@@ -5670,10 +5748,7 @@ def _request_durable_stop(
     # One cancel of a run at a time: the earlier evidence is read, the job signalled
     # and the outcome saved as one step, so a concurrent cancel that signals nothing
     # can never overwrite another's "signalled but unconfirmed" with "nothing sent".
-    cancel_lock = ProjectLock(
-        f"{plan.project.project_id} cancel {run_id}", plan.target.name, run_id=run_id,
-        report=reporter.event,
-    )
+    cancel_lock = _cancel_lock(plan.project.project_id, plan.target.name, run_id, reporter)
     try:
         cancel_lock.acquire(wait_seconds=DURABLE_CANCEL_PENDING_SECONDS)
     except LockError as exc:
@@ -5767,6 +5842,9 @@ def cmd_cancel(args: argparse.Namespace, reporter: Reporter) -> int:
     if isinstance(summary, dict) and summary.get("completion_state") in {
         "complete", "finalization_complete",
     }:
+        if plan.admission and run_id in _durable_run_lock(plan, run_id, reporter).live_holder_run_ids():
+            reporter.event("cancel_handed_off", run_id=run_id, state="complete")
+            return EXIT_OK
         return cmd_resume(resume_args, reporter)
     # An untransferred or commit run is fenced by its own record, not the project's.
     hazard = read_unknown_completion_hazard(
@@ -5898,7 +5976,7 @@ def cmd_resolve_unknown(args: argparse.Namespace, reporter: Reporter) -> int:
         raise UnknownCompletionHazardError(
             f"unknown-completion hazard changed while resolving run {args.run_id!r}"
         )
-    _release_confirmed_ended(args.run_id, reporter)
+    _release_confirmed_ended(args.run_id, str(hazard["target"]), reporter)
     reporter.event(
         "unknown_completion_resolved",
         project_id=project.project_id,

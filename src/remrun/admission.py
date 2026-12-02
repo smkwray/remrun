@@ -23,10 +23,12 @@ import hashlib
 import json
 import os
 import re
+import signal
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -608,14 +610,21 @@ class AdmissionClient:
         with self._ledger() as ledger:
             return ledger.withdraw(request)
 
-    def save_withdrawal(self, request: AdmissionRequest) -> None:
+    def save_withdrawal(self, request: AdmissionRequest) -> Path:
         # Bind the original authority and every digest field, including when the
         # acquire is still in flight and there is no ledger row to look up.
         data = json.dumps({"coordinator": self.coordinator, "request": asdict(request)},
                           sort_keys=True).encode("utf-8")
         path = default_state_root() / "admission" / "withdrawals" / (
             hashlib.sha256(data).hexdigest() + ".json")
-        _atomic_write_local(path, lambda tmp: tmp.write_bytes(data), mode=0o600)
+        try:
+            existing = path.read_bytes()
+        except FileNotFoundError:
+            _atomic_write_local(path, lambda tmp: tmp.write_bytes(data), mode=0o600)
+        else:
+            if existing != data:
+                raise AdmissionError(f"corrupt pending withdrawal at {path}")
+        return path
 
     def retry_withdrawals(self, report: Callable[..., None]) -> None:
         if FORWARDED_ENV in os.environ:
@@ -623,13 +632,21 @@ class AdmissionClient:
         for path in sorted((default_state_root() / "admission" / "withdrawals").glob("*.json")):
             try:
                 data = path.read_bytes()
+                if hashlib.sha256(data).hexdigest() != path.stem:
+                    raise ValueError("content digest mismatch")
+                saved = json.loads(data)
+                request = AdmissionRequest(**saved["request"])
+                coordinator = saved["coordinator"]
+                if coordinator is not None:
+                    _text(coordinator, "coordinator", required=True)
+                fields = {**asdict(request), "keys": list(request.keys)}
+                if saved != {"coordinator": coordinator, "request": fields}:
+                    raise ValueError("incomplete or malformed saved request")
             except FileNotFoundError:
                 continue  # Another controller process finished this withdrawal.
-            if hashlib.sha256(data).hexdigest() != path.stem:
-                raise AdmissionError(f"corrupt pending withdrawal at {path}")
-            saved = json.loads(data)
-            request = AdmissionRequest(**saved["request"])
-            coordinator = saved["coordinator"]
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                report("admission_unresolved", path=str(path), message=str(exc))
+                continue
             try:
                 client = self if coordinator == self.coordinator else AdmissionClient(
                     self.config, coordinator)
@@ -837,27 +854,63 @@ def _withdraw_all(
     quiet: bool = False,
 ) -> None:
     """Withdraw each request; report the ones that could not be, then raise unless quiet."""
-    pending: list[AdmissionRequest] = []
+    if not requests:
+        return
+    pending = dict.fromkeys(item.request_id for item in requests)
     error: Exception | None = None
     try:
-        for index, request in enumerate(requests):
+        # Publish the entire batch before the first interruptible ledger call.
+        with _defer_withdrawal_interrupts():
+            records = {item.request_id: client.save_withdrawal(item) for item in requests}
+        for request in requests:
             try:
                 client.withdraw(request)
-            except KeyboardInterrupt:
-                pending.extend(requests[index:])
-                raise
+                records[request.request_id].unlink(missing_ok=True)
+                del pending[request.request_id]
             except Exception as exc:  # noqa: BLE001 - attempt every request
-                pending.append(request)
                 error = error or exc
     finally:
         if pending:
-            try:
-                for request in pending:
-                    client.save_withdrawal(request)
-            finally:
-                unresolved([request.request_id for request in pending])
+            unresolved(list(pending))
     if error is not None and not quiet:
         raise error
+
+
+class DeclaredRunInterrupt:
+    """Let the first handled signal unwind the run and leave its cleanup in control."""
+
+    def __init__(self) -> None:
+        self.interrupted = False
+
+    def __call__(self, _signum, _frame) -> None:
+        if not self.interrupted:
+            self.interrupted = True
+            raise KeyboardInterrupt
+
+
+@contextmanager
+def _defer_withdrawal_interrupts() -> Iterator[None]:
+    """Let Python finish publishing all retry records before delivering an interrupt."""
+    interrupted = False
+
+    def defer(_signum, _frame):
+        nonlocal interrupted
+        interrupted = True
+
+    with ExitStack() as restore:
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+                if sig is None:
+                    continue
+                previous = signal.getsignal(sig)
+                if isinstance(previous, DeclaredRunInterrupt) or (
+                    sig == signal.SIGINT and previous is signal.default_int_handler
+                ):
+                    restore.callback(signal.signal, sig, previous)
+                    signal.signal(sig, defer)
+        yield
+    if interrupted:
+        raise KeyboardInterrupt
 
 
 def _sleep(seconds: float) -> None:

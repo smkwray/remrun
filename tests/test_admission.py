@@ -12,6 +12,7 @@ import pytest
 import remrun.admission as admission
 import remrun.cli as cli
 from remrun.admission import (
+    AdmissionClient,
     AdmissionConflict,
     AdmissionError,
     AdmissionLedger,
@@ -30,6 +31,7 @@ from remrun.resource_envelope import (
     parse_device_resource_policy,
 )
 from remrun.resource_probe import ResourceSnapshot, unavailable_snapshot
+from remrun.state import default_state_root
 
 GIB = 1024**3
 SETTLE = 60.0
@@ -64,7 +66,8 @@ def clock() -> Clock:
 
 
 @pytest.fixture
-def ledger(tmp_path: Path, clock: Clock):
+def ledger(tmp_path: Path, clock: Clock, monkeypatch):
+    monkeypatch.setenv("REMRUN_STATE_ROOT", str(tmp_path / "state"))
     with AdmissionLedger(
         tmp_path / "state", settle_seconds=SETTLE, wait_ttl_seconds=TTL, clock=clock,
     ) as opened:
@@ -385,6 +388,9 @@ class LedgerClient:
     def cancel(self, request_id: str) -> dict:
         return self.ledger.cancel(request_id)
 
+    coordinator = None
+    save_withdrawal = AdmissionClient.save_withdrawal
+
     def withdraw(self, item: AdmissionRequest) -> dict:
         return self.ledger.withdraw(item)
 
@@ -403,10 +409,6 @@ class LostReply(LedgerClient):
     def __init__(self, *args, commit: bool = True, withdraw_fails: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
         self.commit, self.withdraw_fails = commit, withdraw_fails
-        self.pending: list[AdmissionRequest] = []
-
-    def save_withdrawal(self, item: AdmissionRequest) -> None:
-        self.pending.append(item)
 
     def acquire(self, item: AdmissionRequest) -> dict:
         if self.commit:
@@ -440,7 +442,7 @@ def test_lost_acquire_reply_with_persistent_cleanup_failure_names_the_request(
                     [request("job", "alpha", cpu=4)], wait_seconds=0,
                     report=lambda _doc: None, unresolved=reported.append, clock=clock)
     assert reported == [["job"]]
-    assert client.pending == [request("job", "alpha", cpu=4)]
+    assert list((default_state_root() / "admission" / "withdrawals").glob("*.json"))
     assert ledger.status("job")["state"] == "granted"  # left, but named
 
 

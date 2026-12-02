@@ -390,11 +390,16 @@ started anything. An unreachable coordinator exits 4 (`admission_unavailable`).
 
 Each request is recorded before it is sent, so if an acquire's reply is lost, or the run
 stops while waiting, the run withdraws that exact request (see `withdraw` above) before it
-exits and launches nothing. If that cleanup cannot be confirmed, the run emits
-`admission_unresolved` with the request ids and saves the exact requests and coordinator
-in controller state. Run `remrun admit list` on that controller to retry the withdrawals.
-Each confirmed withdrawal removes its saved request. A declared run handles SIGTERM and,
-where available, SIGHUP like a keyboard interrupt.
+exits and launches nothing. Before attempting withdrawal, it saves the exact requests
+and coordinator in controller state. If cleanup cannot be confirmed, the run emits
+`admission_unresolved` with the request ids. Run `remrun admit list` on that controller
+to retry the withdrawals.
+Each confirmed withdrawal removes its saved request. An unreadable record is reported
+with its path so other requests can still be recovered.
+
+A declared run handles SIGTERM and, where available, SIGHUP when Python delivers the
+signal. On Windows, an external `os.kill(pid, SIGTERM)` uses `TerminateProcess` and
+bypasses Python cleanup.
 
 The grant is recorded under `plan.admission` in the run's `summary.json` (and a durable
 run's record), and is released only when remrun knows the command is not running:
@@ -402,7 +407,8 @@ run's record), and is released only when remrun knows the command is not running
 - a run that ends, fails, or is interrupted before its command started releases at exit;
 - a `--transfer commit` run releases compute when the command result is confirmed, before
   output delivery. A failed delivery keeps the output lease until delivery or resolution.
-- a run whose completion is unknown (a lost connection, an interrupt during the command)
+- a run whose completion is unknown (a lost connection, an interrupt during the command,
+  or a memory guard that cannot confirm the process tree ended)
   keeps its grant until `remrun resolve-unknown RUN --confirmed-ended` records the end;
 - a `--durable` run that detaches (exit 4) keeps its grant until `remrun resume RUN` or
   `remrun cancel RUN` finalizes it.

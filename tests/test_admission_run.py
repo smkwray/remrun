@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -502,16 +503,22 @@ def _count_releases(monkeypatch):
     return releases
 
 
-@pytest.mark.parametrize("durable", [False, True], ids=["ordinary", "durable"])
-def test_commit_grant_ends_before_failed_delivery(admitted, monkeypatch, durable):
-    from test_commit_run import _git, _lease_fences
+def _prepare_commit(env):
+    from test_commit_run import _git
 
-    project = admitted["project"]
+    project = env["project"]
     _git(project, "init", "-q")
     _git(project, "commit", "--allow-empty", "-qm", "base")
-    defaults = _config_path(admitted, "defaults.toml")
+    defaults = _config_path(env, "defaults.toml")
     defaults.write_text(defaults.read_text().replace(
         "[transfer]", "[transfer]\nwork_min_free_fraction = 0.0"))
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["ordinary", "durable"])
+def test_commit_grant_ends_before_failed_delivery(admitted, monkeypatch, durable):
+    from test_commit_run import _lease_fences
+
+    _prepare_commit(admitted)
     _install_fake(monkeypatch)
     releases = _count_releases(monkeypatch)
     observed = []
@@ -537,7 +544,7 @@ def test_commit_grant_ends_before_failed_delivery(admitted, monkeypatch, durable
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM] + ([signal.SIGHUP] if hasattr(signal, "SIGHUP") else []))
 @pytest.mark.parametrize("when", ["waiting", "granted", "dispatched"])
-def test_declared_signal_cleans_up_and_restores_handler(admitted, monkeypatch, sig, when):
+def test_declared_python_signal_cleans_up_and_restores_handler(admitted, monkeypatch, sig, when):
     # An innocuous previous disposition also lets a missing handler fail the test safely.
     previous = signal.signal(sig, lambda *_: None)
     old_handler = signal.getsignal(sig)
@@ -598,7 +605,12 @@ def test_fresh_admit_list_retries_lost_withdrawal_once(admitted, monkeypatch):
         acquire(client, request)
         raise AdmissionUnavailable("reply lost")
 
-    def offline(*args):
+    saved_before_withdraw = []
+
+    def offline(client, request):
+        pending = admitted["state"] / "admission" / "withdrawals"
+        saved_before_withdraw.extend(json.loads(path.read_bytes())["request"]["request_id"]
+                                     for path in pending.glob("*.json"))
         raise AdmissionUnavailable("withdrawal unreachable")
 
     _install_fake(monkeypatch)
@@ -607,6 +619,7 @@ def test_fresh_admit_list_retries_lost_withdrawal_once(admitted, monkeypatch):
     assert main(["run", "TEST", "--cpu", "1", "--", sys.executable, "-c", WRITE_RAN]) == EXIT_INFRA
     request_id, = [item["request_id"] for item in ledger.list_requests()
                    if item["request_id"] != "holder-TEST"]
+    assert saved_before_withdraw == [request_id]
     env = {**os.environ, "PYTHONPATH": str(Path(admission.__file__).resolve().parents[1])}
     argv = [sys.executable, "-m", "remrun.cli", "admit", "list", "--json"]
     first = subprocess.run(argv, env=env, capture_output=True, text=True, check=True, timeout=15)
@@ -703,3 +716,204 @@ def test_signal_during_grant_release_reconciles_the_outcome(admitted, monkeypatc
     request_id = _run_admission(admitted, _only_run_id(admitted["state"]))["request_id"]
     assert attempts == [request_id, request_id]
     assert admitted["ledger"].status(request_id)["state"] == "released"
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["ordinary", "durable"])
+@pytest.mark.parametrize(("command_code", "cleanup"), [(None, False), (137, False), (None, True)])
+def test_inconclusive_guard_keeps_compute_and_outputs(
+    admitted, monkeypatch, durable, command_code, cleanup,
+):
+    from test_commit_run import _lease_fences
+    from remrun.memory_guard import MemoryReservation
+    from remrun.transport import _finalize_guarded_result
+
+    _prepare_commit(admitted)
+    _install_fake(monkeypatch)
+    reservation = MemoryReservation(
+        lease_id="lease", lease_token="lease-token", state_root=str(admitted["state"]),
+        allowance_bytes=GIB, control_overhead_bytes=GIB, capacity_bytes=2 * GIB,
+        max_command_bytes=GIB, min_available_bytes=GIB, host_total_bytes=8 * GIB,
+        safe_concurrency=1, expires_at=time.time() + 60, command_limit_bytes=GIB,
+        allowance_basis="explicit_command_limit",
+    )
+    guard = {**asdict(reservation), "schema": 1, "status": "terminated",
+             "reason": "command_memory_limit", "command_started": True,
+             "command_exit_code": command_code, "cleanup_complete": cleanup}
+    marker = "\n__REMRUN_GUARD_RESULT_test__ " + json.dumps(guard)
+    command = f"{WRITE_RAN}; import sys; print({marker!r}, file=sys.stderr); sys.exit(125)"
+    if durable:
+        launch = _FakeDurableTransport.launch_durable
+
+        def guarded_launch(self, *args, **kwargs):
+            status, execution = launch(self, *args, **kwargs)
+            return status, {**execution, "guard_token": "test",
+                            "memory_reservation": reservation.as_dict(include_token=True)}
+
+        monkeypatch.setattr(_FakeDurableTransport, "launch_durable", guarded_launch)
+    else:
+        execute = _FakeDurableTransport.exec
+
+        def guarded_exec(self, argv, *args, **kwargs):
+            result = execute(self, argv, *args, **kwargs)
+            if command not in argv:
+                return result
+            return _finalize_guarded_result(
+                helper_exit_code=result.exit_code, stdout=result.stdout, stderr=result.stderr,
+                token="test", reservation=reservation, telemetry=None, platform_name="test",
+            )
+
+        monkeypatch.setattr(_FakeDurableTransport, "exec", guarded_exec)
+    code = main(["run", *(["--durable"] if durable else []), "TEST", "--cpu", "1",
+                 "--transfer", "commit", "--output", "ran.txt", "--", sys.executable, "-c", command])
+    run_id = _only_run_id(admitted["state"])
+    request_id = _run_admission(admitted, run_id)["request_id"]
+    assert admitted["ledger"].status(request_id)["state"] == "granted"
+    summary = cli.read_json(admitted["state"] / "runs" / run_id / "summary.json")
+    assert summary["memory_guard"]["cleanup_complete"] is cleanup
+    assert summary["completion_state"] == "unknown"
+    assert code == EXIT_INFRA and _lease_fences(admitted) == {run_id: ["ran.txt"]}
+    assert not (admitted["project"] / "ran.txt").exists()
+    assert main(["resolve-unknown", run_id, "--confirmed-ended"]) == EXIT_OK
+    assert admitted["ledger"].status(request_id)["state"] == "released"
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["ordinary", "durable"])
+@pytest.mark.parametrize("transfer", ["safe", "commit"])
+def test_signal_after_fencing_before_dispatch_releases(admitted, monkeypatch, durable, transfer):
+    _install_fake(monkeypatch)
+    publish = cli._publish_completion_fence
+    if transfer == "commit":
+        _prepare_commit(admitted)
+
+    def interrupt(**kwargs):
+        publish(**kwargs)
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(cli, "_publish_completion_fence", interrupt)
+    code = main(["run", *(["--durable"] if durable else []), "TEST", "--cpu", "1",
+                 "--transfer", transfer, *(["--output", "ran.txt"] if transfer == "commit" else []),
+                 "--", sys.executable, "-c", WRITE_RAN])
+    run_id = _only_run_id(admitted["state"])
+    request_id = _run_admission(admitted, run_id)["request_id"]
+    assert admitted["ledger"].status(request_id)["state"] == "released"
+    assert code == EXIT_CANCELLED
+    assert cli.read_unknown_completion_hazard("proj1", run_id=run_id if transfer == "commit" else None) is None
+    assert not (admitted["state"] / "runs" / run_id / "durable.json").exists()
+    assert not (admitted["remote_project"] / "ran.txt").exists()
+
+
+def test_second_signal_during_withdrawal_save_keeps_recovery(admitted, monkeypatch):
+    _install_fake(monkeypatch)
+    acquire = AdmissionClient.acquire
+    save = AdmissionClient.save_withdrawal
+    pending = admitted["state"] / "admission" / "withdrawals"
+    attempts = []
+
+    def interrupted(client, request):
+        acquire(client, request)
+        signal.raise_signal(signal.SIGTERM)
+
+    def second_signal(client, request):
+        signal.raise_signal(getattr(signal, "SIGHUP", signal.SIGTERM))
+        return save(client, request)
+
+    def unavailable(client, request):
+        attempts.append(bool(list(pending.glob("*.json"))))
+        raise AdmissionUnavailable("offline")
+
+    with monkeypatch.context() as m:
+        m.setattr(AdmissionClient, "acquire", interrupted)
+        m.setattr(AdmissionClient, "save_withdrawal", second_signal)
+        m.setattr(AdmissionClient, "withdraw", unavailable)
+        assert main(["run", "TEST", "--cpu", "1", "--", sys.executable, "-c", WRITE_RAN]) == EXIT_CANCELLED
+    saved, = pending.glob("*.json")
+    assert attempts == []  # deferred signal delivered after publication, before withdrawal
+    request_id = json.loads(saved.read_bytes())["request"]["request_id"]
+    assert admitted["ledger"].status(request_id)["state"] == "granted"
+    assert main(["admit", "list"]) == EXIT_OK
+    assert admitted["ledger"].status(request_id)["state"] == "released"
+    assert not saved.exists()
+
+
+def test_corrupt_withdrawal_does_not_block_intact_request(admitted, capsys):
+    client = AdmissionClient.for_config(load_config())
+    item = AdmissionRequest("job", "TEST", "example-project", "worker", cpu_cores=1)
+    assert client.acquire(item)["state"] == "granted"
+    client.save_withdrawal(item)
+    pending = admitted["state"] / "admission" / "withdrawals"
+    corrupt = pending / "0.json"
+    corrupt.write_bytes(b"{")
+    code = main(["admit", "list"])
+    assert admitted["ledger"].status("job")["state"] == "released"
+    assert code == EXIT_OK and list(pending.iterdir()) == [corrupt]
+    assert corrupt.read_bytes() == b"{" and str(corrupt) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("status_down", [False, True], ids=["concurrent-cancel", "status-down"])
+def test_cancel_handoff_has_one_release_owner(admitted, monkeypatch, status_down):
+    holder = _install_fake(monkeypatch, "detached")
+    monkeypatch.setattr(cli, "DURABLE_STATUS_RETRY_SECONDS", 0.0)
+    assert main(["run", "--durable", "TEST", "--cpu", "1", "--",
+                 sys.executable, "-c", WRITE_RAN]) == EXIT_INFRA
+    run_id = _only_run_id(admitted["state"])
+    request_id = _run_admission(admitted, run_id)["request_id"]
+    fake = holder["transport"]
+    fake.unreachable = False
+    query = fake.query_observed_jobs
+
+    def handoff(**kwargs):
+        jobs = query(**kwargs)
+        assert main(["cancel", run_id]) == EXIT_OK
+        return jobs
+
+    release = AdmissionClient.release
+    calls = []
+
+    concurrent = []
+
+    def overlapping_release(client, request_id):
+        calls.append(request_id)
+        if len(calls) == 1 and not status_down:
+            concurrent.append(main(["cancel", run_id]))  # terminal summary, first release still in flight
+        return release(client, request_id)
+
+    def unavailable(*args):
+        raise AdmissionUnavailable("status unavailable")
+
+    monkeypatch.setattr(fake, "query_observed_jobs", handoff)
+    monkeypatch.setattr(AdmissionClient, "release", overlapping_release)
+    if status_down:
+        monkeypatch.setattr(AdmissionClient, "status", unavailable)
+    assert main(["resume", run_id]) == 137
+    assert calls == [request_id] and concurrent == ([] if status_down else [EXIT_OK])
+    assert main(["cancel", run_id]) == 137
+    assert calls == [request_id] and admitted["ledger"].status(request_id)["state"] == "released"
+
+
+def test_declared_signal_docs_cover_windows_external_termination():
+    guide = Path(__file__).resolve().parents[1] / "docs" / "SCHEDULING_AND_TELEMETRY.md"
+    paragraph, = (p for p in guide.read_text(encoding="utf-8").split("\n\n")
+                  if "SIGHUP" in p and "SIGTERM" in p)
+    assert "Windows" in paragraph and "TerminateProcess" in paragraph
+    assert "os.kill" in paragraph and "cleanup" in paragraph
+
+
+def test_recovery_honors_guard_evidence_in_older_terminal_summary(admitted, monkeypatch):
+    _install_fake(monkeypatch, "detached")
+    monkeypatch.setattr(cli, "DURABLE_STATUS_RETRY_SECONDS", 0.0)
+    assert main(["run", "--durable", "TEST", "--cpu", "1", "--",
+                 sys.executable, "-c", WRITE_RAN]) == EXIT_INFRA
+    run_id = _only_run_id(admitted["state"])
+    request_id = _run_admission(admitted, run_id)["request_id"]
+    path = admitted["state"] / "runs" / run_id / "summary.json"
+    summary = cli.read_json(path)
+    # Older finalizers could finish delivery, clear the fence and write this summary
+    # even when the guard had surviving processes and the release hadn't succeeded.
+    summary.update(completion_state="complete", terminal=True, exit_code=cli.EXIT_GUARD,
+                   command_exit_code=137, durable_cleanup_complete=True,
+                   memory_guard={"command_started": True, "command_exit_code": 137,
+                                 "cleanup_complete": False, "status": "terminated"})
+    cli.write_json(path, summary)
+    assert cli.clear_unknown_completion_hazard("proj1", run_id)
+    main(["resume", run_id])
+    assert admitted["ledger"].status(request_id)["state"] == "granted"
