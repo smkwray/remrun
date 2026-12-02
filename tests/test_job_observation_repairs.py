@@ -49,17 +49,6 @@ def _wait_missing(pid: int, timeout: float = 5.0) -> None:
     raise AssertionError(f"pid {pid} did not exit")
 
 
-def _local_remote(_address, script, input_bytes=None, timeout=None, on_stdout=None):
-    del on_stdout
-    return subprocess.run(
-        ["/bin/bash", "-c", script],
-        input=input_bytes,
-        capture_output=True,
-        timeout=timeout,
-        check=False,
-    )
-
-
 def _transport(shell: str, state_root: Path) -> SSHPosixTransport:
     device = Device.from_mapping(
         "LOCAL",
@@ -77,7 +66,8 @@ def _transport(shell: str, state_root: Path) -> SSHPosixTransport:
     )
     transport = SSHPosixTransport(device)
     transport._address = "local"
-    transport._remote = _local_remote
+    # Route both control commands and binary file streams through local pipes.
+    transport._ssh_base = lambda _address: ["/bin/bash", "-c"]
     return transport
 
 
