@@ -403,6 +403,10 @@ class LostReply(LedgerClient):
     def __init__(self, *args, commit: bool = True, withdraw_fails: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
         self.commit, self.withdraw_fails = commit, withdraw_fails
+        self.pending: list[AdmissionRequest] = []
+
+    def save_withdrawal(self, item: AdmissionRequest) -> None:
+        self.pending.append(item)
 
     def acquire(self, item: AdmissionRequest) -> dict:
         if self.commit:
@@ -430,11 +434,13 @@ def test_lost_acquire_reply_with_persistent_cleanup_failure_names_the_request(
 ) -> None:
     # When cleanup cannot be confirmed, the caller must learn which request may be left.
     reported: list[list[str]] = []
+    client = LostReply(ledger, clock, withdraw_fails=True)
     with pytest.raises(AdmissionUnavailable):
-        admit_first(LostReply(ledger, clock, withdraw_fails=True),
+        admit_first(client,
                     [request("job", "alpha", cpu=4)], wait_seconds=0,
                     report=lambda _doc: None, unresolved=reported.append, clock=clock)
     assert reported == [["job"]]
+    assert client.pending == [request("job", "alpha", cpu=4)]
     assert ledger.status("job")["state"] == "granted"  # left, but named
 
 

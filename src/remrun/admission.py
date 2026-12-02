@@ -27,7 +27,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -48,7 +48,7 @@ from .resource_envelope import (
 )
 from .resource_probe import ResourceSnapshot, probe_target_resources, unavailable_snapshot
 from .state import default_state_root
-from .transport import BaseTransport, TransportError, make_transport
+from .transport import BaseTransport, TransportError, _atomic_write_local, make_transport
 
 SCHEMA_VERSION = 1
 REQUEST_SCHEMA = "remrun.admission-request"
@@ -608,6 +608,39 @@ class AdmissionClient:
         with self._ledger() as ledger:
             return ledger.withdraw(request)
 
+    def save_withdrawal(self, request: AdmissionRequest) -> None:
+        # Bind the original authority and every digest field, including when the
+        # acquire is still in flight and there is no ledger row to look up.
+        data = json.dumps({"coordinator": self.coordinator, "request": asdict(request)},
+                          sort_keys=True).encode("utf-8")
+        path = default_state_root() / "admission" / "withdrawals" / (
+            hashlib.sha256(data).hexdigest() + ".json")
+        _atomic_write_local(path, lambda tmp: tmp.write_bytes(data), mode=0o600)
+
+    def retry_withdrawals(self, report: Callable[..., None]) -> None:
+        if FORWARDED_ENV in os.environ:
+            return  # A forwarded list only queries its destination ledger.
+        for path in sorted((default_state_root() / "admission" / "withdrawals").glob("*.json")):
+            try:
+                data = path.read_bytes()
+            except FileNotFoundError:
+                continue  # Another controller process finished this withdrawal.
+            if hashlib.sha256(data).hexdigest() != path.stem:
+                raise AdmissionError(f"corrupt pending withdrawal at {path}")
+            saved = json.loads(data)
+            request = AdmissionRequest(**saved["request"])
+            coordinator = saved["coordinator"]
+            try:
+                client = self if coordinator == self.coordinator else AdmissionClient(
+                    self.config, coordinator)
+                client.withdraw(request)
+            except AdmissionError as exc:
+                report("admission_unresolved", request_ids=[request.request_id],
+                       authority=coordinator or "this controller", message=str(exc))
+                continue
+            path.unlink(missing_ok=True)
+            report("admission_withdrawn", request_id=request.request_id, authority=client.authority)
+
     def status(self, request_id: str) -> dict[str, Any]:
         return self._by_id("status", request_id)
 
@@ -729,6 +762,7 @@ def admit_first(
     report: Callable[[dict[str, Any]], None],
     unresolved: Callable[[list[str]], None],
     keep_waiting: bool = False,
+    on_grant: Callable[[AdmissionRequest], None] | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Acquire each request in order and keep the first granted at once; if none is,
@@ -740,7 +774,7 @@ def admit_first(
     still withdrawn by its exact identity, and a late acquire then lands cancelled. A
     request id that names someone else's request is never withdrawn. Every other request
     made here is withdrawn, as is every one on an error or interrupt; ``unresolved`` is
-    told the ids whose withdrawal could not be confirmed.
+    given the ids whose withdrawal could not be confirmed.
 
     Returns the kept request's last document: granted, or ended. At the deadline it is
     returned still waiting when ``keep_waiting``; otherwise it is withdrawn and
@@ -776,8 +810,8 @@ def admit_first(
             if remaining <= 0:
                 if keep_waiting:
                     break
-                made = []
                 _withdraw_all(client, [kept], unresolved)
+                made = []
                 raise AdmissionTimeout(document)
             place = (document["position"], document["ahead"],
                      (document.get("promotion", {}).get("blocked") or {}).get("reason"))
@@ -786,6 +820,9 @@ def admit_first(
                 seen = place
             _sleep(min(client.poll_seconds, remaining))
             document = client.acquire(kept)
+        if document["state"] == "granted" and on_grant is not None:
+            # Hand the grant to its run while interrupt cleanup still owns the request.
+            on_grant(kept)
         return document
     except BaseException:
         _withdraw_all(client, made, unresolved, quiet=True)
@@ -800,16 +837,27 @@ def _withdraw_all(
     quiet: bool = False,
 ) -> None:
     """Withdraw each request; report the ones that could not be, then raise unless quiet."""
-    failed: list[tuple[str, Exception]] = []
-    for request in requests:
-        try:
-            client.withdraw(request)
-        except Exception as exc:  # noqa: BLE001 - every request still gets its attempt
-            failed.append((request.request_id, exc))
-    if failed:
-        unresolved([request_id for request_id, _exc in failed])
-        if not quiet:
-            raise failed[0][1]
+    pending: list[AdmissionRequest] = []
+    error: Exception | None = None
+    try:
+        for index, request in enumerate(requests):
+            try:
+                client.withdraw(request)
+            except KeyboardInterrupt:
+                pending.extend(requests[index:])
+                raise
+            except Exception as exc:  # noqa: BLE001 - attempt every request
+                pending.append(request)
+                error = error or exc
+    finally:
+        if pending:
+            try:
+                for request in pending:
+                    client.save_withdrawal(request)
+            finally:
+                unresolved([request.request_id for request in pending])
+    if error is not None and not quiet:
+        raise error
 
 
 def _sleep(seconds: float) -> None:

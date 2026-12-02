@@ -391,21 +391,26 @@ started anything. An unreachable coordinator exits 4 (`admission_unavailable`).
 Each request is recorded before it is sent, so if an acquire's reply is lost, or the run
 stops while waiting, the run withdraws that exact request (see `withdraw` above) before it
 exits and launches nothing. If that cleanup cannot be confirmed, the run emits
-`admission_unresolved` with the request ids and the ledger they live in.
+`admission_unresolved` with the request ids and saves the exact requests and coordinator
+in controller state. Run `remrun admit list` on that controller to retry the withdrawals.
+Each confirmed withdrawal removes its saved request. A declared run handles SIGTERM and,
+where available, SIGHUP like a keyboard interrupt.
 
 The grant is recorded under `plan.admission` in the run's `summary.json` (and a durable
 run's record), and is released only when remrun knows the command is not running:
 
 - a run that ends, fails, or is interrupted before its command started releases at exit;
+- a `--transfer commit` run releases compute when the command result is confirmed, before
+  output delivery. A failed delivery keeps the output lease until delivery or resolution.
 - a run whose completion is unknown (a lost connection, an interrupt during the command)
   keeps its grant until `remrun resolve-unknown RUN --confirmed-ended` records the end;
 - a `--durable` run that detaches (exit 4) keeps its grant until `remrun resume RUN` or
   `remrun cancel RUN` finalizes it.
 
-`resume` and `cancel` release only after they have validated the saved run, own its
-finalization, and find its summary terminal with the command completed or never started.
-A run they cannot load, one still owned by another process, and a nonterminal summary
-(such as a run still in preflight) all keep the grant.
+`resume` and `cancel` release after validating the saved run and confirming that the
+command completed or never started. When a live waiter owns finalization, it releases
+the grant after the handoff.
+An unreadable run record or a run still in preflight keeps its grant.
 
 Nothing releases a grant on a timer. If a release itself fails, the run reports
 `admission_release_failed`; release the grant with `remrun admit release ID` once the run

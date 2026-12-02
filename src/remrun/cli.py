@@ -6,11 +6,14 @@ import math
 import os
 import secrets
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -939,6 +942,7 @@ def cmd_admit(args: argparse.Namespace, reporter: Reporter) -> int:
     config = load_config()
     client = AdmissionClient.for_config(config)
     if args.admit_command == "list":
+        client.retry_withdrawals(reporter.event)
         documents = client.list_requests(args.device)
         if args.json:
             emit_json_document(
@@ -962,7 +966,7 @@ def cmd_admit(args: argparse.Namespace, reporter: Reporter) -> int:
         document = admit_first(
             client, [request], wait_seconds=args.wait, keep_waiting=True,
             report=lambda doc: reporter.event("admission_waiting", **_admission_place(doc)),
-            unresolved=lambda ids: _report_unresolved(reporter, client, ids),
+            unresolved=partial(_report_unresolved, reporter, client),
         )
     elif args.admit_command == "withdraw":
         document = client.withdraw(request)
@@ -984,11 +988,9 @@ def cmd_admit(args: argparse.Namespace, reporter: Reporter) -> int:
 
 
 def _report_unresolved(reporter: Reporter, client, request_ids: list[str]) -> None:  # noqa: ANN001
-    """Name requests whose withdrawal could not be confirmed, and where they live."""
     reporter.event(
         "admission_unresolved", request_ids=request_ids, authority=client.authority,
-        guidance="each may still hold a place or a grant; once that ledger answers, check "
-                 "`remrun admit status ID` and release a grant or cancel a waiting request",
+        guidance="run `remrun admit list` on this controller to retry these withdrawals",
     )
 
 
@@ -2081,33 +2083,59 @@ def _workload_observation_from_run(
 
 
 def cmd_run(args: argparse.Namespace, reporter: Reporter) -> int:
+    fields = _declared_admission(args)
     held: dict = {}
-    try:
-        return _cmd_run(args, reporter, held)
-    finally:
-        # Whatever the run did, its grant goes once remrun knows its command is not running.
-        if "admission" in held:
-            _release_admission(held["admission"], held["project_id"],
-                               sorted(held["run_ids"]), reporter, held["config"])
+    with ExitStack() as handlers:
+        if fields is not None and threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+                if sig is not None:
+                    handlers.callback(signal.signal, sig, signal.getsignal(sig))
+                    signal.signal(sig, signal.default_int_handler)
+        try:
+            return _cmd_run(args, reporter, held, fields)
+        finally:
+            if "admission" in held:
+                release = partial(_release_admission, held["admission"], held["project_id"],
+                                  sorted(held["run_ids"]), reporter, held["config"])
+                try:
+                    release(check_released=held["commit"])
+                except KeyboardInterrupt:
+                    # A signal during release can lose its reply as well.
+                    release(check_released=True)
+                    raise
 
 
 def _possibly_running(
-    project_id: str, run_ids: list[str], *, confirmed_ended: bool = False,
+    project_id: str, run_ids: list[str], admission: dict, *, confirmed_ended: bool = False,
 ) -> str | None:
     """The first run whose command remrun cannot prove has stopped, else None.
 
     An unknown-completion fence naming the run, or a summary left ``unknown`` or
     ``detached``, means the command may still be running; so does anything unreadable.
     ``confirmed_ended`` trusts an operator's `resolve-unknown --confirmed-ended` over the
-    summary, never over a fence.
+    summary. A commit output lease outlives the command it fenced.
     """
     for run_id in run_ids:
         try:
             project_fence = read_unknown_completion_hazard(project_id) or {}
-            if (project_fence.get("run_id") == run_id
-                    or read_unknown_completion_hazard(project_id, run_id=run_id) is not None):
+            if project_fence.get("run_id") == run_id:
                 return run_id
+            fence = read_unknown_completion_hazard(project_id, run_id=run_id)
             summary = None if confirmed_ended else read_json(run_dir(run_id) / "summary.json")
+            if fence is not None:
+                # Only an output lease with this command's own completion checkpoint
+                # may stand after its compute grant goes back to the queue.
+                plan = summary.get("plan") if isinstance(summary, dict) else None
+                if not (isinstance(plan, dict) and plan.get("transfer_mode") == "commit"
+                        and plan.get("admission") == admission and "outputs" in fence
+                        and plan.get("outputs") == fence["outputs"]
+                        and plan.get("target", {}).get("name") == fence["target"]
+                        and plan.get("project", {}).get("project_id") == project_id
+                        and summary.get("run_id") == run_id
+                        and summary.get("completion_state") in {
+                            "command_complete", "complete", "finalization_failed",
+                            "finalization_complete"}):
+                    return run_id
         except (UnknownCompletionHazardError, OSError, ValueError):
             return run_id
         if summary is not None and (
@@ -2123,14 +2151,15 @@ def _release_admission(
     project_id: str,
     run_ids: list[str],
     reporter: Reporter,
-    config,  # noqa: ANN001
+    config=None,  # noqa: ANN001
     *,
     confirmed_ended: bool = False,
+    check_released: bool = False,
 ) -> None:
     """Release a run's grant unless its command may still run; never raise."""
     request_id = admission.get("request_id")
     try:
-        running = _possibly_running(project_id, run_ids, confirmed_ended=confirmed_ended)
+        running = _possibly_running(project_id, run_ids, admission, confirmed_ended=confirmed_ended)
         if running is not None:
             reporter.event(
                 "admission_held", request_id=request_id, run_id=running,
@@ -2140,7 +2169,10 @@ def _release_admission(
             return
         from .admission import AdmissionClient
 
-        AdmissionClient(config, admission.get("coordinator")).release(str(request_id))
+        client = AdmissionClient(config or load_config(), admission.get("coordinator"))
+        if check_released and client.status(str(request_id))["state"] == "released":
+            return
+        client.release(str(request_id))
     except Exception as exc:  # noqa: BLE001 - never mask the run's own outcome
         reporter.event(
             "admission_release_failed", request_id=request_id, message=str(exc),
@@ -2157,7 +2189,7 @@ def _release_after_recovery(
 
     Callers have already validated the saved run and own its finalization. The summary
     must still be terminal and record that the command completed or never started; a
-    missing, unreadable or nonterminal summary, or a fence naming the run, keeps it held.
+    missing, unreadable or nonterminal summary keeps it held on this recovery path.
     A nonterminal ``not_started`` receipt belongs to an owner that may still launch.
     """
     if plan.admission is None:
@@ -2174,7 +2206,8 @@ def _release_after_recovery(
             note="the run's summary does not yet show that its command ended",
         )
         return
-    _release_admission(plan.admission, plan.project.project_id, [run_id], reporter, config)
+    _release_admission(plan.admission, plan.project.project_id, [run_id], reporter, config,
+                       check_released=True)
 
 
 def _release_confirmed_ended(run_id: str, reporter: Reporter) -> None:
@@ -2196,12 +2229,12 @@ def _release_confirmed_ended(run_id: str, reporter: Reporter) -> None:
                        message=str(exc))
         return
     _release_admission(admission, str(project.get("project_id")), [run_id], reporter, config,
-                       confirmed_ended=True)
+                       confirmed_ended=True, check_released=True)
 
 
-def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict) -> int:
+def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
+             admission_fields: dict | None) -> int:
     config = load_config()
-    admission_fields = _declared_admission(args)
     policy = load_retention(config)
     telemetry_default = bool(config.defaults.get("telemetry", {}).get("enabled", True))
     command = normalize_cmd(args.cmd)
@@ -2358,11 +2391,17 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict) -> int:
             )
             for index, candidate in enumerate(selection)
         ]
+
+        def hold_grant(request: AdmissionRequest) -> None:
+            grant = {"request_id": request.request_id, "coordinator": client.coordinator}
+            held.update(admission=grant, project_id=plan.project.project_id, config=config,
+                        run_ids=set(), commit=plan.transfer_mode == "commit")
+
         try:
             document = admit_first(
-                client, requests, wait_seconds=wait,
+                client, requests, wait_seconds=wait, on_grant=hold_grant,
                 report=lambda doc: reporter.event("admission_waiting", **_admission_place(doc)),
-                unresolved=lambda ids: _report_unresolved(reporter, client, ids),
+                unresolved=partial(_report_unresolved, reporter, client),
             )
         except AdmissionTimeout as exc:
             reporter.event("admission_timeout", waited_seconds=wait,
@@ -2376,11 +2415,7 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict) -> int:
                 f"admission request {document['request_id']} on {document['device']} "
                 f"ended: {document['end_reason']}"
             )
-        plan = replace(plan, admission={
-            "request_id": document["request_id"], "coordinator": client.coordinator,
-        })
-        held.update(admission=plan.admission, project_id=plan.project.project_id,
-                    config=config, run_ids=set())
+        plan = replace(plan, admission=held["admission"])
         selection = [selection[[item.request_id for item in requests].index(
             document["request_id"])]]
         reporter.event("admission_granted", request_id=document["request_id"],
@@ -3478,6 +3513,8 @@ def _run_locked(
         **verify_fields,
         "plan": plan.as_dict(),
     })
+    if commit and plan.admission is not None:
+        _release_admission(plan.admission, plan.project.project_id, [run_id], reporter)
     if not commit:
         # A commit run's fence is also its output lease: it stands through the pullback.
         clear_unknown_completion_hazard(
@@ -4747,6 +4784,10 @@ def _finalize_durable_run(
         **verify_fields,
         "plan": plan.as_dict(),
     })
+
+    if commit and plan.admission is not None:
+        _release_admission(plan.admission, plan.project.project_id, [run_id], reporter,
+                           check_released=True)
 
     for log_name, text in (("stdout.log", result.stdout), ("stderr.log", result.stderr)):
         try:
