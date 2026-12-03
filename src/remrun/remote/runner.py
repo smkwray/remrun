@@ -4767,11 +4767,17 @@ def input_cache(request: dict) -> dict:
     return {"status": "refused", "reason": f"unknown action {action!r}"}
 
 
-def legacy_main() -> int:
-    if _LEGACY_REQUEST is None:
+def legacy_main(argv=()) -> int:
+    # A controller from before requests rode in the program passes the request as the
+    # first argument instead. File sync delivers a new checkout file by file, so for a
+    # while such a controller can pick up this runner; it is still served.
+    encoded = _LEGACY_REQUEST if _LEGACY_REQUEST is not None else (
+        argv[1] if len(argv) == 2 else None
+    )
+    if encoded is None:
         sys.stderr.write("remrun-runner: missing request\n")
         return 2
-    request = json.loads(base64.b64decode(_LEGACY_REQUEST).decode("utf-8"))
+    request = json.loads(base64.b64decode(encoded).decode("utf-8"))
     operation = request.get("op")
     if operation == "manifest":
         files = build_manifest(
@@ -4831,7 +4837,7 @@ def main(argv) -> int:
         return resource_owner_detached_main(argv[2])
     if len(argv) == 3 and argv[1] == "resource-operation":
         return resource_operation_main(argv[2])
-    return legacy_main()
+    return legacy_main(argv)
 
 
 if __name__ == "__main__":

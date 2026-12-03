@@ -100,7 +100,12 @@ def _runner_program(request: dict[str, Any]) -> bytes:
     """
     source = _runner_source()
     if source.count(_RUNNER_REQUEST_SLOT) != 1:
-        raise TransportError("the runner source has no single legacy request slot")
+        # File sync delivers a new checkout file by file: this transport can briefly
+        # sit beside an older runner. Refuse plainly; the next run after sync works.
+        raise TransportError(
+            "this remrun checkout is mid-update: remote/runner.py does not match "
+            "transport.py; retry once file sync has delivered the whole checkout"
+        )
     encoded = base64.b64encode(json.dumps(request).encode("utf-8"))
     return source.replace(
         _RUNNER_REQUEST_SLOT, b"\n_LEGACY_REQUEST = '" + encoded + b"'\n"

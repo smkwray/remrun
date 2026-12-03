@@ -6,6 +6,7 @@ path without needing a live SSH host.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import subprocess
@@ -74,6 +75,28 @@ def test_runner_manifest_matches_local_builder(tmp_path: Path):
 def test_runner_probe():
     data = _pipe({"op": "probe"})
     assert "os" in data and "python" in data
+
+
+def test_runner_serves_a_request_passed_the_way_older_controllers_pass_it(tmp_path: Path):
+    """File sync delivers a new checkout file by file, so an older controller can pipe
+    this runner with its request as the first argument. It must still be served."""
+    (tmp_path / "a.txt").write_text("a", encoding="utf-8")
+    request = base64.b64encode(json.dumps(
+        {"op": "manifest", "root": str(tmp_path), "exclude": [], "hash_below_bytes": 0}
+    ).encode("utf-8")).decode("ascii")
+    source = (Path(remote_runner.__file__)).read_bytes()
+    proc = subprocess.run(
+        [sys.executable, "-", request], input=source, capture_output=True, check=True,
+    )
+    assert set(json.loads(proc.stdout)["files"]) == {"a.txt"}
+
+
+def test_a_transport_beside_an_older_runner_says_the_checkout_is_mid_update(monkeypatch):
+    import remrun.transport as transport
+
+    monkeypatch.setattr(transport, "_RUNNER_SOURCE", "def main(argv):\n    return 0\n")
+    with pytest.raises(transport.TransportError, match="mid-update"):
+        _runner_program({"op": "probe"})
 
 
 def test_runner_missing_root_is_empty(tmp_path: Path):
