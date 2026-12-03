@@ -109,6 +109,36 @@ def _work_probe_result(proc: subprocess.CompletedProcess) -> dict[str, Any]:
     return data
 
 
+def _work_tree_request(
+    action: str, state_root: str, work_id: str, owner: str | None
+) -> str:
+    return _runner_request({
+        "op": "work_tree", "action": action, "state_root": state_root,
+        "work_id": work_id, "owner": owner,
+    })
+
+
+def _work_tree_result(proc: subprocess.CompletedProcess) -> dict[str, Any]:
+    """Parse the runner's ``work_tree`` answer; a failure or anything incomplete raises."""
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", "replace").strip() or f"exit {proc.returncode}"
+        raise TransportError(f"target work tree operation failed: {detail}")
+    try:
+        data = json.loads(proc.stdout.decode("utf-8", "replace"))
+    except json.JSONDecodeError as exc:
+        raise TransportError(f"target work tree operation returned invalid JSON: {exc}") from exc
+    status = data.get("status") if isinstance(data, dict) else None
+    size = data.get("bytes") if isinstance(data, dict) else None
+    if not (
+        status in {"marked", "absent", "removed"}
+        or status == "refused" and isinstance(data.get("reason"), str)
+        or status == "measured" and isinstance(size, int) and not isinstance(size, bool)
+        and size >= 0
+    ):
+        raise TransportError("target work tree operation returned no usable answer")
+    return data
+
+
 def _nonregular_result(proc: subprocess.CompletedProcess) -> list[str]:
     """Parse the runner's ``nonregular`` answer; anything else raises."""
     if proc.returncode != 0:
@@ -1989,6 +2019,15 @@ class BaseTransport:
         Read-only; a scan that cannot finish raises."""
         raise NotImplementedError
 
+    def work_tree(
+        self, action: str, state_root: str, work_id: str, owner: str | None
+    ) -> dict[str, Any]:
+        """Mark (``mark``), measure (``size``) or remove (``remove``) the commit work tree
+        ``<state_root>/work/<work_id>`` on the target, checked there: the runner's
+        ``work_tree`` answers ``marked``, ``measured`` (with ``bytes``), ``removed``,
+        ``absent`` or ``refused`` (with ``reason``). A failure raises ``TransportError``."""
+        raise NotImplementedError
+
     # --- diagnostics ------------------------------------------------------
     def probe(self) -> ProbeResult:
         raise NotImplementedError
@@ -2513,6 +2552,16 @@ class LocalSimTransport(BaseTransport):
             creationflags=_NO_WINDOW,
         )
         return _nonregular_result(proc)
+
+    def work_tree(
+        self, action: str, state_root: str, work_id: str, owner: str | None
+    ) -> dict[str, Any]:
+        proc = subprocess.run(
+            [sys.executable, "-", _work_tree_request(action, state_root, work_id, owner)],
+            input=_runner_source(), capture_output=True, check=False,
+            creationflags=_NO_WINDOW,
+        )
+        return _work_tree_result(proc)
 
     def probe(self) -> ProbeResult:
         return ProbeResult(reachable=True, address="localhost", detail="local-sim", remote_os="posix")
@@ -4687,6 +4736,14 @@ class SSHPosixTransport(_SSHCommon):
         script = f"{shlex.quote(self.device.remote_python)} - {request}"
         return _nonregular_result(self._remote(address, script, input_bytes=_runner_source()))
 
+    def work_tree(
+        self, action: str, state_root: str, work_id: str, owner: str | None
+    ) -> dict[str, Any]:
+        address = self._address_or_resolve()
+        request = _work_tree_request(action, state_root, work_id, owner)
+        script = f"{shlex.quote(self.device.remote_python)} - {request}"
+        return _work_tree_result(self._remote(address, script, input_bytes=_runner_source()))
+
 
 class SSHPowerShellTransport(_SSHCommon):
     """Windows backend over OpenSSH + PowerShell.
@@ -5927,6 +5984,16 @@ class SSHPowerShellTransport(_SSHCommon):
         request = _runner_request({"op": "nonregular", "root": remote_root, "paths": list(paths)})
         script = f"{self.device.remote_python} - {request}"
         return _nonregular_result(self._remote(address, script, input_bytes=_runner_source()))
+
+    def work_tree(
+        self, action: str, state_root: str, work_id: str, owner: str | None
+    ) -> dict[str, Any]:
+        # The same runner op as on POSIX targets: a failure to inspect or delete is
+        # reported, never read as the tree being gone.
+        address = self._address_or_resolve()
+        request = _work_tree_request(action, state_root, work_id, owner)
+        script = f"{self.device.remote_python} - {request}"
+        return _work_tree_result(self._remote(address, script, input_bytes=_runner_source()))
 
 
 def make_transport(device: Device) -> BaseTransport:

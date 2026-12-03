@@ -12,6 +12,7 @@ import hashlib
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -102,6 +103,10 @@ class CommitWork:
     tree: str
     cache: str
     root: str
+    # Written into the tree's directory when it is made, and kept with every record of
+    # it: a removal checks it on the target, so a tree another run made at the same
+    # path is never taken for this one.
+    owner: str
     # Set once the target has been written for this run, and once its command may have
     # started; a seeded, never-dispatched tree is removed by the caller.
     seeded: bool = False
@@ -109,7 +114,7 @@ class CommitWork:
     extra: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
-        return {"id": self.work_id, "path": self.path, "tree": self.tree}
+        return {"id": self.work_id, "path": self.path, "tree": self.tree, "owner": self.owner}
 
 
 # --- controller side: the source ------------------------------------------------
@@ -290,6 +295,7 @@ def work_paths(transport: BaseTransport, plan: RunPlan) -> CommitWork:
     return CommitWork(
         work_id=work_id, path=path, tree=transport.native_join(path, "tree"),
         cache=transport.native_join(root, "git", f"{project_hash}.git"), root=root,
+        owner=secrets.token_hex(8),
     )
 
 
@@ -312,7 +318,8 @@ def record_work(
     write_json(_registry_path(plan.target.name, work.work_id), {
         "version": 1, "work_id": work.work_id, "run_id": run_id,
         "project_id": plan.project.project_id, "target": plan.target.name,
-        "path": work.path, "created_at": work.extra.get("created_at") or utc_now_iso(),
+        "path": work.path, "owner": work.owner,
+        "created_at": work.extra.get("created_at") or utc_now_iso(),
         "updated_at": utc_now_iso(), "state": state, "reason": reason,
         # The controller seeding the tree: until its fence is published at dispatch,
         # this process being alive is what keeps the tree from being pruned.
@@ -328,7 +335,9 @@ def _work_dir(
     for an id remrun allocates; otherwise ``None``, reported as ``work_remove_refused``.
 
     The path comes from a record or summary, and a wrong one would be deleted
-    recursively. ``ValueError`` when the state root cannot be resolved right now.
+    recursively. This is the controller's check of the names; the target checks the
+    directory itself (``BaseTransport.work_tree``). ``ValueError`` when the state root
+    cannot be resolved right now.
     """
     if not isinstance(work_id, str) or not _WORK_ID.fullmatch(work_id):
         report("work_remove_refused", work_id=work_id, path=path,
@@ -342,25 +351,42 @@ def _work_dir(
     return expected
 
 
+def _on_target(
+    transport: BaseTransport, action: str, work_id: object, path: object, owner: object,
+    report: Callable[..., None], *, tree: object = None,
+) -> dict[str, Any] | None:
+    """Measure or remove one tree after both the controller's and the target's checks;
+    ``None`` (reported as ``work_remove_refused``) when either refuses."""
+    if _work_dir(transport, work_id, path, report, tree=tree) is None:
+        return None
+    answer = transport.work_tree(
+        action, _state_root(transport), str(work_id), owner if isinstance(owner, str) else None,
+    )
+    if answer["status"] == "refused":
+        report("work_remove_refused", work_id=work_id, path=path, reason=answer["reason"])
+        return None
+    return answer
+
+
 def remove_work(
     transport: BaseTransport, target: str, work_id: object, path: object,
-    report: Callable[..., None], *, tree: object = None,
+    report: Callable[..., None], *, tree: object = None, owner: object = None,
 ) -> str:
     """Remove one work tree and its registry record: ``removed``, ``remove_failed`` or
     ``remove_refused``.
 
-    Only what ``_work_dir`` confirms is ever removed. Any other path is refused and
-    reported, and its record is left untouched, so ``prune_work_trees`` reaches it again
-    on later commit launches on this target and refuses it again. A summary's
-    ``remove_refused`` is final: ``resume`` does not retry it. A failed removal, or a
-    state root that cannot be resolved right now, keeps the record (state
-    ``remove_failed``) so the next commit launch on this target, or ``resume``, retries it.
+    Only a tree both ``_work_dir`` and the target confirm, whose owner marker is
+    ``owner`` (or that has none), is ever removed. Any other is refused and reported, and
+    its record is left untouched, so ``prune_work_trees`` reaches it again on later
+    commit launches on this target and refuses it again. A summary's ``remove_refused``
+    is final: ``resume`` does not retry it. A failed removal, or a state root that cannot
+    be resolved right now, keeps the record (state ``remove_failed``) so the next commit
+    launch on this target, or ``resume``, retries it. A record that cannot be deleted
+    after its tree is gone is reported, and ``remove_failed`` is returned.
     """
     try:
-        expected = _work_dir(transport, work_id, path, report, tree=tree)
-        if expected is None:
+        if _on_target(transport, "remove", work_id, path, owner, report, tree=tree) is None:
             return "remove_refused"
-        transport.remove_remote_tree(expected)
     except (ValueError, TransportError, NotImplementedError, OSError) as exc:
         record_path = _registry_path(target, str(work_id))
         record = read_json(record_path) or {"version": 1, "work_id": work_id, "path": path}
@@ -368,60 +394,76 @@ def remove_work(
                       updated_at=utc_now_iso())
         write_json(record_path, record)
         return "remove_failed"
-    _registry_path(target, str(work_id)).unlink(missing_ok=True)
+    record_path = _registry_path(target, str(work_id))
+    try:
+        record_path.unlink(missing_ok=True)
+    except OSError as exc:
+        report("work_record_unremovable", work_id=work_id, path=str(record_path),
+               detail=f"the tree is gone but its record stays: {exc}")
+        return "remove_failed"
     return "removed"
+
+
+def _verdict(
+    path: Path, target: str, cutoff: datetime
+) -> tuple[dict[str, Any] | None, str | None]:
+    """One registry record and why its tree stays (``None``: it may be removed now).
+
+    ``(None, None)`` for a record that does not parse. A record names its target, and
+    only that target's transport may act on it (``other-target`` otherwise): two device
+    names can share one registry folder. A failed removal may be retried at once; a
+    retained tree, or one orphaned by a crash before its run finished, only after
+    ``[logging] failed_log_retention_days`` (``retention`` until then). An ``active``
+    tree whose controller may still be seeding it stays (``seeding``), and so does one
+    whose run holds its completion fence, and with it any output lease (``fenced``). The
+    fence is read after the controller is proven gone, since a controller publishes its
+    fence before it exits. A fence that does not parse raises.
+    """
+    record = read_json(path)
+    if not isinstance(record, dict) or not all(
+        isinstance(record.get(key), str) and record[key]
+        for key in ("path", "project_id", "run_id")
+    ) or record.get("work_id") != path.stem:
+        return None, None
+    if record.get("target") != target:
+        return record, "other-target"
+    # A tree is recorded `active` before seeding but fenced only at dispatch, so in
+    # between only its controller protects it: while that pid runs, or cannot be
+    # proven gone, the tree may be mid-seed. Taking the fence before seeding instead
+    # would hold the output lease through every pre-dispatch refusal, and a crash
+    # there would leave it for a manual resolve-unknown; a dead pid needs no cleanup.
+    if record.get("state") == "active" and pid_liveness(record.get("pid")) is not False:
+        return record, "seeding"
+    # Any project's run on this target may own the record; its fence is checked.
+    if read_unknown_completion_hazard(record["project_id"], run_id=record["run_id"]):
+        return record, "fenced"
+    if record.get("state") != "remove_failed":
+        try:
+            created = datetime.strptime(
+                str(record.get("created_at")), "%Y-%m-%dT%H:%M:%SZ"
+            ).replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None, None
+        if created > cutoff:
+            return record, "retention"
+    return record, None
+
+
+def _cutoff(policy: RetentionPolicy, now: datetime | None = None) -> datetime:
+    return (now or datetime.now(timezone.utc)) - timedelta(days=policy.failed_log_days)
 
 
 def _work_records(
     target: str, policy: RetentionPolicy, *, now: datetime | None = None,
 ) -> Iterator[tuple[Path, dict[str, Any] | None, str | None]]:
-    """This controller's work-tree records on ``target``, each with why its tree stays.
-
-    Yields ``(registry path, None, None)`` for a record that does not parse, and
-    ``(registry path, record, reason)`` otherwise, with ``reason`` ``None`` when the tree
-    may be removed: a failed removal at once; a retained tree, or one orphaned by a crash
-    before its run finished, only after ``[logging] failed_log_retention_days``
-    (``retention`` until then). A tree whose run still holds its completion fence, and
-    with it any output lease, may be in use (``fenced``), as may an ``active`` one whose
-    controller may still be seeding it (``seeding``). A fence that does not parse raises.
-    """
+    """``(registry path, record, reason)`` for each of this controller's records in
+    ``target``'s registry folder, judged by ``_verdict`` as it is reached."""
     directory = _registry_dir(target)
     if not directory.is_dir():
         return
-    now = now or datetime.now(timezone.utc)
-    cutoff = now - timedelta(days=policy.failed_log_days)
+    cutoff = _cutoff(policy, now)
     for path in sorted(directory.glob("*.json")):
-        record = read_json(path)
-        if not isinstance(record, dict) or not all(
-            isinstance(record.get(key), str) and record[key]
-            for key in ("path", "project_id", "run_id")
-        ) or record.get("work_id") != path.stem:
-            yield path, None, None
-            continue
-        # Any project's run on this target may own the record; its fence is checked.
-        if read_unknown_completion_hazard(record["project_id"], run_id=record["run_id"]):
-            yield path, record, "fenced"
-            continue
-        # A tree is recorded `active` before seeding but fenced only at dispatch, so in
-        # between only its controller protects it: while that pid runs, or cannot be
-        # proven gone, the tree may be mid-seed. Taking the fence before seeding instead
-        # would hold the output lease through every pre-dispatch refusal, and a crash
-        # there would leave it for a manual resolve-unknown; a dead pid needs no cleanup.
-        if record.get("state") == "active" and pid_liveness(record.get("pid")) is not False:
-            yield path, record, "seeding"
-            continue
-        if record.get("state") != "remove_failed":
-            try:
-                created = datetime.strptime(
-                    str(record.get("created_at")), "%Y-%m-%dT%H:%M:%SZ"
-                ).replace(tzinfo=timezone.utc)
-            except ValueError:
-                yield path, None, None
-                continue
-            if created > cutoff:
-                yield path, record, "retention"
-                continue
-        yield path, record, None
+        yield (path, *_verdict(path, target, cutoff))
 
 
 def prune_work_trees(
@@ -432,24 +474,23 @@ def prune_work_trees(
     *,
     now: datetime | None = None,
 ) -> None:
-    """Remove this controller's leftover trees on ``plan.target`` that ``_work_records``
-    clears. A record whose removal ``remove_work`` refuses is kept, so every later launch
-    reports it again."""
+    """Remove this controller's leftover trees on ``plan.target`` that ``_verdict``
+    clears, each just after its verdict. A record whose removal ``remove_work`` refuses
+    is kept, so every later launch reports it again."""
     for path, record, keep in _work_records(plan.target.name, policy, now=now):
         if record is None:
             report("work_record_unreadable", path=str(path))
         elif keep is None:
             outcome = remove_work(
                 transport, plan.target.name, record["work_id"], record["path"], report,
+                owner=record.get("owner"),
             )
             report("work_pruned", work_id=record["work_id"], run_id=record["run_id"],
                    path=record["path"], previous_state=record.get("state"), outcome=outcome)
 
 
-def _reach(device: Device | None) -> tuple[BaseTransport | None, str | None]:
+def _reach(device: Device) -> tuple[BaseTransport | None, str | None]:
     """A transport to ``device`` with its state root resolved, or why there is none."""
-    if device is None:
-        return None, "not a configured device"
     try:
         transport = make_transport(device)
         probe = transport.probe()
@@ -461,16 +502,17 @@ def _reach(device: Device | None) -> tuple[BaseTransport | None, str | None]:
     return transport, None
 
 
-def _tree_bytes(transport: BaseTransport, work_dir: str) -> int | None:
-    """Bytes of the regular files under ``work_dir`` on the target; ``None`` if unknown."""
-    try:
-        return sum(entry.size for entry in transport.manifest(work_dir, (), 0).values())
-    except (ManifestError, TransportError, NotImplementedError, OSError):
-        return None
-
-
 def _work_fields(record: dict[str, Any]) -> dict[str, Any]:
     return {key: record.get(key) for key in ("work_id", "run_id", "project_id", "path", "state")}
+
+
+def _registry_folders() -> dict[str, list[str]]:
+    """Each registry folder this controller keeps, with the ids of its records."""
+    root = default_state_root() / _REGISTRY
+    return {
+        folder.name: sorted(path.stem for path in folder.glob("*.json"))
+        for folder in sorted(root.iterdir()) if folder.is_dir()
+    } if root.is_dir() else {}
 
 
 def clean_work_trees(
@@ -482,34 +524,46 @@ def clean_work_trees(
     dry_run: bool = False,
 ) -> bool:
     """``remrun clean --work``: prune this controller's trees on every target it keeps
-    records for, or only ``target``, by the rules of ``_work_records``.
+    records for, or only ``target``, by ``_verdict``.
 
-    Every kept tree is reported with its reason. A dry run removes nothing and measures
-    each tree it would remove. A target that cannot be reached, is no longer configured,
-    or whose records or fences do not parse is reported, and the others still go on.
+    Every kept tree is reported with its reason, and each due tree is judged again just
+    before it is measured or removed. A dry run removes nothing and measures, on the
+    target, the bytes each due tree's removal would free. A target that cannot be reached,
+    whose folder no configured device or more than one claims, whose records or fences do
+    not parse, or whose measurement fails is reported, and the others still go on.
     Returns ``False`` when any target failed or any due tree was not (or, in a dry run,
     could not be) removed.
     """
     if target is not None and target not in devices:
         raise ValueError(f"unknown device {target!r}")
-    root = default_state_root() / _REGISTRY
-    folders = sorted(
-        path.name for path in root.iterdir() if path.is_dir()
-    ) if root.is_dir() else []
+    folders = _registry_folders()
     if target is not None:
-        folders = [name for name in folders if name == _safe_component(target)]
-    by_folder = {_safe_component(name): device for name, device in devices.items()}
-    kept = done = failed = measured = unmeasured = 0
+        folders = {
+            name: ids for name, ids in folders.items() if name == _safe_component(target)
+        }
+    cutoff = _cutoff(policy)
+    kept = done = failed = measured = 0
     failed_targets: list[str] = []
-    for folder in folders:
+    for folder, ids in folders.items():
         tell = partial(report, target=folder)
-        try:
-            records = list(_work_records(folder, policy))
-        except (UnknownCompletionHazardError, ValueError, OSError) as exc:
-            tell("work_target_failed", detail=f"cannot read its records: {exc}")
+        owners = sorted(name for name in devices if _safe_component(name) == folder)
+        if len(owners) != 1:
+            tell("work_target_failed", work_ids=ids, detail=(
+                f"devices {', '.join(owners)} share this controller's record folder"
+                if owners else
+                "not a configured device; `--forget-target` drops its records here"
+            ))
             failed_targets.append(folder)
             continue
-        due: list[tuple[Path, dict[str, Any]]] = []
+        name = owners[0]
+        try:
+            records = [(path, *_verdict(path, name, cutoff))
+                       for path in sorted((_registry_dir(name)).glob("*.json"))]
+        except (UnknownCompletionHazardError, ValueError, OSError) as exc:
+            tell("work_target_failed", work_ids=ids, detail=f"cannot read its records: {exc}")
+            failed_targets.append(folder)
+            continue
+        due: list[Path] = []
         for path, record, keep in records:
             if record is None:
                 tell("work_record_unreadable", path=str(path))
@@ -518,43 +572,88 @@ def clean_work_trees(
                 tell("work_kept", reason=keep, **_work_fields(record))
                 kept += 1
             else:
-                due.append((path, record))
+                due.append(path)
         if not due:
             continue
-        transport, detail = _reach(by_folder.get(folder))
+        transport, detail = _reach(devices[name])
         if transport is None:
-            tell("work_target_failed", detail=detail,
-                 work_ids=[record["work_id"] for _path, record in due])
+            tell("work_target_failed", detail=detail, work_ids=[path.stem for path in due])
             failed_targets.append(folder)
             continue
-        for path, record in due:
-            fields = _work_fields(record)
-            if dry_run:
-                work_dir = _work_dir(transport, record["work_id"], record["path"], tell)
-                if work_dir is None:
+        for index, path in enumerate(due):
+            try:
+                if not path.exists():
+                    continue  # removed meanwhile by a commit launch on this target
+                record, keep = _verdict(path, name, cutoff)
+                if record is None:
+                    tell("work_record_unreadable", path=str(path))
                     failed += 1
                     continue
-                size = _tree_bytes(transport, work_dir)
-                if size is None:
-                    unmeasured += 1
+                fields = _work_fields(record)
+                if keep is not None:
+                    tell("work_kept", reason=keep, **fields)
+                    kept += 1
+                    continue
+                if dry_run:
+                    answer = _on_target(transport, "size", record["work_id"], record["path"],
+                                        record.get("owner"), tell)
+                    if answer is None:
+                        failed += 1
+                    elif answer["status"] == "absent":
+                        tell("work_prunable", bytes=0, **fields)
+                        done += 1
+                    else:
+                        tell("work_prunable", bytes=answer["bytes"], **fields)
+                        measured += answer["bytes"]
+                        done += 1
+                    continue
+                outcome = remove_work(transport, name, record["work_id"], record["path"], tell,
+                                      owner=record.get("owner"))
+                if outcome == "removed":
+                    done += 1
                 else:
-                    measured += size
-                tell("work_prunable", bytes=size, **fields)
-                done += 1
-                continue
-            outcome = remove_work(transport, folder, record["work_id"], record["path"], tell)
-            if outcome == "removed":
-                done += 1
-            else:
+                    failed += 1
+                current = read_json(path) if outcome == "remove_failed" and path.exists() else None
+                if current and current.get("state") == "remove_failed":
+                    fields["reason"] = current.get("reason")
+                tell("work_pruned", outcome=outcome, **fields)
+            except TransportError as exc:  # the target went away mid-sweep
+                tell("work_target_failed", detail=str(exc),
+                     work_ids=[item.stem for item in due[index:]])
+                failed_targets.append(folder)
+                break
+            except (UnknownCompletionHazardError, ValueError, OSError) as exc:
+                tell("work_failed", work_id=path.stem, detail=str(exc))
                 failed += 1
-            if outcome == "remove_failed":  # the record now holds why
-                fields["reason"] = (read_json(path) or {}).get("reason")
-            tell("work_pruned", outcome=outcome, **fields)
     report("clean_work", dry_run=dry_run, targets=len(folders), kept=kept, failed=failed,
            failed_targets=failed_targets,
-           **({"prunable": done, "bytes": measured, "unmeasured": unmeasured}
-              if dry_run else {"removed": done}))
+           **({"prunable": done, "bytes": measured} if dry_run else {"removed": done}))
     return not failed and not failed_targets
+
+
+def forget_work_target(
+    devices: dict[str, Device], name: str, report: Callable[..., None], *,
+    dry_run: bool = False,
+) -> None:
+    """Drop this controller's records of a retired target, here only.
+
+    Nothing on any target is touched, so its trees, if any, stay there. Refused for a
+    configured device, or a folder a configured device's records share.
+    """
+    folder = _safe_component(name)
+    sharing = sorted(device for device in devices if _safe_component(device) == folder)
+    if sharing:
+        raise ValueError(
+            f"--forget-target {name!r}: configured device(s) {', '.join(sharing)} use these "
+            "records; it applies only to a target that is no longer configured"
+        )
+    ids = _registry_folders().get(folder)
+    if ids is None:
+        raise ValueError(f"--forget-target {name!r}: this controller keeps no records for it")
+    report("work_target_forgotten", target=name, dry_run=dry_run, work_ids=ids,
+           note="only this controller's records; any trees stay on that machine")
+    if not dry_run:
+        shutil.rmtree(_registry_dir(name))
 
 
 # --- output leases --------------------------------------------------------------
@@ -722,7 +821,10 @@ def seed_commit_tree(
         work.extra["created_at"] = utc_now_iso()
         record_work(plan, run_id, work, "active")
         work.seeded = True
-        transport.ensure_remote_dir(work.path)
+        marked = transport.work_tree("mark", _state_root(transport), work.work_id, work.owner)
+        if marked["status"] != "marked":
+            why = marked.get("reason", marked["status"])
+            raise TransportError(f"cannot create the run's tree {work.path}: {why}")
         if not probe["exists"]:
             _remote_git_ok(git, work.path, ["init", "--bare", "-q", work.cache])
         if has_bundle:
@@ -898,6 +1000,7 @@ def remove_commit_work(
         return work
     state = remove_work(
         transport, target, work.get("id"), work.get("path"), report, tree=work.get("tree"),
+        owner=work.get("owner"),
     )
     if state == "remove_failed":
         report("work_remove_failed", path=work["path"],
@@ -926,6 +1029,7 @@ def discard_unstarted_work(
     """Remove a tree whose command never started (a pre-dispatch refusal or failure)."""
     outcome = remove_work(
         transport, plan.target.name, work.work_id, work.path, report, tree=work.tree,
+        owner=work.owner,
     )
     if outcome != "remove_refused":
         report("work_removed" if outcome == "removed" else "work_remove_failed",

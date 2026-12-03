@@ -165,7 +165,12 @@ removal that failed. `remrun clean --work` applies the same rules on every targe
 controller has seeded, without waiting for another commit run there
 ([USAGE.md](USAGE.md#status-logs-and-the-state-folder)). Neither removes a tree whose run
 still holds its fence or output lease, or one whose controller may still be seeding it, and
-remrun only ever removes `<state_root>/work/<id>`.
+remrun only ever removes `<state_root>/work/<id>`. The target checks each removal itself:
+`work` and `<id>` must be plain directories (not a symlink, junction or other reparse
+point) whose real path lies under the state root, and the owner marker written into the
+tree when it was made must match the run's record, so a tree another run made at the same
+path is refused. A tree made before markers existed has none and is removed by its own
+record.
 
 The command runs in `tree/<your relative directory>` with the target's usual virtual
 environment for the project, so a declared `[run.bootstrap]` must already be ready there;

@@ -3919,6 +3919,128 @@ def work_probe(path):
     }
 
 
+_WORK_TREE_ID = re.compile(r"[0-9a-f]{10}")
+_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _linked(info) -> bool:
+    """A symlink, or on Windows a junction or any other reparse point."""
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & _REPARSE_POINT
+    )
+
+
+def _freed_bytes(root: str) -> int:
+    """Bytes that removing ``root`` frees: each file once, and none for a file that is
+    also hard-linked from outside ``root`` (git objects shared with the target's cache).
+    Links are never followed; an entry that cannot be inspected raises."""
+    total = 0
+    shared: dict = {}
+    pending = [root]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                # A real lstat: on Windows only it fills st_nlink and st_ino.
+                info = os.lstat(entry.path)
+                if _linked(info):
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(entry.path)
+                elif stat.S_ISREG(info.st_mode):
+                    if info.st_nlink > 1 and info.st_ino:
+                        item = shared.setdefault(
+                            (info.st_dev, info.st_ino), [info.st_size, info.st_nlink, 0]
+                        )
+                        item[2] += 1
+                    else:
+                        total += info.st_size
+    return total + sum(size for size, links, seen in shared.values() if seen >= links)
+
+
+def _remove_tree(path: str) -> None:
+    """Remove ``path`` recursively; raise unless it is gone afterwards."""
+    errors: list = []
+
+    def writable_then_retry(func, failed, _exc):
+        # Git marks its object files read-only, which blocks deletion on Windows.
+        try:
+            os.chmod(failed, stat.S_IWRITE | stat.S_IREAD)
+            func(failed)
+        except OSError as exc:
+            errors.append(f"{failed}: {exc}")
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=writable_then_retry)
+    else:
+        shutil.rmtree(path, onerror=writable_then_retry)
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return
+    detail = f"; first error: {errors[0]}" if errors else ""
+    raise OSError(f"{path} remains after removal{detail}")
+
+
+def work_tree(request: dict) -> dict:
+    """Mark, measure or remove one commit run's private tree, ``<state_root>/work/<id>``.
+
+    ``mark`` creates the tree's directory, never adopting one that exists, and writes
+    its owner marker. ``size`` and ``remove`` act only on a plain directory: the state
+    root may itself be a link, but ``work`` and ``<id>`` must not be symlinks, junctions
+    or other reparse points, and the tree's real path must be ``<real state root>/work/
+    <id>``. A tree whose marker names another owner, or that has a marker when none is
+    expected, belongs to another run. Each of these is refused with a reason and nothing
+    is changed. A tree that is not there is ``absent``; one that cannot be inspected or
+    removed raises.
+    """
+    action, root, work_id = request["action"], request["state_root"], request["work_id"]
+    owner = request.get("owner")
+    if not isinstance(work_id, str) or not _WORK_TREE_ID.fullmatch(work_id):
+        return {"status": "refused", "reason": "not a work id remrun allocates"}
+    if not isinstance(root, str) or not os.path.isabs(root):
+        return {"status": "refused", "reason": f"state root {root!r} is not absolute"}
+    work_root = os.path.join(root, "work")
+    path = os.path.join(work_root, work_id)
+    marker = os.path.join(path, "owner")
+    if action == "mark":
+        if not isinstance(owner, str) or not owner:
+            return {"status": "refused", "reason": "no owner to mark the tree with"}
+        os.makedirs(work_root, exist_ok=True)
+        if _linked(os.lstat(work_root)):
+            return {"status": "refused", "reason": f"{work_root} is a link"}
+        os.mkdir(path)
+        with open(marker, "x", encoding="ascii") as handle:
+            handle.write(owner)
+        return {"status": "marked"}
+    for item in (work_root, path):
+        try:
+            info = os.lstat(item)
+        except FileNotFoundError:
+            return {"status": "absent"}
+        if _linked(info) or not stat.S_ISDIR(info.st_mode):
+            return {"status": "refused", "reason": f"{item} is a link or not a directory"}
+    real = os.path.join(os.path.realpath(root), "work", work_id)
+    if os.path.normcase(os.path.realpath(path)) != os.path.normcase(real):
+        return {"status": "refused", "reason": f"{path} resolves outside {real}"}
+    try:
+        info = os.lstat(marker)
+    except FileNotFoundError:
+        found = None  # seeded before markers, or stopped before marking: nothing to compare
+    else:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 256:
+            return {"status": "refused", "reason": f"{marker} is not an owner marker"}
+        with open(marker, encoding="ascii", errors="replace") as handle:
+            found = handle.read()
+    if found is not None and found != owner:
+        return {"status": "refused", "reason": "its owner marker names another run's tree"}
+    if action == "size":
+        return {"status": "measured", "bytes": _freed_bytes(path)}
+    if action == "remove":
+        _remove_tree(path)
+        return {"status": "removed"}
+    return {"status": "refused", "reason": f"unknown action {action!r}"}
+
+
 def legacy_main(argv) -> int:
     if len(argv) < 2:
         sys.stderr.write("remrun-runner: missing request\n")
@@ -3941,6 +4063,14 @@ def legacy_main(argv) -> int:
         return 0
     if operation == "nonregular":
         sys.stdout.write(json.dumps({"paths": nonregular_paths(request["root"], request["paths"])}))
+        return 0
+    if operation == "work_tree":
+        try:
+            answer = work_tree(request)
+        except OSError as exc:
+            sys.stderr.write(f"{type(exc).__name__}: {exc}\n")
+            return 1
+        sys.stdout.write(json.dumps(answer))
         return 0
     if operation == "probe":
         sqlite_ok = True

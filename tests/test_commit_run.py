@@ -139,6 +139,18 @@ def _lease_fences(env: dict) -> dict[str, list[str]]:
     }
 
 
+def _failing_removal(monkeypatch) -> None:
+    """Every target-side work tree removal fails until the test restores ``work_tree``."""
+    real = LocalSimTransport.work_tree
+
+    def work_tree(self, action, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        if action == "remove":
+            raise TransportError("injected removal failure")
+        return real(self, action, *args, **kwargs)
+
+    monkeypatch.setattr(LocalSimTransport, "work_tree", work_tree)
+
+
 def _events(capsys) -> list[dict]:
     lines = capsys.readouterr().err.splitlines()
     return [json.loads(line) for line in lines if line.startswith("{")]
@@ -575,7 +587,7 @@ def test_tree_is_removed_only_after_a_clean_pullback(commit_env, monkeypatch):
     def broken_pull(self, remote_path, local_path):  # noqa: ANN001
         raise TransportError("injected pull failure")
 
-    real_pull, real_remove = LocalSimTransport.pull_file, LocalSimTransport.remove_remote_tree
+    real_pull, real_work_tree = LocalSimTransport.pull_file, LocalSimTransport.work_tree
     monkeypatch.setattr(LocalSimTransport, "pull_file", broken_pull)
     status, run_id = _launch(env["state"], [
         "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
@@ -599,10 +611,7 @@ def test_tree_is_removed_only_after_a_clean_pullback(commit_env, monkeypatch):
     assert main(["resolve-unknown", run_id, "--confirmed-ended"]) == EXIT_OK
     assert _lease_fences(env) == {}
 
-    def broken_remove(self, remote_path):  # noqa: ANN001
-        raise TransportError("injected removal failure")
-
-    monkeypatch.setattr(LocalSimTransport, "remove_remote_tree", broken_remove)
+    _failing_removal(monkeypatch)
     status, run_id = _launch(env["state"], [
         "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
         *_py(_write("out/r3.txt", "ok")),
@@ -611,7 +620,7 @@ def test_tree_is_removed_only_after_a_clean_pullback(commit_env, monkeypatch):
     work = _summary(env["state"], run_id)["work"]
     assert work["state"] == "remove_failed"
     assert _registry(env)[work["id"]]["state"] == "remove_failed"
-    monkeypatch.setattr(LocalSimTransport, "remove_remote_tree", real_remove)
+    monkeypatch.setattr(LocalSimTransport, "work_tree", real_work_tree)
     # The next commit launch on this target retries the failed removal at once and
     # leaves the two retained trees (younger than the failed-log retention) alone.
     assert main(["run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
@@ -822,8 +831,13 @@ def test_a_home_relative_state_root_is_resolved_before_a_removal(commit_env, mon
         "kind": "ssh-posix", "os": "posix", "address_candidates": ["h"],
         "project_root": "/p", "state_root": "~/st",
     }))
-    removed: list[str] = []
-    monkeypatch.setattr(t, "remove_remote_tree", removed.append)
+    removed: list[tuple[str, str, str]] = []
+
+    def work_tree(action, state_root, work_id, owner):  # noqa: ANN001
+        removed.append((action, state_root, work_id))
+        return {"status": "removed"}
+
+    monkeypatch.setattr(t, "work_tree", work_tree)
     monkeypatch.setattr(t, "probe", lambda: None)  # unreachable: home stays unknown
     path = "/srv/u/st/work/0123456789"
     assert remove_work(t, "POSIX", "0123456789", path, lambda *a, **k: None) == "remove_failed"
@@ -834,7 +848,7 @@ def test_a_home_relative_state_root_is_resolved_before_a_removal(commit_env, mon
 
     monkeypatch.setattr(t, "probe", probe)
     assert remove_work(t, "POSIX", "0123456789", path, lambda *a, **k: None) == "removed"
-    assert removed == [path] and _registry(commit_env) == {}
+    assert removed == [("remove", "/srv/u/st", "0123456789")] and _registry(commit_env) == {}
 
 
 # --- seeding --------------------------------------------------------------------------
@@ -1126,16 +1140,12 @@ def test_durable_resume_retries_a_failed_tree_removal(commit_env, monkeypatch):
     fake = transports["TEST"]
     fake.unreachable = False
     fake.finish(run_id)
-    real_remove = LocalSimTransport.remove_remote_tree
-
-    def broken(self, remote_path):  # noqa: ANN001
-        raise TransportError("injected removal failure")
-
-    monkeypatch.setattr(LocalSimTransport, "remove_remote_tree", broken)
+    real_work_tree = LocalSimTransport.work_tree
+    _failing_removal(monkeypatch)
     assert main(["resume", run_id]) == EXIT_OK
     assert _summary(env["state"], run_id)["work"]["state"] == "remove_failed"
     assert len(_work_dirs(env)) == 1
-    monkeypatch.setattr(LocalSimTransport, "remove_remote_tree", real_remove)
+    monkeypatch.setattr(LocalSimTransport, "work_tree", real_work_tree)
     assert main(["resume", run_id]) == EXIT_OK
     assert _summary(env["state"], run_id)["work"]["state"] == "removed"
     assert _work_dirs(env) == set() and _registry(env) == {}
@@ -1184,14 +1194,10 @@ def test_resume_never_removes_a_work_path_its_summary_was_given(commit_env, monk
     ])
     transports["TEST"].unreachable = False
     transports["TEST"].finish(run_id)
-    real_remove = LocalSimTransport.remove_remote_tree
-
-    def broken(self, remote_path):  # noqa: ANN001
-        raise TransportError("injected removal failure")
-
-    monkeypatch.setattr(LocalSimTransport, "remove_remote_tree", broken)
+    real_work_tree = LocalSimTransport.work_tree
+    _failing_removal(monkeypatch)
     assert main(["resume", run_id]) == EXIT_OK
-    monkeypatch.setattr(LocalSimTransport, "remove_remote_tree", real_remove)
+    monkeypatch.setattr(LocalSimTransport, "work_tree", real_work_tree)
     victim = env["project"].parent.parent / "victim"
     victim.mkdir()
     (victim / "keep.txt").write_text("precious", encoding="utf-8")
@@ -1393,6 +1399,8 @@ def test_windows_seeding_uses_native_paths_and_long_path_git(commit_env, monkeyp
         "git": "C:\\Program Files\\Git\\cmd\\git.exe",
     })
     monkeypatch.setattr(t, "exec", fake_exec)
+    marks: list[tuple] = []
+    monkeypatch.setattr(t, "work_tree", lambda *args: marks.append(args) or {"status": "marked"})
     for name in ("ensure_remote_dir", "push_file", "delete_remote"):
         monkeypatch.setattr(t, name, lambda *a, **k: None)
     monkeypatch.setattr(t, "manifest", lambda *a, **k: {})
@@ -1403,6 +1411,7 @@ def test_windows_seeding_uses_native_paths_and_long_path_git(commit_env, monkeyp
         rdir=rdir, work=work, source=commit_source(plan),
         remote_cwd=t.remote_join(work.tree, "."), report=lambda *a, **k: None,
     )
+    assert marks == [("mark", "D:\\remrun\\state", work.work_id, work.owner)]
     by_verb = {argv[1] if argv[1] != "-c" else argv[3]: (argv, cwd) for argv, cwd in execs}
     clone, clone_cwd = by_verb["clone"]
     assert clone_cwd == work.path
