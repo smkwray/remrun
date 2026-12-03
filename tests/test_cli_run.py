@@ -1233,8 +1233,8 @@ def test_clean_abandons_expired_fences_and_dry_run_only_lists_them(env, capsys):
     assert out.err.count('"event": "stale_run_abandoned"') == 2
     remaining = [json.loads(path.read_text())["run_id"]
                  for path in (env["state"] / "hazards").rglob("*.json")]
-    # The abandoned untransferred run keeps only its target hold; the fresh one stays.
-    assert sorted(remaining) == sorted([OLD_RUN, OTHER_OLD_RUN])
+    # At 30 days the abandoned untransferred run's target hold has already lifted.
+    assert remaining == [OTHER_OLD_RUN]
     assert json.loads(stale.read_text())["completion_state"] == "abandoned"
 
 
@@ -1302,6 +1302,129 @@ def test_a_grant_release_that_fails_is_retried_by_later_sweeps(env, monkeypatch,
     offline["now"] = False
     assert main(["clean"]) == EXIT_OK
     assert released == ["req-1"]
+    assert json.loads(summary_path.read_text())["unknown_resolution"]["pending"] == []
+
+
+def _age(fence: Path, days: float) -> None:
+    record = json.loads(fence.read_text(encoding="utf-8"))
+    record["created_at"] = _days_ago(days)
+    fence.write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_a_target_hold_lifts_on_its_own_at_twice_the_age(env, capsys):
+    """Nothing about an abandoned run stays forever or needs anyone asked. Its target
+    hold says when it lifts, and lifts then on its own; until that date it can be lifted
+    sooner only by proving the end oneself, never by asking someone."""
+    summary_path = _stale_run(env, OLD_RUN, days=13.9, per_run=True)
+    fence = state_module.unknown_completion_hazard_path("proj1", run_id=OLD_RUN)
+
+    assert main(["run", "LOCAL_SIM", "--", "python", "-c", "open('ran.txt','w')"]) \
+        == EXIT_CONFLICT
+    err = capsys.readouterr().err
+    assert "the hold lifts on its own" in err and not re.search(r"\bask", err.lower())
+
+    _age(fence, 14)
+    assert main(["run", "LOCAL_SIM", "--", "python", "-c", "open('ran.txt','w')"]) == EXIT_OK
+    assert (env["proj"] / "ran.txt").exists()
+    assert not fence.exists()
+    assert json.loads(summary_path.read_text())["unknown_resolution"]["end"] \
+        == "assumed after 2x"
+
+
+def test_auto_placement_skips_a_target_held_for_the_project(two_device_env, capsys):
+    """A target still held by an abandoned untransferred run is left out of `--auto`
+    placement, so an auto run never stops on the hold."""
+    held = "20260101T000000Z-SIM_A-proj1-aaaaaa"
+    write_unknown_completion_hazard("proj1", "SIM_A", held, per_run=True,
+                                    created_at=_days_ago(8))
+    summary = two_device_env["state"] / "runs" / held / "summary.json"
+    summary.parent.mkdir(parents=True)
+    summary.write_text(json.dumps({"run_id": held, "completion_state": "unknown"}))
+    assert main(["clean"]) == EXIT_OK  # abandons it; SIM_A stays held
+    capsys.readouterr()
+
+    assert main(["run", "--auto", "--", "python", "-c", "open('ran.txt','w')"]) == EXIT_OK
+
+    err = capsys.readouterr().err
+    assert "candidate_skipped name=SIM_A reason=target_held" in err
+    assert "target-busy-untransferred" not in err
+    assert (two_device_env["remote_b"] / "ran.txt").exists()
+
+
+def _owing_grant(env: dict, run_id: str, *, coordinator: str | None,
+                 project: str = "proj1") -> Path:
+    write_unknown_completion_hazard(project, "LOCAL_SIM", run_id, created_at=_days_ago(30))
+    summary_path = env["state"] / "runs" / run_id / "summary.json"
+    summary_path.parent.mkdir(parents=True)
+    summary_path.write_text(json.dumps({
+        "run_id": run_id, "project_id": project, "completion_state": "unknown",
+        "plan": {"project": {"project_id": project}, "target": {"name": "LOCAL_SIM"},
+                 "admission": {"request_id": f"req-{run_id}", "coordinator": coordinator}},
+    }), encoding="utf-8")
+    return summary_path
+
+
+def _fake_coordinator(monkeypatch, released: list[str], offline: dict) -> None:
+    import remrun.admission as admission_module
+
+    class Coordinator:
+        def __init__(self, config, coordinator) -> None:  # noqa: ANN001
+            del config, coordinator
+
+        @classmethod
+        def for_config(cls, config):  # noqa: ANN001, ANN206
+            return cls(config, "COORD")
+
+        def retry_withdrawals(self, report) -> None:  # noqa: ANN001
+            del report
+
+        def list_requests(self, device):  # noqa: ANN001, ANN201
+            del device
+            return []
+
+        def release(self, request_id: str) -> dict:
+            if offline["now"]:
+                raise admission_module.AdmissionUnavailable("coordinator offline")
+            released.append(request_id)
+            return {"state": "released"}
+
+    monkeypatch.setattr(admission_module, "AdmissionClient", Coordinator)
+
+
+def test_owed_grant_releases_ride_along_on_the_next_coordinator_contact(
+    env, monkeypatch, capsys
+):
+    """A coordinator outage cannot hold an abandoned run's grant past the next time this
+    controller talks to the coordinator anyway: owed releases are retried first."""
+    released: list[str] = []
+    offline = {"now": True}
+    _fake_coordinator(monkeypatch, released, offline)
+    summary_path = _owing_grant(env, OLD_RUN, coordinator="COORD")
+    assert main(["clean"]) == EXIT_OK
+    assert json.loads(summary_path.read_text())["unknown_resolution"]["pending"] \
+        == ["release_grant"]
+
+    offline["now"] = False
+    assert main(["admit", "list"]) == EXIT_OK
+
+    assert released == [f"req-{OLD_RUN}"]
+    assert json.loads(summary_path.read_text())["unknown_resolution"]["pending"] == []
+
+
+def test_the_prune_after_a_run_releases_grants_held_on_this_device(env, monkeypatch, capsys):
+    """When the admission coordinator is this very device, releasing a grant needs no
+    network, so the prune after any run settles such a run and releases its grant."""
+    released: list[str] = []
+    _fake_coordinator(monkeypatch, released, {"now": False})
+    monkeypatch.setattr(cli_module, "local_device",
+                        lambda config: type("Here", (), {"name": "HERE"})())
+    other = "20260101T000000Z-LOCAL_SIM-proj2-aaaaaa"
+    summary_path = _owing_grant(env, other, coordinator="HERE", project="proj2")
+
+    assert main(["run", "LOCAL_SIM", "--", "python", "-c", "print(1)"]) == EXIT_OK
+
+    assert released == [f"req-{other}"]
+    assert not state_module.unknown_completion_hazard_path("proj2").exists()
     assert json.loads(summary_path.read_text())["unknown_resolution"]["pending"] == []
 
 

@@ -64,9 +64,9 @@ All six are candidate-local, so `--auto` tries the next candidate. Each untransf
 run keeps its own completion fence; it still refuses while an ordinary run of the
 project has unknown completion. An ordinary run refuses a target named by any live
 untransferred fence of the project (`target-busy-untransferred`, candidate-local). Such a
-fence outlives the run's abandonment as a hold on that one target until the target confirms
-the command ended or `remrun resolve-unknown` clears it
-([USAGE.md](USAGE.md#when-completion-is-unknown)).
+fence outlives the abandonment of a run that was not durable as a hold on that one target,
+which `--auto` skips, until it is twice `[logging] abandon_unresolved_after_days` old or
+`remrun resolve-unknown` clears it ([USAGE.md](USAGE.md#when-completion-is-unknown)).
 
 Use it when the target already holds the code and data and you want several long jobs of
 one project to run at once, or the project is too large to scan on every run. It works
@@ -189,8 +189,7 @@ conflict copy (each `postrun_conflict` event gives its path) or from the retaine
 `remrun resolve-unknown RUN_ID --confirmed-ended`. A lease nobody releases is abandoned
 after `[logging] abandon_unresolved_after_days`, like any unresolved run
 ([USAGE.md](USAGE.md#when-completion-is-unknown)); its outputs are not delivered, and its
-retained tree is then pruned like any other, counted from the abandonment, but not while a
-durable run's target has yet to confirm that the job ended. Leased paths are compared ignoring case and
+retained tree is then pruned like any other, counted from the abandonment. Leased paths are compared ignoring case and
 Unicode normalization.
 
 Requirements and limits: the target needs `git` on its `PATH`, and the project root must

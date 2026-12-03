@@ -113,6 +113,7 @@ from .state import (
     read_json,
     read_manifest,
     read_unknown_completion_hazard,
+    abandoned_at,
     abandonment,
     run_dir,
     run_lock_key,
@@ -971,6 +972,7 @@ def cmd_admit(args: argparse.Namespace, reporter: Reporter) -> int:
     from .admission import AdmissionClient, AdmissionError, AdmissionRequest, admit_first
 
     config = load_config()
+    _retry_owed_releases(reporter, config)
     client = AdmissionClient.for_config(config)
     if args.admit_command == "list":
         client.retry_withdrawals(reporter.event)
@@ -1589,9 +1591,9 @@ def _abandon_note(*, hold: bool = False) -> str:
         f". Nothing needs deciding: once the run has been unresolved for {days} days, remrun "
         "abandons it by itself and delivers nothing, unless it is a durable job its target "
         "still reports running; the steps above only settle it sooner" + (
-            ". If its target cannot confirm that its command ended, the abandoned run "
-            "still keeps ordinary runs of this project out of that target's checkout, "
-            "and no other target, until `resolve-unknown` clears it" if hold else ""
+            ". Until it has been unresolved for twice that, the abandoned run still keeps "
+            "ordinary runs of this project out of that one target's checkout; the hold "
+            "then lifts on its own" if hold else ""
         )
     )
 
@@ -2510,6 +2512,68 @@ def _ask_durable_target(run_id: str, target: str, config) -> tuple[str, str]:  #
     return "uncertain", f"{target} reports the durable job {state} but its supervisor is gone"
 
 
+# What a settled run records as its end when nobody could learn it: the evidence stayed
+# uncertain until twice [logging] abandon_unresolved_after_days.
+ASSUMED_END = "assumed after 2x"
+
+
+def _grant_is_local(grant: dict, config) -> bool:  # noqa: ANN001
+    """Whether releasing ``grant`` needs no other device: it is on this controller's own
+    ledger, or its coordinator is this device."""
+    coordinator = grant.get("coordinator")
+    here = local_device(config)
+    return not coordinator or (here is not None and here.name == coordinator)
+
+
+def _registry_shows_running(
+    run_id: str, project_id: str, target: str, config, *, ask: bool,  # noqa: ANN001
+) -> bool | None:
+    """Whether ``target``'s job registry positively shows the run's command running.
+
+    Only a target that observes its jobs can show that; for any other, and for a
+    registry that cannot be read, the answer is False: nothing shows it running.
+    Without ``ask``, a target that observes its jobs is not contacted: None.
+    """
+    device = config.devices.get(target)
+    if device is None or not job_observation_enabled(device):
+        return False
+    if not ask:
+        return None
+    try:
+        payload = make_transport(device).query_observed_jobs(sample_interval=0.05, timeout=30.0)
+    except (TransportError, OSError, ValueError):
+        return False
+    jobs = payload.get("jobs") if isinstance(payload, dict) else None
+    return any(
+        isinstance(job, dict) and job.get("state") == "RUNNING"
+        and job.get("job_id") == observed_job_id(run_id)
+        and job.get("project") == observed_project_id(project_id)
+        and job.get("target") == target and job.get("source_controller") == controller_label()
+        for job in jobs or ()
+    )
+
+
+def _held_targets(
+    project_id: str, fences: list[dict[str, Any]] | None = None,
+) -> dict[str, tuple[str, str]]:
+    """The targets an abandoned untransferred run of the project still holds:
+    ``{target: (run_id, when the hold lifts)}``. Reads this controller's files only."""
+    days = load_retention(load_config()).abandon_unresolved_days
+    held: dict[str, tuple[str, str]] = {}
+    for fence in per_run_completion_fences(project_id) if fences is None else fences:
+        if "outputs" in fence:
+            continue
+        try:
+            resolution = abandonment(read_json(run_dir(fence["run_id"]) / "summary.json"))
+            created = datetime.strptime(fence["created_at"], "%Y-%m-%dT%H:%M:%SZ")
+        except (OSError, ValueError):
+            continue
+        if resolution is not None and resolution.get("end") == "unconfirmed":
+            until = (created + timedelta(days=2 * days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            held.setdefault(fence["target"], (fence["run_id"], until))
+    return held
+
+
 def _settled_away(fence: dict[str, Any], **kwargs: Any) -> bool:
     """Whether settling took ``fence`` away: it no longer refuses anything."""
     return bool((_settle_fence(fence, **kwargs) or {}).get("fence_cleared"))
@@ -2596,43 +2660,58 @@ def _settle_fence(
             return None
         resolution = abandonment(summary)
         newly = resolution is None
+        lifted = False
         if newly:
             pending: list[str] = []
             if durable:
                 answer, reason = _ask_durable_target(run_id, target, config)
                 if answer == "running":
                     return kept(reason)
+                end = "confirmed"
                 if answer == "uncertain":
                     if age < timedelta(days=2 * days):
                         return kept(f"{reason}; it is abandoned once unresolved for "
                                     f"{2 * days} days")
-                    pending.append("confirm_end")
-                elif answer == "ended":
+                    # Nobody can learn more now; the target's record is only evidence.
+                    end = ASSUMED_END
+                if answer == "ended" or (answer == "uncertain" and target in config.devices):
                     pending.append("target_cleanup")
             else:
-                if not probe and grant is not None and grant.get("coordinator"):
-                    return None  # its grant goes back through the admission coordinator
+                if not probe and grant is not None and not _grant_is_local(grant, config):
+                    return None  # its grant goes back through another device's ledger
                 reason = "it is not durable, so its command does not outlive its controller"
+                end = "unconfirmed"
             if grant is not None and not _grant_released(run_id, grant):
                 pending.insert(0, "release_grant")
             resolution = {
                 "action": "abandoned", "reason": reason,
-                "resolved_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "end": "confirmed" if durable and "confirm_end" not in pending
-                       else "unconfirmed",
+                "resolved_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "end": end,
                 "pending": pending, "project_id": project_id, "target": target, "mode": mode,
             }
-        hold = mode == "none" and resolution.get("end") != "confirmed"
+        hold = mode == "none" and resolution.get("end") == "unconfirmed"
+        if hold and age >= timedelta(days=2 * days):
+            # The hold ends at twice the age, unless the target shows the job running.
+            running = _registry_shows_running(run_id, project_id, target, config, ask=probe)
+            if running is None:
+                if not newly:
+                    return None  # only a device-contacting site may lift this one
+            elif running:
+                kept(f"{target}'s job registry shows its command still running")
+            else:
+                hold = False
+                resolution["end"] = ASSUMED_END
+                lifted = True
         found.update(reason=resolution.get("reason"), end=resolution.get("end"),
                      pending=list(resolution.get("pending") or []), target_hold=hold)
         if summary is None:
             found["summary"] = "missing"  # a minimal one records the abandonment
+        found["hold_lifted"] = lifted
         if dry_run:
-            if newly:
+            if newly or lifted:
                 reporter.event("stale_run_abandonable", **found)
                 return found
             return None
-        if newly:
+        if newly or lifted:
             if summary is None:
                 summary = {"run_id": run_id, "project_id": project_id, "target": target}
             summary.update(completion_state="abandoned", terminal=True,
@@ -2661,15 +2740,20 @@ def _settle_pending(
     owned: bool = False,
     dry_run: bool = False,
     end_confirmed: bool = False,
+    only: tuple[str, ...] | None = None,
 ) -> list[str]:
     """Pay what abandoning a run still owes, as far as possible; return what remains.
 
     Each item is marked done in the summary as it succeeds, so any later sweep (the
-    prune after a run, ``clean``, and ``resume``, ``cancel`` or ``resolve-unknown`` of
-    the run) picks up the rest. ``confirm_end`` asks the target again; once it confirms
-    the end, a durable record that ended cleanly is cleaned up and an untransferred
-    run's target hold is lifted. ``end_confirmed`` is an operator's word for that.
-    Without ``network`` only a grant on this controller's own ledger is released. The
+    prune after a run, ``clean``, ``resume``, ``cancel`` or ``resolve-unknown`` of the
+    run, and any contact with the admission coordinator) picks up the rest; ``only``
+    limits it to those items. ``release_grant`` is retried until the grant is released;
+    without ``network`` only a grant on this device's ledger is. ``target_cleanup``
+    asks the target, as ``resume`` does, to record the job's end and drop its record;
+    a job it reports still running keeps the cleanup owed, and so does an unreachable
+    target, until twice ``[logging] abandon_unresolved_after_days`` after the
+    abandonment, when the record is left on the target as evidence and the debt
+    dropped. ``end_confirmed`` records an operator's word that the command ended. The
     run is owned (``_owning_lock``) meanwhile; a busy owner leaves it for later.
     """
     config = config or load_config()
@@ -2706,29 +2790,18 @@ def _settle_pending(
             return pending
         pending = list(resolution.get("pending") or [])
 
+        def wanted(item: str) -> bool:
+            return item in pending and (only is None or item in only)
+
         def save() -> None:
             resolution["pending"] = pending
             write_json(summary_path, summary)
 
-        confirmed = end_confirmed
-        if "confirm_end" in pending and not confirmed and network:
-            answer, why = _ask_durable_target(run_id, target, config)
-            confirmed = answer in {"ended", "absent"}
-            if answer == "ended":
-                pending.append("target_cleanup")
-            if confirmed:
-                reporter.event("stale_run_end_confirmed", run_id=run_id, reason=why)
-        if confirmed:
-            if "confirm_end" in pending:
-                pending.remove("confirm_end")
+        if end_confirmed and resolution.get("end") != "confirmed":
             resolution["end"] = "confirmed"
             save()
-            hold = read_unknown_completion_hazard(project_id, run_id=run_id)
-            if mode == "none" and hold is not None:
-                clear_unknown_completion_hazard(project_id, run_id, per_run=True,
-                                                expected=hold)
-        if "release_grant" in pending and (
-            grant is None or network or not grant.get("coordinator")
+        if wanted("release_grant") and (
+            grant is None or network or _grant_is_local(grant, config)
         ):
             if grant is not None and not _grant_released(run_id, grant):
                 _release_admission(grant, project_id, [run_id], reporter, config,
@@ -2736,15 +2809,29 @@ def _settle_pending(
             if grant is None or _grant_released(run_id, grant):
                 pending.remove("release_grant")
                 save()
-        if "target_cleanup" in pending and "confirm_end" not in pending and network:
+        if wanted("target_cleanup") and network:
             try:
                 record = read_json(_durable_record_path(run_dir(run_id)))
                 device = config.devices.get(target)
                 if not isinstance(record, dict) or device is None:
                     raise TransportError("its durable record or target is gone")
-                make_transport(device).durable_cleanup(run_id, _durable_record_token(record))
+                token = _durable_record_token(record)
+                transport = make_transport(device)
+                state = transport.durable_status(run_id, token).get("state")
+                if state not in {"complete", "failed"}:
+                    raise TransportError(f"the target reports the job {state}")
+                transport.durable_cleanup(run_id, token)
             except TransportError as exc:
                 reporter.event("durable_cleanup_deferred", run_id=run_id, message=str(exc))
+                since = abandoned_at(summary)
+                days = load_retention(config).abandon_unresolved_days
+                if since is not None and datetime.now(timezone.utc) - since >= timedelta(
+                    days=2 * days
+                ):
+                    pending.remove("target_cleanup")
+                    save()
+                    reporter.event("durable_record_left", run_id=run_id, target=target,
+                                   reason="its target record is left as evidence")
             else:
                 pending.remove("target_cleanup")
                 save()
@@ -2752,6 +2839,25 @@ def _settle_pending(
     finally:
         if lock is not None:
             lock.release()
+
+
+def _retry_owed_releases(reporter: Reporter, config, *, limit: int = 8) -> None:  # noqa: ANN001
+    """Before talking to the admission coordinator anyway, retry up to ``limit`` grant
+    releases that abandoned runs on this controller still owe. Never raises."""
+    runs_root = default_state_root() / "runs"
+    tried = 0
+    for rdir in sorted(runs_root.iterdir()) if runs_root.is_dir() else ():
+        if tried >= limit:
+            return
+        try:
+            resolution = abandonment(read_json(rdir / "summary.json"))
+            if resolution is None or "release_grant" not in (resolution.get("pending") or []):
+                continue
+            tried += 1
+            _settle_pending(rdir.name, reporter, config, network=True,
+                            only=("release_grant",))
+        except Exception as exc:  # noqa: BLE001 - the caller's own admission comes first
+            reporter.event("stale_run_unsettled", run_id=rdir.name, reason=str(exc))
 
 
 def _settle_expired(
@@ -2940,6 +3046,15 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
     placement_prediction = prediction
     if memory_limit_mib is not None and prediction is not None:
         placement_prediction = {"dur_s": prediction.get("dur_s")}
+    if target_name == "auto" and plan.transfer_mode == "safe":
+        held = _held_targets(plan.project.project_id)
+        free = [device for device in plan.candidates if device.name not in held]
+        if free and len(free) < len(plan.candidates):
+            for name, (holder, until) in held.items():
+                reporter.event("candidate_skipped", name=name, reason="target_held",
+                               detail=f"abandoned untransferred run {holder} holds it "
+                                      f"until {until}")
+            plan = replace(plan, candidates=free)
     selection = _resolve_targets(
         plan, target_name, sched, reporter, placement_prediction,
         presence=load_presence(config),
@@ -2979,6 +3094,7 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
         settings = admission_settings(config)
         wait = getattr(args, "admission_wait", None)
         wait = settings["run_wait_seconds"] if wait is None else wait
+        _retry_owed_releases(reporter, config)
         client = AdmissionClient(config, settings["coordinator"])
         token = secrets.token_hex(8)
         label = getattr(args, "label", None) or command_label(plan.command)
@@ -3653,12 +3769,14 @@ def _run_locked(
         # each file there, so whichever writes a leased output second saves its copy as
         # a conflict instead of overwriting the first (invariant 6).
         busy = [
-            fence["run_id"]
+            fence
             for fence in per_run_completion_fences(plan.project.project_id)
             if fence["target"] == plan.target.name and "outputs" not in fence
             and not _settled_away(fence, per_run=True, reporter=reporter)
         ]
         if busy:
+            held = _held_targets(plan.project.project_id, busy).get(plan.target.name)
+            names = ", ".join(fence["run_id"] for fence in busy)
             _refuse_candidate(
                 reporter=reporter, plan=plan, run_id=run_id, summary_path=summary_path,
                 started_at=started_at, phase="preflight", verified=[],
@@ -3666,12 +3784,16 @@ def _run_locked(
                     "path": plan.project.relative_cwd or ".",
                     "state": "target-busy-untransferred",
                     "reason": (
-                        f"untransferred run(s) {', '.join(busy)} may still be working in "
+                        f"untransferred run(s) {names} may still be working in "
                         f"{plan.target.name}'s checkout; wait for them (`remrun resume "
-                        f"{busy[0]}`) or choose another target. Once remrun has abandoned "
-                        "such a run without its target confirming the end, it holds only "
-                        "this target: check its command ended there, then `remrun "
-                        f"resolve-unknown {busy[0]} --confirmed-ended`"
+                        f"{busy[0]['run_id']}`) or choose another target"
+                        if held is None else
+                        f"abandoned untransferred run {held[0]} may still be writing in "
+                        f"{plan.target.name}'s checkout, so this target stays held for "
+                        f"ordinary runs of this project until {held[1]}, when the hold "
+                        "lifts on its own; other targets are free. To lift it sooner, "
+                        "prove the command ended there, then `remrun resolve-unknown "
+                        f"{held[0]} --confirmed-ended`"
                     ),
                 }],
             )
@@ -6840,9 +6962,6 @@ def cmd_resolve_unknown(args: argparse.Namespace, reporter: Reporter) -> int:
         # and what abandoning still owes stays recorded.
         if existing.get("end") != "confirmed":
             existing["end"] = "confirmed"
-            existing["pending"] = [
-                item for item in existing.get("pending") or [] if item != "confirm_end"
-            ]
             write_json(summary_path, summary)
     elif not isinstance(existing, dict) or existing.get("action") != "confirmed-ended":
         summary["unknown_resolution"] = {

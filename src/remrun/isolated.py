@@ -51,7 +51,6 @@ from .state import (
     UnknownCompletionHazardError,
     _safe_component,
     abandoned_at,
-    abandonment,
     conflict_dir,
     default_state_root,
     per_run_completion_fences,
@@ -484,9 +483,8 @@ def _verdict(
     ``[logging] failed_log_retention_days`` (``retention`` until then), counted for an
     abandoned run from its abandonment. An ``active`` tree whose controller may still be
     seeding it stays (``seeding``), and so does one whose run holds its completion fence,
-    and with it any output lease (``fenced``), one whose run was abandoned before its
-    target confirmed the job ended (``abandoned-unconfirmed``: the job may still write
-    there), and one whose run's summary does not parse (``summary-unreadable``). The
+    and with it any output lease (``fenced``), and one whose run's summary does not parse
+    (``summary-unreadable``). The
     fence is read after the controller is proven gone, since a controller publishes its
     fence before it exits. A fence that does not parse raises.
     """
@@ -512,9 +510,6 @@ def _verdict(
         summary = read_json(run_dir(record["run_id"]) / "summary.json")
     except (OSError, ValueError):
         return record, "summary-unreadable"
-    resolution = abandonment(summary)
-    if resolution is not None and "confirm_end" in (resolution.get("pending") or []):
-        return record, "abandoned-unconfirmed"
     if record.get("state") != "remove_failed":
         try:
             created = datetime.strptime(

@@ -1407,12 +1407,12 @@ def test_a_fence_saved_under_another_runs_name_never_releases_that_runs_lease(
     assert (real.read_bytes(), impostor.read_bytes()) == (real_bytes, impostor_bytes)
 
 
-def test_a_tree_abandoned_before_its_target_confirmed_the_end_is_kept(
+def test_a_tree_abandoned_on_uncertain_evidence_ages_from_the_abandonment(
     commit_env, monkeypatch
 ):
-    """A durable commit run abandoned because its target stayed unreachable may still be
-    writing its private tree, so pruning keeps that tree until the target confirms the
-    job ended; it then ages from the abandonment, not from its creation weeks ago."""
+    """A durable commit run abandoned because its target stayed unreachable may have been
+    writing its private tree until recently, so the tree's retention counts from the
+    abandonment, not from its creation weeks ago, and it is not removed at once."""
     env = commit_env
     transports = _detached_commit_transport(monkeypatch)
     _, run_id = _launch(env["state"], [
@@ -1436,12 +1436,13 @@ def test_a_tree_abandoned_before_its_target_confirmed_the_end_is_kept(
     assert main(["clean", "--work"]) == EXIT_OK
     assert len(_work_dirs(env)) == 1
     resolution = _summary(env["state"], run_id)["unknown_resolution"]
-    assert (resolution["end"], resolution["pending"]) == ("unconfirmed", ["confirm_end"])
+    assert (resolution["end"], resolution["pending"]) == ("assumed after 2x",
+                                                          ["target_cleanup"])
 
     fake.unreachable = False
     fake.finish(run_id)
     assert main(["clean"]) == EXIT_OK
-    assert _summary(env["state"], run_id)["unknown_resolution"]["end"] == "confirmed"
+    assert _summary(env["state"], run_id)["unknown_resolution"]["pending"] == []
     assert main(["clean", "--work"]) == EXIT_OK
     assert len(_work_dirs(env)) == 1  # it ages from the abandonment, which is recent
 

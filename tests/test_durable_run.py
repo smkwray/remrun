@@ -1461,11 +1461,11 @@ def test_automatic_prune_never_asks_a_target_but_clean_does(
     _, durable_run = _launch(state, ["run", "--durable", "TEST", "--", *LONG_JOB])
     (durable_fence,) = (state / "hazards" / "project").glob("*/runs/*.json")
     _age_fence(durable_fence, 30)
-    # An untransferred run on TEST that was not durable, lost as long ago.
+    # An untransferred run on TEST that was not durable, lost ten days ago.
     plain = "20260101T000000Z-TEST-proj1-aaaaaa"
     state_module.write_unknown_completion_hazard(
         "proj1", "TEST", plain, per_run=True,
-        created_at=(datetime.now(timezone.utc) - timedelta(days=30)).strftime(
+        created_at=(datetime.now(timezone.utc) - timedelta(days=10)).strftime(
             "%Y-%m-%dT%H:%M:%SZ"),
     )
     fake = transports["TEST"]
@@ -1604,12 +1604,13 @@ def test_a_target_answer_that_proves_nothing_waits_out_the_grace(
     assert fake.cleanup_calls == 0
 
 
-def test_an_ambiguous_failure_waits_out_the_grace_and_is_never_cleaned_up(
+def test_an_ambiguous_failure_waits_out_the_grace_then_settles_for_good(
     durable_env, monkeypatch, capsys
 ):
     """A target that reports an ambiguous failure (its supervisor vanished or it
-    rebooted) does not know whether the job ended: the run waits out twice the age,
-    and its target record, the only evidence, is never cleaned up."""
+    rebooted) does not know whether the job ended: the run waits out twice the age.
+    Then nobody can learn more, so it settles for good, its end recorded as assumed,
+    with nothing left owed once the target's record, only evidence now, is cleaned up."""
     transports, run_id, fence = _detached_durable_run(durable_env, monkeypatch, days=8)
     fake = transports["TEST"]
     fake.runs[run_id].update(state="failed", ambiguous=True)
@@ -1617,12 +1618,12 @@ def test_an_ambiguous_failure_waits_out_the_grace_and_is_never_cleaned_up(
     assert main(["run", "OTHER", "--", *LONG_JOB]) == EXIT_INTERNAL
     assert _project_fences(durable_env["state"]) == [fence]
 
+    assert fake.cleanup_calls == 0
     _age_fence(fence, 14)
     assert main(["run", "OTHER", "--", *LONG_JOB]) == EXIT_OK
     resolution = _summary(durable_env["state"], run_id)["unknown_resolution"]
-    assert (resolution["end"], resolution["pending"]) == ("unconfirmed", ["confirm_end"])
-    assert main(["clean"]) == EXIT_OK
-    assert fake.cleanup_calls == 0
+    assert (resolution["end"], resolution["pending"]) == ("assumed after 2x", [])
+    assert fake.cleanup_calls == 1
 
 
 def test_a_target_cleanup_that_fails_is_retried_by_later_sweeps(
@@ -1705,6 +1706,38 @@ def test_the_target_peek_writes_nothing(tmp_path: Path):
     status = _helper_call(helper, "status", "--state-root", str(root), "--run-id", "run-p",
                           "--resume-token", "token-p")
     assert json.loads(status.stdout)["state"] == "failed"
+
+
+def test_a_target_hold_stays_while_the_targets_registry_shows_the_job_running(
+    durable_env, monkeypatch, capsys
+):
+    """At twice the age a hold lifts unless the target positively shows the command
+    still running: a target that observes its jobs is asked, and a live registry row
+    for exactly this run keeps the hold; once the row is gone, the hold lifts."""
+    devices = durable_env["state"].parent / "remrun" / "config" / "devices.toml"
+    devices.write_text(devices.read_text(encoding="utf-8").replace(
+        "[devices.TEST]\n", "[devices.TEST]\nobserve_jobs = true\n"), encoding="utf-8")
+    transports = _install_concurrent(monkeypatch)
+    durable_env["remote_project"].mkdir()
+    held = "20260101T000000Z-TEST-proj1-aaaaaa"
+    state_module.write_unknown_completion_hazard(
+        "proj1", "TEST", held, per_run=True,
+        created_at=(datetime.now(timezone.utc) - timedelta(days=20)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"))
+    rows = [{"job_id": held, "project": "proj1", "target": "TEST", "state": "RUNNING",
+             "source_controller": cli.controller_label(), "phase": "command"}]
+    fake = transports.setdefault("TEST", cli.make_transport(cli.load_config().devices["TEST"]))
+    monkeypatch.setattr(fake, "query_observed_jobs",
+                        lambda **_kwargs: {"status": "ok", "jobs": list(rows)})
+    capsys.readouterr()
+
+    assert main(["run", "TEST", "--", *LONG_JOB]) == EXIT_CONFLICT
+    assert "registry shows its command still running" in capsys.readouterr().err
+    assert _run_fences(durable_env["state"]) == {held}
+
+    rows.clear()
+    assert main(["run", "TEST", "--", *LONG_JOB]) == EXIT_OK
+    assert _run_fences(durable_env["state"]) == set()
 
 
 def _helper_call(helper: Path, *args: str, input_bytes: bytes | None = None):
