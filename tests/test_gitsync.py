@@ -356,6 +356,49 @@ def test_bootstrap_keeps_a_user_wide_hooks_path_in_charge(
     assert _local_hooks_path(local).returncode == 1
 
 
+def test_bootstrap_resolves_the_hooks_path_on_the_peers_branch(
+    bootstrap_repos, tmp_path, monkeypatch,
+):
+    # A hooks path included only on the branch the peer is on is not visible right
+    # after `git init` (another default branch), only once that branch is checked out.
+    cfg, local, remote, _peer_head = bootstrap_repos
+    (local / ".githooks").mkdir()
+    included = tmp_path / "included.gitconfig"
+    included.write_text("[core]\n\thooksPath = /example/user-hooks\n", encoding="utf-8")
+    user = tmp_path / "user.gitconfig"
+    user.write_text(
+        "[init]\n\tdefaultBranch = placeholder\n"
+        f'[includeIf "onbranch:main"]\n\tpath = {included.as_posix()}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(user))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(tmp_path / "no-system.gitconfig"))
+
+    result = run_git_sync_result(cfg, device_name="LOCAL_SIM", direction="pull",
+                                 reporter=Reporter())
+    assert result.bootstrap is not None and result.bootstrap.branch == "main"
+    assert result.bootstrap.hooks_path_set is False
+    assert _local_hooks_path(local).returncode == 1
+
+
+def test_only_remruns_own_git_config_calls_drop_git_config(tmp_path, monkeypatch):
+    # Hooks that git runs for other commands see the caller's environment unchanged.
+    from remrun import gitsync
+
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        seen[argv[1]] = kwargs["env"]
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setenv("GIT_CONFIG", str(tmp_path / "elsewhere.gitconfig"))
+    monkeypatch.setattr(gitsync.subprocess, "run", fake_run)
+    gitsync._local_git(tmp_path, ["config", "--get", "core.hooksPath"])
+    gitsync._local_git(tmp_path, ["merge", "--ff-only", "peer"])
+    assert "GIT_CONFIG" not in seen["config"]
+    assert seen["merge"]["GIT_CONFIG"] == str(tmp_path / "elsewhere.gitconfig")
+
+
 def test_bootstrap_writes_its_settings_into_the_repository_even_with_git_config_set(
     bootstrap_repos, tmp_path, monkeypatch,
 ):

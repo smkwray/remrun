@@ -1300,8 +1300,9 @@ def _bootstrap_from_peer(
             # Without longpaths, deep artifact paths >260 chars show up as
             # hundreds of phantom modifications on Windows.
             _local_git_ok(local_root, ["config", "--local", "core.longpaths", "true"])
-        # Asked before anything is fetched, so a config git cannot read fails here.
-        hooks_path_inherited = _hooks_path_configured(local_root)
+        # Asked before anything is fetched, so a config git cannot read fails here; the
+        # answer is taken again once the peer's branch is checked out (includeIf).
+        _hooks_path_configured(local_root)
 
         with tempfile.TemporaryDirectory(prefix="remrun-gitsync-boot-") as td:
             local_bundle = Path(td) / "peer.bundle"
@@ -1370,7 +1371,7 @@ def _bootstrap_from_peer(
         # environment) is a hook chain of its own; a repository-level one would replace
         # it, so only an unset one is filled in.
         hooks_path_set = False
-        if (local_root / ".githooks").is_dir() and not hooks_path_inherited:
+        if (local_root / ".githooks").is_dir() and not _hooks_path_configured(local_root):
             _local_git_ok(local_root, ["config", "--local", "core.hooksPath", ".githooks"])
             hooks_path_set = True
 
@@ -1452,8 +1453,10 @@ def _local_git(
     repo: Path, args: list[str], env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
     # GIT_CONFIG points a bare `git config` at one other file: this repository's
-    # settings would be written there and read back from there.
-    base = {key: value for key, value in os.environ.items() if key != "GIT_CONFIG"}
+    # settings would be written there and read back from there. Other commands, and
+    # the hooks they run, keep the caller's environment.
+    base = {key: value for key, value in os.environ.items()
+            if not (args[:1] == ["config"] and key == "GIT_CONFIG")}
     return subprocess.run(["git", *args], cwd=str(repo), text=True, capture_output=True,
                           check=False, env={**base, **(env or {})})
 
