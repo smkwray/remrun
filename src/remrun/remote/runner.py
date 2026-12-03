@@ -4311,8 +4311,10 @@ def _close(*handles) -> None:
 
 def _open_plain(directory, name, flags):
     """``name`` in ``directory`` opened as a regular file, never through a link; by path,
-    where opening follows a link, it is looked at first."""
+    where opening follows a link, it is looked at first. Binary on Windows, whose
+    ``os.open`` otherwise translates line ends and stops reading at Ctrl-Z."""
     path, dir_fd = _at(directory, name)
+    flags |= getattr(os, "O_BINARY", 0)
     if dir_fd is None:
         try:
             info = os.lstat(path)

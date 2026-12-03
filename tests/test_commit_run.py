@@ -1845,6 +1845,38 @@ def test_two_runs_publishing_one_input_at_once_leave_one_valid_entry(
         assert not (root / "work" / work_id / runner.INPUT_STAGED).exists()
 
 
+
+def test_a_windows_target_opens_cached_inputs_in_binary_mode(tmp_path, monkeypatch):
+    """Simulated Windows target: there `os.open` defaults to text mode, which rewrites
+    line ends and stops reading at Ctrl-Z, so every cached input would hash wrong and be
+    discarded as corrupt. The runner asks for binary mode wherever the platform has it;
+    here a stand-in flag shows which opens ask for it."""
+    from remrun.remote import runner
+
+    binary = 1 << 30
+    monkeypatch.setattr(runner, "_PINNED", False)
+    monkeypatch.setattr(runner.os, "O_BINARY", binary, raising=False)
+    real_open = os.open
+    opened: list[tuple[str, bool]] = []
+
+    def open_(path, flags, mode=0o777, *, dir_fd=None):  # noqa: ANN001
+        opened.append((os.path.basename(path), bool(flags & binary)))
+        return real_open(path, flags & ~binary, mode, dir_fd=dir_fd)
+
+    root = tmp_path / "st"
+    data = b"line\r\nend\x1a" + _SEED
+    digest = hashlib.sha256(data).hexdigest()
+    assert runner.work_tree({"action": "mark", "state_root": str(root),
+                             "work_id": "0123456789", "owner": "o1"}) == {"status": "marked"}
+    (root / "work" / "0123456789" / runner.INPUT_STAGED).write_bytes(data)
+    monkeypatch.setattr(runner.os, "open", open_)
+    assert runner.input_cache({
+        "action": "use", "state_root": str(root), "work_id": "0123456789", "owner": "o1",
+        "sha256": digest, "bytes": len(data), "path": "data/seed.tar", "staged": True,
+    })["status"] == "materialized"
+    assert {name: wanted for name, wanted in opened if name in {digest, "input-digests"}} \
+        == {digest: True, "input-digests": True}
+
 # --- leases ------------------------------------------------------------------------------
 
 
