@@ -562,10 +562,16 @@ def build_manifest(
     hash_below_bytes: int,
     always_hash: bool = False,
     include_paths=(),
+    unhashed=(),
 ) -> dict:
     files: dict = {}
     if not os.path.isdir(root):
         return files
+    excludes = list(excludes)
+    # Scratch (a commit run's transfer excludes) is listed without a hash; a directory
+    # everything under which a pattern ending in `*` matches is not entered.
+    scratch = [pattern for pattern in unhashed if pattern not in excludes]
+    scratch_dirs = [pattern for pattern in scratch if pattern.strip().endswith("*")]
     forced = frozenset(path.strip("/") for path in include_paths if path)
     # A ``dir/`` entry keeps everything under it (a commit run's directory output).
     forced_dirs = tuple(path for path in include_paths if path.endswith("/"))
@@ -577,8 +583,8 @@ def build_manifest(
             or any(rel.startswith(path) for path in forced_dirs)
         )
 
-    def excluded(rel: str) -> bool:
-        return should_exclude(rel, excludes) and not forced_or_descendant(rel)
+    def excluded(rel: str, patterns) -> bool:
+        return bool(patterns) and should_exclude(rel, patterns) and not forced_or_descendant(rel)
 
     def walk_error(error):
         raise RunnerError(f"manifest walk failed: {error}")
@@ -590,7 +596,7 @@ def build_manifest(
         kept_dirs = []
         for name in dirnames:
             rel = f"{rel_dir}/{name}" if rel_dir else name
-            if excluded(rel):
+            if excluded(rel, excludes) or excluded(rel, scratch_dirs):
                 continue
             try:
                 if _is_directory_link(os.path.join(dirpath, name)):
@@ -602,7 +608,7 @@ def build_manifest(
         for name in filenames:
             full = os.path.join(dirpath, name)
             rel = f"{rel_dir}/{name}" if rel_dir else name
-            if excluded(rel) or os.path.islink(full):
+            if excluded(rel, excludes) or os.path.islink(full):
                 continue
             try:
                 item = os.stat(full)
@@ -611,7 +617,9 @@ def build_manifest(
             if not os.path.isfile(full):
                 continue
             digest = None
-            if always_hash or (hash_below_bytes and item.st_size <= hash_below_bytes):
+            if (
+                always_hash or (hash_below_bytes and item.st_size <= hash_below_bytes)
+            ) and not excluded(rel, scratch):
                 try:
                     digest = sha256_file(full)
                 except OSError as exc:
@@ -4239,7 +4247,7 @@ def legacy_main(argv) -> int:
         files = build_manifest(
             request["root"], request.get("exclude", []),
             int(request.get("hash_below_bytes", 0)), bool(request.get("always_hash", False)),
-            request.get("include_paths", []),
+            request.get("include_paths", []), request.get("unhashed", []),
         )
         sys.stdout.write(json.dumps({"version": 1, "files": files}))
         return 0

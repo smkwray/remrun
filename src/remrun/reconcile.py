@@ -256,21 +256,19 @@ def _remote_manifest(
     excludes: list[str],
     hash_below_bytes: int,
     include_paths: list[str] | tuple[str, ...],
+    unhashed: list[str] | tuple[str, ...] = (),
 ) -> Manifest:
     """Fetch a remote manifest, preserving compatibility with test transports.
 
-    The keyword is only needed for a declared bootstrap input.  Legacy/custom
-    transports that implement the original manifest signature remain valid for
-    ordinary runs, while production backends all support the exact inclusion.
+    The keywords are only needed for a declared bootstrap input or a commit run.
+    Legacy/custom transports that implement the original manifest signature remain
+    valid for ordinary runs, while production backends all support both.
     """
-    if include_paths:
-        return transport.manifest(
-            remote_root,
-            excludes,
-            hash_below_bytes,
-            include_paths=include_paths,
-        )
-    return transport.manifest(remote_root, excludes, hash_below_bytes)
+    keywords = {"include_paths": include_paths, "unhashed": unhashed}
+    return transport.manifest(
+        remote_root, excludes, hash_below_bytes,
+        **{name: value for name, value in keywords.items() if value},
+    )
 
 
 def _already_converged(local_path: Path, remote_entry: FileEntry | None) -> bool:
@@ -796,6 +794,7 @@ def postrun_pullback(
     include_paths: list[str] | tuple[str, ...] = (),
     within: list[str] | tuple[str, ...] | None = None,
     held: list[str] | tuple[str, ...] = (),
+    unhashed: list[str] | tuple[str, ...] = (),
     report: Callable[..., None] | None = None,
 ) -> PullbackResult:
     """Pull command-caused remote changes back to local project paths.
@@ -811,7 +810,8 @@ def postrun_pullback(
     ``outside`` and left on the remote side. Changes at or under a ``held`` path,
     compared ignoring case and Unicode form, are neither pulled nor mirrored as
     deletions: the caller found something there the manifests cannot represent (a
-    symlink or special file).
+    symlink or special file). ``unhashed`` patterns mark remote scratch (see
+    ``build_manifest``); give the pre-run remote manifest the same ones.
 
     Each local re-check and the write it decides happen under the local tree's write
     lock, so a concurrent pullback or preflight of another remrun process that wrote
@@ -821,7 +821,7 @@ def postrun_pullback(
     result = PullbackResult()
 
     post_remote = _remote_manifest(
-        transport, remote_root, excludes, hash_below_bytes, include_paths
+        transport, remote_root, excludes, hash_below_bytes, include_paths, unhashed
     )
     changed, deleted = diff_remote_changes(pre_remote_manifest, post_remote)
     if within is not None:

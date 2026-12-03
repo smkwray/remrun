@@ -1998,7 +1998,9 @@ class BaseTransport:
         hash_below_bytes: int = 0,
         *,
         include_paths: Iterable[str] = (),
+        unhashed: Iterable[str] = (),
     ) -> Manifest:
+        """``unhashed``: scratch patterns, listed without a hash (see ``build_manifest``)."""
         raise NotImplementedError
 
     def hash_file(self, remote_path: str) -> str:
@@ -2527,12 +2529,14 @@ class LocalSimTransport(BaseTransport):
         hash_below_bytes: int = 0,
         *,
         include_paths: Iterable[str] = (),
+        unhashed: Iterable[str] = (),
     ) -> Manifest:
         return build_manifest(
             Path(remote_root),
             exclude_patterns,
             hash_below_bytes=hash_below_bytes or None,
             include_paths=include_paths,
+            unhashed=unhashed,
         )
 
     def hash_file(self, remote_path: str) -> str:
@@ -4693,7 +4697,8 @@ class SSHPosixTransport(_SSHCommon):
             )
 
     def manifest(
-        self, remote_root, exclude_patterns, hash_below_bytes=0, *, include_paths=()
+        self, remote_root, exclude_patterns, hash_below_bytes=0, *, include_paths=(),
+        unhashed=(),
     ) -> Manifest:  # noqa: ANN001
         address = self._address_or_resolve()
         request = base64.b64encode(json.dumps({
@@ -4702,6 +4707,7 @@ class SSHPosixTransport(_SSHCommon):
             "exclude": list(exclude_patterns),
             "hash_below_bytes": int(hash_below_bytes),
             "include_paths": list(include_paths),
+            "unhashed": list(unhashed),
         }).encode("utf-8")).decode("ascii")
         # Pipe runner source to the remote python via stdin; pass the request as
         # a bare (base64, shell-safe) argv to python's "-" program.
@@ -5942,7 +5948,8 @@ class SSHPowerShellTransport(_SSHCommon):
             )
 
     def manifest(
-        self, remote_root, exclude_patterns, hash_below_bytes=0, *, include_paths=()
+        self, remote_root, exclude_patterns, hash_below_bytes=0, *, include_paths=(),
+        unhashed=(),
     ) -> Manifest:  # noqa: ANN001
         address = self._address_or_resolve()
         request = base64.b64encode(json.dumps({
@@ -5951,6 +5958,7 @@ class SSHPowerShellTransport(_SSHCommon):
             "exclude": list(exclude_patterns),
             "hash_below_bytes": int(hash_below_bytes),
             "include_paths": list(include_paths),
+            "unhashed": list(unhashed),
         }).encode("utf-8")).decode("ascii")
         # Pipe runner source to the remote python via stdin; the base64 request is
         # a bare, shell-safe argv that survives whether the shell is pwsh or cmd.

@@ -140,6 +140,7 @@ def build_manifest(
     always_hash: bool = False,
     include_paths: Iterable[str] = (),
     within: Iterable[str] | None = None,
+    unhashed: Iterable[str] = (),
 ) -> Manifest:
     """Build a manifest for a local filesystem tree.
 
@@ -153,7 +154,17 @@ def build_manifest(
     ``path_within``), matched by ``path_identity`` so that ``OUT/a`` on a
     case-insensitive filesystem is in ``out/``; on a case-sensitive one the walk takes
     in a little more, never less. Directories that cannot hold one are never entered.
+
+    ``unhashed`` (a commit run's transfer excludes) marks scratch, which needs no
+    content identity: a file one of these patterns matches is listed without a hash,
+    and a directory everything under which matches is not entered. Forced paths are
+    still hashed, and the directories holding them still walked.
     """
+    exclude_patterns = list(exclude_patterns)
+    scratch = [pattern for pattern in unhashed if pattern not in exclude_patterns]
+    # `*` crosses `/` in should_exclude, so a pattern ending in `*` that matches a
+    # directory matches every path under it; any other pattern is matched per file.
+    scratch_dirs = [pattern for pattern in scratch if pattern.strip().endswith("*")]
     scope = None if within is None else tuple(path_identity(path) for path in within)
     root = root.resolve()
     # A declared bootstrap lock input is an exact, opt-in exception to the
@@ -172,8 +183,8 @@ def build_manifest(
             or any(rel.startswith(path) for path in forced_dirs)
         )
 
-    def excluded(rel: str) -> bool:
-        return should_exclude(rel, exclude_patterns) and not forced_or_descendant(rel)
+    def excluded(rel: str, patterns: list[str]) -> bool:
+        return bool(patterns) and should_exclude(rel, patterns) and not forced_or_descendant(rel)
     manifest: Manifest = {}
     if not root.exists():
         return manifest
@@ -195,7 +206,7 @@ def build_manifest(
         kept_dirs = []
         for dirname in dirnames:
             rel = f"{rel_dir}/{dirname}" if rel_dir else dirname
-            if excluded(rel):
+            if excluded(rel, exclude_patterns) or excluded(rel, scratch_dirs):
                 continue
             if scope is not None and not any(
                 path.startswith(path_identity(rel) + "/")
@@ -214,7 +225,7 @@ def build_manifest(
         for filename in filenames:
             path = current / filename
             rel = path.relative_to(root).as_posix()
-            if excluded(rel) or (
+            if excluded(rel, exclude_patterns) or (
                 scope is not None and not path_within(path_identity(rel), scope)
             ):
                 continue
@@ -235,7 +246,9 @@ def build_manifest(
             if not stat.S_ISREG(st.st_mode):
                 continue
             digest = None
-            if always_hash or (hash_below_bytes is not None and st.st_size <= hash_below_bytes):
+            if (
+                always_hash or (hash_below_bytes is not None and st.st_size <= hash_below_bytes)
+            ) and not excluded(rel, scratch):
                 try:
                     digest = sha256_file(path)
                 except FileNotFoundError as exc:

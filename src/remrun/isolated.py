@@ -919,8 +919,12 @@ def seed_commit_tree(
         if receipt.get("sha256") != "sha256:" + item["sha256"]:
             raise TransportError(f"--input {item['path']} arrived with a different SHA-256")
     transport.ensure_remote_dir(remote_cwd)
+    # Scratch (the project's transfer excludes) is never hashed, here or after the run,
+    # and a directory they cover entirely is not walked: only a path outside them
+    # needs content identity to be judged unexpected.
     write_manifest(rdir / "pre_remote_manifest.json", transport.manifest(
         work.tree, plan.tree_excludes, plan.hash_below_bytes, include_paths=plan.outputs,
+        unhashed=plan.excludes,
     ))
     # Outputs as they stand locally at launch: a later local edit becomes a conflict.
     write_manifest(rdir / "pre_local_manifest.json", build_manifest(
@@ -971,7 +975,8 @@ def finalize_commit_outputs(
     """Pull back the declared outputs and judge every other write.
 
     A write outside the outputs that the project's transfer excludes cover is scratch,
-    counted and discarded; any other is unexpected: reported, never pulled, and it
+    discarded, and counted unless it is under a directory they cover entirely, which
+    the manifests never enter; any other is unexpected: reported, never pulled, and it
     keeps the tree. A symlink or special file at or under an output, in the tree or
     locally, is unsupported: manifests cannot see it, so its path is held (neither
     pulled nor mirrored as a deletion) and it keeps the tree. Only a clean command, a
@@ -1015,6 +1020,7 @@ def finalize_commit_outputs(
             include_paths=plan.outputs,
             within=plan.outputs,
             held=unsupported,
+            unhashed=plan.excludes,
             report=report,
         )
     except TransportError as exc:

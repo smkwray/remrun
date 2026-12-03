@@ -72,6 +72,80 @@ def test_a_forced_directory_keeps_everything_under_it(tmp_path: Path, side: str)
     assert found == {"results/x.tmp", "results/__pycache__/m.pyc", "results/r.txt"}
 
 
+def _hashed_by_path(tmp_path: Path, side: str, excludes, **kwargs) -> dict[str, bool]:
+    """``{path: hashed?}`` from the controller's or the target runner's builder."""
+    from remrun.remote import runner as remote_runner
+
+    if side == "controller":
+        built = build_manifest(tmp_path, excludes, hash_below_bytes=1 << 20, **kwargs)
+        return {rel: entry.sha256 is not None for rel, entry in built.items()}
+    built = remote_runner.build_manifest(str(tmp_path), excludes, 1 << 20, **kwargs)
+    return {rel: entry["sha256"] is not None for rel, entry in built.items()}
+
+
+@pytest.mark.parametrize("side", ["controller", "target runner"])
+def test_scratch_is_listed_unhashed_and_covered_directories_are_not_entered(
+    tmp_path: Path, side: str
+):
+    """A commit run's manifests take content identity only where a write could be
+    unexpected or is an output. A file a scratch pattern matches is listed without a
+    hash; a directory a pattern ending in `*` matches (so everything under it matches)
+    is not entered. An output inside excluded scratch, and the directories holding it,
+    are walked and hashed; a directory a pattern names without covering its contents
+    (`*.out`) is walked, because the files under it are not scratch."""
+    for rel in (
+        "src/a.py", "src/run.log", ".cache/a/b.bin", "results/final/r.csv",
+        "results/tmp/x.bin", "results/loose.bin", "res.out/x.csv", "pkg/dist/m.js",
+        "pkg/dist/sub/n.js", "node_modules/x.js",
+    ):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rel)
+    excludes = ["node_modules/**"]
+    scratch = [*excludes, ".cache/**", "results/**", "*.log", "*.out", "**/dist/**"]
+    assert _hashed_by_path(
+        tmp_path, side, excludes, include_paths=["results/final/"], unhashed=scratch
+    ) == {
+        "src/a.py": True, "src/run.log": False, "results/final/r.csv": True,
+        "results/loose.bin": False, "res.out/x.csv": True, "pkg/dist/m.js": False,
+    }
+
+
+@pytest.mark.parametrize("side", ["controller", "target runner"])
+def test_without_project_excludes_the_walk_does_no_added_work(
+    tmp_path: Path, side: str, monkeypatch
+):
+    """Most projects declare no excludes of their own, so a commit run's scratch
+    patterns are the manifest's own excludes. Such a walk must cost what it did
+    before: one exclude match per entry it meets and every file hashed."""
+    import remrun.manifest as manifest_module
+    from remrun.remote import runner as remote_runner
+
+    module = manifest_module if side == "controller" else remote_runner
+    for rel in ("a.txt", "sub/b.txt", "node_modules/x.js"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rel)
+    calls = {"match": 0, "hash": 0}
+    real_match, real_hash = module.should_exclude, module.sha256_file
+
+    def match(rel, patterns):  # noqa: ANN001, ANN202
+        calls["match"] += 1
+        return real_match(rel, patterns)
+
+    def hash_file(path):  # noqa: ANN001, ANN202
+        calls["hash"] += 1
+        return real_hash(path)
+
+    monkeypatch.setattr(module, "should_exclude", match)
+    monkeypatch.setattr(module, "sha256_file", hash_file)
+    excludes = ["node_modules/**"]
+    found = _hashed_by_path(tmp_path, side, excludes, unhashed=list(excludes))
+    assert found == {"a.txt": True, "sub/b.txt": True}
+    # Entries met: sub/, node_modules/ and a.txt at the top, b.txt in sub/.
+    assert calls == {"match": 4, "hash": 2}
+
+
 @pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks and FIFOs")
 @pytest.mark.parametrize("side", ["controller", "target runner"])
 def test_nonregular_paths_finds_links_and_special_files_at_above_and_under(

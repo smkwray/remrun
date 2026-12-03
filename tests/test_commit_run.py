@@ -360,14 +360,31 @@ def test_unexpected_write_keeps_the_tree_exits_2_and_still_returns_outputs(
     assert _lease_fences(env) == {}  # the lease ends with the pullback
 
 
-def test_scratch_under_project_excludes_is_discarded(commit_env):
-    env = commit_env
+def _project_excludes(env: dict, *patterns: str) -> None:
     cfg = env["project"] / "do" / "remrun"
     cfg.mkdir(parents=True)
-    (cfg / "remrun.toml").write_text('[transfer]\nexclude = [".cache/**", "do/**"]\n')
+    (cfg / "remrun.toml").write_text(
+        "[transfer]\nexclude = [" + ", ".join(f'"{p}"' for p in patterns) + "]\n"
+    )
     _git(env["project"], "add", ".")
     _git(env["project"], "commit", "-qm", "config")
-    code = _write("out/r.txt", "result") + ";" + _write(".cache/tmp.bin", "scratch")
+
+
+def _post_manifest(env: dict, run_id: str) -> dict[str, dict]:
+    path = env["state"] / "runs" / run_id / "post_remote_manifest.json"
+    return json.loads(path.read_text(encoding="utf-8"))["files"]
+
+
+def test_scratch_under_project_excludes_is_discarded(commit_env):
+    """Scratch never reaches the project and never keeps the tree. A file an exclude
+    matches by name is listed and counted; a directory an exclude covers entirely is
+    not walked, so what the command left there is discarded uncounted."""
+    env = commit_env
+    _project_excludes(env, ".cache/**", "*.log", "do/**")
+    code = ";".join([
+        _write("out/r.txt", "result"), _write(".cache/tmp.bin", "scratch"),
+        _write("src/run.log", "log"),
+    ])
     status, run_id = _launch(env["state"], [
         "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--", *_py(code),
     ])
@@ -377,20 +394,105 @@ def test_scratch_under_project_excludes_is_discarded(commit_env):
         "removed", 1, 0
     )
     assert not (env["project"] / ".cache").exists()
+    assert not (env["project"] / "src" / "run.log").exists()
+
+
+def test_scratch_is_never_hashed(commit_env, monkeypatch):
+    """Classifying a write outside --output needs content identity only where it could
+    be unexpected. Hashing every cache and scratch file of the private tree, before and
+    after the command, cost a large project minutes between exit and summary; scratch
+    is discarded either way, so none of it is read."""
+    import remrun.manifest as manifest_module
+
+    env = commit_env
+    (env["project"] / "data" / "raw").mkdir(parents=True)
+    (env["project"] / "data" / "raw" / "tracked.csv").write_text("1,2\n", encoding="utf-8")
+    _project_excludes(env, ".cache/**", "data/raw/**", "*.log")
+    hashed: list[str] = []
+    real_hash = manifest_module.sha256_file
+
+    def spy(path: Path) -> str:
+        hashed.append(Path(path).as_posix())
+        return real_hash(path)
+
+    monkeypatch.setattr(manifest_module, "sha256_file", spy)
+    code = ";".join([
+        _write("out/r.txt", "result"), _write(".cache/a/b.bin", "cache"),
+        _write(".cache/top.bin", "cache"), _write("data/raw/new.csv", "3,4"),
+        _write("src/run.log", "log"),
+    ])
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--", *_py(code),
+    ])
+    assert status == EXIT_OK
+    work_root = (env["target_state"] / "work").resolve().as_posix() + "/"
+    parts = [path[len(work_root):].split("/", 2) for path in hashed if path.startswith(work_root)]
+    in_tree = {part[2] for part in parts if len(part) == 3 and part[1] == "tree"}
+    # Content identity is still taken for the outputs and the rest of the checkout ...
+    assert {"out/r.txt", "out/keep.txt", "src/a.py"} <= in_tree
+    # ... and for no scratch, before or after the command.
+    assert [
+        rel for rel in in_tree
+        if rel.startswith((".cache/", "data/raw/")) or rel.endswith(".log")
+    ] == []
+    post = _post_manifest(env, run_id)
+    assert post["src/run.log"]["sha256"] is None
+    assert not [rel for rel in post if rel.startswith((".cache/", "data/raw/"))]
+    assert _summary(env["state"], run_id)["work"]["state"] == "removed"
+
+
+def test_an_unexpected_write_is_judged_by_content_beside_project_excludes(commit_env):
+    """With scratch left unhashed, every other path keeps its content identity. A
+    same-size rewrite of a tracked file with its timestamp restored differs only in
+    content, and is still caught. A pattern that names a directory without covering
+    what is under it (`*.out` matches `res.out`, not `res.out/x.csv`) leaves that
+    directory walked, so a write there is still unexpected."""
+    env = commit_env
+    _project_excludes(env, ".cache/**", "*.out")
+    code = ";".join([
+        _write("out/r.txt", "result"), _write(".cache/tmp.bin", "scratch"),
+        _write("res.out/x.csv", "kept?"),
+        "import os;p=pathlib.Path('src/a.py');st=p.stat();p.write_bytes(b'A = 9\\n');"
+        "os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))",
+    ])
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--", *_py(code),
+    ])
+    assert status == EXIT_CONFLICT
+    assert (env["project"] / "out" / "r.txt").read_text() == "result"
+    work = _summary(env["state"], run_id)["work"]
+    assert work["state"] == "retained"
+    assert work["unexpected_paths"] == ["res.out/x.csv", "src/a.py"]
+    assert (env["project"] / "src" / "a.py").read_text() == "A = 1\n"
 
 
 def test_output_under_a_project_exclude_still_returns(commit_env):
     """Projects exclude their output trees from ordinary transfer; a declared output
-    must come back anyway."""
+    must come back anyway, with its content identity taken like any other output's,
+    while the excluded scratch around it is neither hashed nor returned."""
     env = commit_env
-    cfg = env["project"] / "do" / "remrun"
-    cfg.mkdir(parents=True)
-    (cfg / "remrun.toml").write_text('[transfer]\nexclude = ["results/**"]\n')
-    _git(env["project"], "add", ".")
-    _git(env["project"], "commit", "-qm", "config")
-    assert main(["run", "LOCAL_SIM", "--transfer", "commit", "--output", "results/", "--",
-                 *_py(_write("results/r.txt", "r"))]) == EXIT_OK
-    assert (env["project"] / "results" / "r.txt").read_text() == "r"
+    _project_excludes(env, "results/**")
+    code = ";".join([
+        _write("results/final/r.csv", "final"), _write("results/one.csv", "one"),
+        _write("results/tmp/x.bin", "scratch"), _write("results/loose.bin", "scratch"),
+    ])
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "results/final/",
+        "--output", "results/one.csv", "--", *_py(code),
+    ])
+    assert status == EXIT_OK
+    results = env["project"] / "results"
+    assert (results / "final" / "r.csv").read_text() == "final"
+    assert (results / "one.csv").read_text() == "one"
+    assert sorted(p.name for p in results.iterdir()) == ["final", "one.csv"]
+    post = _post_manifest(env, run_id)
+    for rel, text in (("results/final/r.csv", "final"), ("results/one.csv", "one")):
+        assert post[rel]["sha256"] == hashlib.sha256(text.encode()).hexdigest()
+    assert post["results/loose.bin"]["sha256"] is None
+    assert not [rel for rel in post if rel.startswith("results/tmp/")]
+    summary = _summary(env["state"], run_id)
+    assert summary["files_pulled_post"] == 2
+    assert (summary["work"]["state"], summary["work"]["scratch_writes"]) == ("removed", 1)
 
 
 def test_everything_under_a_directory_output_returns_even_globally_excluded_names(
@@ -1363,6 +1465,40 @@ def test_output_scan_pipes_the_runner_and_fails_closed(
         monkeypatch.setattr(t, "_run", run)
         with pytest.raises(TransportError):
             t.nonregular_paths("/w/tree", ["out/"])
+
+
+@pytest.mark.parametrize("transport_cls,device", [
+    (SSHPowerShellTransport, _ps_device()),
+    (SSHPosixTransport, Device.from_mapping("POSIX", {
+        "kind": "ssh-posix", "os": "posix", "address_candidates": ["h"],
+        "project_root": "/p", "state_root": "/s", "remote_python": "python3",
+    })),
+])
+def test_manifest_hands_scratch_patterns_to_the_target_runner(
+    transport_cls, device, tmp_path, monkeypatch
+):
+    """A real target builds a commit run's manifests with the piped runner, so the
+    scratch patterns must travel in the request; otherwise every target but the local
+    simulation would go on hashing all scratch. The runner here is the piped source,
+    run locally."""
+    for rel in ("src/a.py", "src/run.log", ".cache/x/y.bin", "out/r.txt"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rel)
+    t = transport_cls(device)
+    t._address = "h"
+
+    def run(argv, input_bytes=None, timeout=None, on_stdout=None):  # noqa: ANN001
+        request = argv[-1].split(" - ", 1)[1]
+        return subprocess.run([sys.executable, "-", request], input=input_bytes,
+                              capture_output=True, check=False, timeout=60)
+
+    monkeypatch.setattr(t, "_run", run)
+    files = t.manifest(str(tmp_path), [".git/**"], 1 << 20, include_paths=["out/"],
+                       unhashed=[".git/**", ".cache/**", "*.log"])
+    assert {rel: entry.sha256 is not None for rel, entry in files.items()} == {
+        "src/a.py": True, "src/run.log": False, "out/r.txt": True,
+    }
 
 
 def test_windows_seeding_uses_native_paths_and_long_path_git(commit_env, monkeypatch):
