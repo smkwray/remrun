@@ -22,7 +22,6 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
-import errno
 import json
 import ntpath
 import os
@@ -48,6 +47,7 @@ DB_RELATIVE = ("jobs", "active-v1.sqlite3")
 LEGACY_TABLE = "active_jobs"
 OWNED_TABLE = "owned_jobs_v2"
 _WIN_KEEPER_READY_TIMEOUT = 5.0
+_WIN_FILE_IN_USE_ERRORS = (32, 33)  # ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
 _WIN_KEEPER_POLL_SECONDS = 1.0
 _WIN_KEEPER_CLEANUP_RETRIES = 50
 _SCHEMA_READY_ATTEMPTS = 25
@@ -929,9 +929,10 @@ def _wait_for_keeper_ready(
         except FileNotFoundError:
             raw = ""
         except PermissionError as exc:
-            # The keeper may still hold the file it is replacing (a sharing
-            # violation): not ready yet. A denial that never clears is raised below.
-            if getattr(exc, "winerror", None) != 32 and exc.errno != errno.EACCES:
+            # The keeper may still hold the file it is replacing (a sharing or lock
+            # violation): not ready yet, and raised below if it never clears. Any other
+            # denial, such as an ACL's, is raised at once.
+            if getattr(exc, "winerror", None) not in _WIN_FILE_IN_USE_ERRORS:
                 raise
             denied, raw = exc, ""
         if raw:
