@@ -286,6 +286,12 @@ def test_bootstrap_seeds_repoless_project_and_leaves_worktree_untouched(bootstra
     # Windows-safety + cross-platform config applied.
     assert git(local, "config", "core.autocrlf") == "false"
 
+    # Every ref the bootstrap wrote says it was remrun, and from which peer.
+    for ref in ("refs/heads/main", "HEAD"):
+        subjects = git(local, "reflog", "--format=%gs", ref, "--").splitlines()
+        assert subjects
+        assert all("remrun git-sync from LOCAL_SIM" in s for s in subjects), subjects
+
 
 def test_bootstrap_result_reports_counts(bootstrap_repos):
     cfg, local, remote, peer_head = bootstrap_repos

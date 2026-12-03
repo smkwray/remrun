@@ -1340,16 +1340,19 @@ def _bootstrap_from_peer(
         # Recreate a local head for every fetched peer branch (a clone-like layout) so
         # `git branch`/`git log` work, then point HEAD at the peer's checked-out
         # branch without disturbing the working tree.
+        reflog_action = f"remrun git-sync from {peer_ns}"
+        msg = ["-m", f"{reflog_action}: bootstrap"]
         prefix = f"refs/remotes/{peer_ns}/"
         fetched = _local_git_ok(local_root, ["for-each-ref", _TIP_FORMAT, prefix]).stdout
         for name, sha in _parse_tips(fetched, prefix).items():
             if name != "HEAD":
-                _local_git_ok(local_root, ["update-ref", f"refs/heads/{name}", sha])
+                _local_git_ok(local_root, ["update-ref", *msg, f"refs/heads/{name}", sha])
 
-        _local_git_ok(local_root, ["update-ref", f"refs/heads/{peer_branch}", peer_head])
-        _local_git_ok(local_root, ["symbolic-ref", "HEAD", f"refs/heads/{peer_branch}"])
+        _local_git_ok(local_root, ["update-ref", *msg, f"refs/heads/{peer_branch}", peer_head])
+        _local_git_ok(local_root, ["symbolic-ref", *msg, "HEAD", f"refs/heads/{peer_branch}"])
         # --mixed refreshes the index to match HEAD; the working tree is left as-is.
-        _local_git_ok(local_root, ["reset", "--mixed", "-q"])
+        _local_repo(local_root).ok(["reset", "--mixed", "-q"],
+                                   env={"GIT_REFLOG_ACTION": reflog_action})
         installed_head = _local_git_ok(local_root, ["rev-parse", "HEAD"]).stdout.strip()
         installed_branch = _local_git_ok(
             local_root, ["symbolic-ref", "--short", "HEAD"]).stdout.strip()
