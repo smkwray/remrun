@@ -620,52 +620,85 @@ def test_tree_is_removed_only_after_a_clean_pullback(commit_env, monkeypatch):
     assert len(_work_dirs(env)) == 2
 
 
-def test_an_overlap_with_a_running_holder_says_to_wait(commit_env, capsys):
-    """A holder that may still be running releases its lease when it finishes."""
+def _overlapping_refusal(env: dict, capsys) -> str:
+    """Launch a run whose output overlaps out/; return its refusal's stderr."""
+    capsys.readouterr()
+    assert _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+        *_py("print(1)"),
+    ]) == (EXIT_CONFLICT, None)
+    return capsys.readouterr().err
+
+
+@pytest.mark.parametrize("evidence", ["none", "another_runs_summary"])
+def test_an_overlap_with_a_running_holder_says_to_wait(commit_env, capsys, evidence):
+    """A holder that may still be running releases its lease when it finishes. Only its
+    own terminal summary proves otherwise; a summary naming another run proves nothing."""
     holder = "20260101T000000Z-LOCAL_SIM-proj1-aaaaaa"
     write_unknown_completion_hazard(
         "proj1", "LOCAL_SIM", holder, per_run=True, outputs=["out/"],
     )
-    capsys.readouterr()
-    assert _launch(commit_env["state"], [
-        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/x.txt", "--",
-        *_py("print(1)"),
-    ]) == (EXIT_CONFLICT, None)
-    err = capsys.readouterr().err
+    if evidence == "another_runs_summary":
+        other = "20260101T000000Z-LOCAL_SIM-proj1-bbbbbb"
+        summary = commit_env["state"] / "runs" / holder / "summary.json"
+        summary.parent.mkdir(parents=True)
+        summary.write_text(json.dumps({
+            "run_id": other, "terminal": True, "completion_state": "complete",
+            "guidance": f"run `remrun resolve-unknown {other} --confirmed-ended`",
+        }), encoding="utf-8")
+    err = _overlapping_refusal(commit_env, capsys)
     assert f"commit run {holder} on LOCAL_SIM holds --output out/" in err
     assert "wait for it" in err and "resolve-unknown" not in err
 
 
-@pytest.mark.parametrize("ended_by", ["pullback_failure", "saved_conflict"])
+def test_an_overlap_while_the_holder_saves_a_conflict_says_to_wait(
+    commit_env, monkeypatch, capsys
+):
+    """A pullback creates the conflict copy's directory before it copies the file. Asked
+    at that moment, the refusal must not offer resolve-unknown: clearing the fence then
+    would release the lease while the holder is still delivering."""
+    env = commit_env
+    local_copy = env["project"] / "out" / "keep.txt"
+    real_pull = LocalSimTransport.pull_file
+    seen: list[str] = []
+
+    def pull(self, remote_path, local_path):  # noqa: ANN001
+        if "conflicts" in Path(local_path).parts and not seen:
+            seen.append(_overlapping_refusal(env, capsys))
+        return real_pull(self, remote_path, local_path)
+
+    monkeypatch.setattr(LocalSimTransport, "pull_file", pull)
+    code = (
+        _write("out/keep.txt", "remote result")
+        + f";pathlib.Path({str(local_copy)!r}).write_text('local edit')"
+    )
+    status, holder = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--", *_py(code),
+    ])
+
+    assert status == EXIT_CONFLICT  # the holder saved its conflict and kept the lease
+    (err,) = seen
+    assert f"commit run {holder} on LOCAL_SIM holds --output out/" in err
+    assert "wait for it" in err and "resolve-unknown" not in err
+
+
 def test_an_overlap_with_an_ended_holder_says_how_to_release_its_lease(
-    commit_env, monkeypatch, capsys, ended_by
+    commit_env, monkeypatch, capsys
 ):
     """An ended run's kept lease never clears by itself: waiting would wait forever."""
     env = commit_env
-    if ended_by == "pullback_failure":
-        def broken_pull(self, remote_path, local_path):  # noqa: ANN001
-            raise TransportError("injected pull failure")
 
-        monkeypatch.setattr(LocalSimTransport, "pull_file", broken_pull)
-        status, holder = _launch(env["state"], [
-            "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
-            *_py(_write("out/r.txt", "kept")),
-        ])
-        assert status == 3  # EXIT_TRANSFER: the lease is kept
-    else:
-        # The pullback saved a conflicting output before the summary recorded an outcome.
-        holder = "20260101T000000Z-LOCAL_SIM-proj1-aaaaaa"
-        write_unknown_completion_hazard(
-            "proj1", "LOCAL_SIM", holder, per_run=True, outputs=["out/"],
-        )
-        (env["state"] / "conflicts" / holder / "remote" / "out").mkdir(parents=True)
-    capsys.readouterr()
+    def broken_pull(self, remote_path, local_path):  # noqa: ANN001
+        raise TransportError("injected pull failure")
 
-    assert _launch(env["state"], [
-        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/x.txt", "--",
-        *_py("print(1)"),
-    ]) == (EXIT_CONFLICT, None)
-    err = capsys.readouterr().err
+    monkeypatch.setattr(LocalSimTransport, "pull_file", broken_pull)
+    status, holder = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+        *_py(_write("out/r.txt", "kept")),
+    ])
+    assert status == 3  # EXIT_TRANSFER: the lease is kept
+
+    err = _overlapping_refusal(env, capsys)
     assert f"commit run {holder} on LOCAL_SIM has ended but keeps its lease" in err
     assert f"remrun resolve-unknown {holder} --confirmed-ended" in err
     assert "wait for it" not in err

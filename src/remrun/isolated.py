@@ -445,26 +445,28 @@ def lease_conflicts(project_id: str, outputs: tuple[str, ...]) -> list[dict[str,
 
 
 def _ended_lease_guidance(run_id: str) -> str | None:
-    """How to release an ended commit run's kept lease; None while it may still run.
+    """How to release an ended commit run's kept lease; None when it may still run.
 
-    The run has ended once its summary records a final outcome, or once its pullback
-    saved an output conflict. A summary that cannot be read proves nothing, so the run
-    is then treated as possibly running.
+    Only the run's own summary proves it has ended: ``complete`` or
+    ``finalization_failed`` is written once its pullback has stopped writing files. No
+    summary, an unreadable one, another run's, or a run still delivering outputs (whose
+    conflict copies may already exist) is waited for.
     """
     try:
         summary = read_json(run_dir(run_id) / "summary.json")
     except (OSError, ValueError):
-        summary = None
-    summary = summary if isinstance(summary, dict) else {}
-    ended = summary.get("terminal") is True and summary.get("completion_state") in {
-        "complete", "finalization_failed",
-    }
-    if not ended and not (conflict_dir(run_id) / "remote").is_dir():
+        return None
+    if not (
+        isinstance(summary, dict)
+        and summary.get("run_id") == run_id
+        and summary.get("terminal") is True
+        and summary.get("completion_state") in {"complete", "finalization_failed"}
+    ):
         return None
     guidance = summary.get("guidance")
     if isinstance(guidance, str) and guidance:
         return guidance
-    if summary.get("durable") is True and summary.get("completion_state") != "complete":
+    if summary.get("durable") is True and summary["completion_state"] != "complete":
         return f"run `remrun resume {run_id}` from this project to retry its pullback"
     return (
         f"copy the outputs you need from its retained private tree, then run "
