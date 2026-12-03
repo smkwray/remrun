@@ -669,3 +669,11 @@ def test_records_are_matched_to_devices_by_folder_identity(fleet, capsys):
     assert young in _records(fleet, "winbox")
     assert "fedcba9876" not in _records(fleet, "WinBox")
     assert _clean(capsys)[0] == EXIT_OK
+
+
+def test_a_tree_under_a_state_root_that_is_gone_is_absent(tmp_path, monkeypatch):
+    """A state root removed on the target leaves nothing to remove: the record goes,
+    whether the target checks through directory handles or by path."""
+    for pinned in (True, False):
+        monkeypatch.setattr(runner, "_PINNED", pinned)
+        assert _remove(tmp_path / f"gone-{pinned}") == {"status": "absent"}

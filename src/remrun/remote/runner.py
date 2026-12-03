@@ -3972,8 +3972,11 @@ def _open_below(parent_fd: int, name: str):
 def _pinned_tree(root: str, work_id: str):
     """``(work_fd, tree_fd)`` for ``<root>/work/<id>``, or ``None`` when absent. The state
     root may be a link; ``work`` and ``<id>`` are opened without following one."""
-    root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                      | getattr(os, "O_CLOEXEC", 0))
+    try:
+        root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                          | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        return None
     try:
         work_fd = _open_below(root_fd, "work")
     finally:
