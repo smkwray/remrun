@@ -1715,8 +1715,8 @@ def _run_prepared_batch(device_name: str, tasks: list[FleetTask], config: Remrun
     rows: list[dict[str, Any]] = []
     evidence_error: str | None = None
     if not is_command and spec["definition"]["completion"]["protocol"] == "item-result-v2":
-        envelope = _read_worker_metrics(transport, stage, stage_in, output_root)
         try:
+            envelope = _read_worker_metrics(transport, stage, stage_in, output_root)
             rows = validate_result_envelope(
                 envelope, batch_id=batch_id, spec_id=record["spec_id"],
                 adapter_id=adapter["adapter_id"], expected_items=expected,

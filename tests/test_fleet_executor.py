@@ -372,6 +372,41 @@ def test_exit_code_worker_is_not_asked_for_structured_metrics(tmp_path) -> None:
     assert result["item_results"] == []
 
 
+def test_connection_lost_while_reading_results_keeps_the_batch_result(
+    tmp_path, monkeypatch
+) -> None:
+    """The worker exited 0, then the connection dropped while its result envelope was
+    read: the batch still reports a result, with its evidence missing, never raises."""
+    output_root = tmp_path / "lost-result-output"
+    output_root.mkdir()
+    worker = tmp_path / "lost-result-worker.py"
+    worker.write_text("pass\n", encoding="utf-8")
+    spec = resolve_task_spec(
+        "zotomatic", _definition(str(worker), str(output_root)),
+        devices={"LOCAL_SIM"}, repo_root=tmp_path,
+    )
+    source = tmp_path / "input.zot"
+    source.write_text("payload", encoding="utf-8")
+    task = as_fleet_task(prepare_task_job(spec, repo_root=tmp_path, inputs=[str(source)]), spec)
+    real_exists = transport_mod.LocalSimTransport.remote_path_exists
+
+    def dropped(self, remote_path):  # noqa: ANN001
+        if Path(remote_path).name in {executor.BATCH_METRICS_NAME, executor.DONE_JSON_NAME}:
+            raise TransportError("ssh connection failed (exit 255)")
+        return real_exists(self, remote_path)
+
+    monkeypatch.setattr(transport_mod.LocalSimTransport, "remote_path_exists", dropped)
+    result = executor.run_batch(
+        "LOCAL_SIM", [task], _config(tmp_path), state_root=tmp_path / "state",
+        job_ids=["j1"], observation_id="batch-lost", prelaunch_gate=lambda: True,
+    )
+
+    assert result["exit_code"] == 0
+    assert result["ok"] is False and result["completion_evidence"] == "missing"
+    assert "result envelope is unreadable" in result["error"]
+    assert "ssh connection failed" in result["error"]
+
+
 def test_malformed_result_digest_is_terminal_and_not_learned(tmp_path) -> None:
     output_root = tmp_path / "malformed-result-output"
     output_root.mkdir()

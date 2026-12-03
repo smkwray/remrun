@@ -103,6 +103,33 @@ def test_target_reservation_renews_during_staging() -> None:
     assert calls == [f"fleet-renew-fleet-renewed-{i}" for i in range(1, len(calls) + 1)]
 
 
+def test_runner_probe_lost_before_staging_is_a_not_started_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The connection drops while acceptance checks the installed runner: nothing was
+    staged or started, and the batch must say so rather than raise past its result."""
+    import remrun.runner_client as runner_client
+
+    device, config, task = _raw_task(tmp_path)
+
+    class DroppedProbe(LocalSimTransport):
+        def remote_path_exists(self, remote_path: str) -> bool:
+            raise TransportError("ssh connection failed (exit 255) checking runner")
+
+    monkeypatch.setattr(fleet_executor, "make_transport", lambda _d: LocalSimTransport(device))
+    monkeypatch.setattr(runner_client, "make_transport", lambda _d: DroppedProbe(device))
+    result = fleet_executor.run_batch(
+        "TARGET", [task], config, state_root=tmp_path / "controller-state",
+        observation_id="batch-dropped-probe",
+    )
+
+    assert result["ok"] is False
+    assert result["completion_state"] == "not_started"
+    assert result["command_started"] is False
+    assert "target acceptance failed before staging" in result["error"]
+    assert "ssh connection failed" in result["error"]
+
+
 def test_ledger_claim_alone_does_not_emit_positive_acceptance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

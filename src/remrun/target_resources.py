@@ -17,7 +17,7 @@ from typing import Any
 from .config import RemrunConfig
 from .frame import MAGIC, FrameError, decode_frame, encode_frame
 from .runner_client import RunnerClientError, RunnerInfo, ensure_versioned_runner, runner_rpc
-from .transport import BaseTransport, make_transport
+from .transport import BaseTransport, TransportError, make_transport
 
 POLICY_SCHEMA = "remrun.target-resource-policy"
 RECEIPT_SCHEMA = "remrun.target-resource-receipt"
@@ -164,7 +164,7 @@ class TargetResourceClient:
     ) -> "TargetResourceClient":
         try:
             info = ensure_versioned_runner(config, device_name, install=install)
-        except RunnerClientError as exc:
+        except (RunnerClientError, TransportError) as exc:
             raise TargetResourceError(str(exc)) from exc
         transport = make_transport(config.devices[device_name])
         return cls(config, device_name, info, transport, info.state_root)
