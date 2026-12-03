@@ -45,7 +45,7 @@ from .transfer_plan import (
     ABORT_CONFLICT, DELETE_LOCAL, DELETE_REMOTE, NONE, PULL, PUSH,
     ClassifiedPath, compare_manifests,
 )
-from .transport import TransportError, make_transport
+from .transport import MAX_BATCH_BYTES, PullDestination, TransportError, make_transport
 
 # Exit codes mirror cli.py.
 EXIT_OK = 0
@@ -62,6 +62,24 @@ AUTHORITIES = ("remote", "local", "conflict")
 # transfer now reduces per-file SSH overhead during apply; incremental manifests remain future work
 # for very large trees.
 _HASH_ALL = 1 << 62
+
+
+def _transfer_batches(items: list[ClassifiedPath], manifest: Manifest):
+    batch = []
+    total = 0
+    for item in items:
+        size = manifest[item.path].size
+        # Bound headers and argument lists even for empty files.
+        if batch and (total + size > MAX_BATCH_BYTES or len(batch) == 64):
+            yield batch
+            batch, total = [], 0
+        if size > MAX_BATCH_BYTES:
+            yield [item.path]
+        else:
+            batch.append(item.path)
+            total += size
+    if batch:
+        yield batch
 
 
 class SyncError(RuntimeError):
@@ -441,12 +459,20 @@ def run_sync_result(config: RemrunConfig, *, arg: str, device_name: str,
                     if conflict_root is not None and remote_m.get(item.path) is not None:
                         transport.pull_file(remote_path, conflict_root / Path(item.path))
                     result.conflicts.append(item.path)
-            if pulls:
-                transport.pull_files(remote_root, mapping.local_root, [p.path for p in pulls])
-                result.pulled.extend(p.path for p in pulls)
+            for batch in _transfer_batches(pulls, remote_m):
+                destinations = {
+                    rel: PullDestination(local_m.get(rel), conflict_root / rel) for rel in batch
+                }
+                outcomes = transport.pull_files(remote_root, mapping.local_root, batch,
+                                                destinations=destinations)
+                groups = {"pulled": result.pulled, "skipped": result.skipped,
+                          "conflict": result.conflicts}
+                for rel in batch:
+                    groups[outcomes[rel]].append(rel)
             if pushes:
                 transport.ensure_remote_dir(remote_root)
-                transport.push_files(mapping.local_root, remote_root, [p.path for p in pushes])
+                for batch in _transfer_batches(pushes, local_m):
+                    transport.push_files(mapping.local_root, remote_root, batch)
                 try:
                     verified_remote = transport.manifest(remote_root, excludes, _HASH_ALL)
                     mismatches = [

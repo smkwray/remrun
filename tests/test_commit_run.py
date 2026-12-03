@@ -812,7 +812,7 @@ def test_tree_is_removed_only_after_a_clean_pullback(commit_env, monkeypatch):
     assert _summary(env["state"], run_id)["work"]["state"] == "retained"
     assert len(_work_dirs(env)) == 1
 
-    def broken_pull(self, remote_path, local_path):  # noqa: ANN001
+    def broken_pull(self, remote_path, local_path, **kwargs):  # noqa: ANN001
         raise TransportError("injected pull failure")
 
     real_pull, real_work_tree = LocalSimTransport.pull_file, LocalSimTransport.work_tree

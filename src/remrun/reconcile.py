@@ -27,7 +27,7 @@ from .transfer_plan import (
     entries_same,
 )
 from .state import LockError, local_write_lock
-from .transport import BaseTransport, TransportError
+from .transport import BaseTransport, PullConflict, PullDestination, TransportError
 
 # How long a phase waits while another live remrun process writes into the same local
 # tree (see ``state.local_write_lock``). A holder whose process has exited is reclaimed
@@ -690,8 +690,16 @@ def preflight_reconcile(
                         # wrong pull is recoverable (no-op when the file is new or over
                         # the backup size cap).
                         _backup_local(local_root, item.path, backup_root, backup_below_bytes)
-                        transport.pull_file(remote_path, local_path)
-                        result.pulled.append(item.path)
+                        try:
+                            outcome = transport.pull_file(
+                                remote_path, local_path,
+                                destination=PullDestination(local_manifest.get(item.path)),
+                            )
+                        except PullConflict:
+                            pass  # The final pair check below reports the changed path.
+                        else:
+                            paths = result.skipped_identical if outcome == "skipped" else result.pulled
+                            paths.append(item.path)
                 elif not _local_moved(local_path, local_manifest.get(item.path)):
                     _backup_local(local_root, item.path, backup_root, backup_below_bytes)
                     local_path.unlink(missing_ok=True)
@@ -942,14 +950,21 @@ def postrun_pullback(
                 continue
 
             _backup_local(local_root, rel, backup_root, backup_below_bytes)  # rollback snapshot
-            transport.pull_file(remote_path, local_path)
+            expected = local_now if local_now and local_now.sha256 else pre_local_manifest.get(rel)
+            outcome = transport.pull_file(
+                remote_path, local_path, destination=PullDestination(expected, conflict_remote_root / rel),
+            )
+            if outcome == "conflict":
+                result.conflicts.append(rel)
+                continue
             # Every candidate has a strong remote hash by this point, so a successful
             # pull always has positive content verification before its baseline path
             # advances.
             verify = _fresh_local_entry(local_path, hash_if_size=remote_entry.size)
             if verify is None or not entries_same(verify, remote_entry):
                 raise TransportError(f"pull verification failed for {rel}")
-            result.pulled.append(rel)
+            paths = result.skipped_identical if outcome == "skipped" else result.pulled
+            paths.append(rel)
             next_local[rel] = replace(verify, path=rel)
             next_remote[rel] = post_remote[rel]
 

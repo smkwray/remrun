@@ -279,3 +279,30 @@ def test_powershell_quotes_smart_apostrophes():
     from remrun.transport import _ps_squote
     for quote in "'‘’‚‛":
         assert _ps_squote(f"owner{quote}s file.bin") == f"'owner{quote}{quote}s file.bin'"
+
+
+@pytest.mark.parametrize("edit", [b"edited", b"remote"])
+def test_ssh_pull_preserves_concurrent_delivery(transport, tmp_path, monkeypatch, edit):
+    from remrun.transport import PullConflict
+
+    dest = tmp_path / "dest"
+    source = tmp_path / "source"
+    dest.write_bytes(b"before")
+    source.write_bytes(b"remote")
+    original_mtime = dest.stat().st_mtime_ns
+    def remote_metadata(address, command):
+        return subprocess.run(python_argv(command), capture_output=True)
+
+    def download(remote_path, tmp):
+        tmp.write_bytes(Path(remote_path).read_bytes())
+        dest.write_bytes(edit)
+        os.utime(dest, ns=(original_mtime, original_mtime))
+
+    monkeypatch.setattr(transport, "_remote", remote_metadata)
+    monkeypatch.setattr(transport, "_download_to", download)
+    if edit == b"remote":
+        assert transport.pull_file(str(source), dest) == "skipped"
+    else:
+        with pytest.raises(PullConflict):
+            transport.pull_file(str(source), dest)
+    assert dest.read_bytes() == edit and dest.stat().st_mtime_ns == original_mtime

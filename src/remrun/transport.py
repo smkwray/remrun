@@ -28,7 +28,7 @@ from typing import Any, BinaryIO, Callable, Iterable
 from ._durable_runner import MAX_TOKEN_CHARS
 from .frame import decode_file_frame, encode_file_frame
 from .job_observation import JobObservation, observation_warning
-from .manifest import Manifest, build_manifest, sha256_file
+from .manifest import FileEntry, Manifest, build_manifest, sha256_file
 from .memory_guard import (
     RESERVATION_TTL_SECONDS,
     MemoryAdmissionResult,
@@ -39,6 +39,7 @@ from .memory_guard import (
 from .models import Device, ProjectContext
 from .runenv import local_command_env
 from .state import manifest_from_json
+from .transfer_plan import entries_same
 
 # Suppress the console window that ssh/local subprocesses would otherwise flash on Windows when
 # remrun is launched from a GUI trigger. 0 (no-op) everywhere else.
@@ -1418,6 +1419,67 @@ class TransportError(RuntimeError):
     pass
 
 
+class PullConflict(TransportError):
+    """The destination changed while the remote bytes were in flight."""
+
+
+@dataclass(frozen=True)
+class PullDestination:
+    """Local state authorized by the plan, and where to save a conflicting download."""
+
+    expected: FileEntry | None
+    conflict_copy: Path | None = None
+
+    @classmethod
+    def snapshot(cls, path: Path) -> PullDestination:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return cls(None)
+        if not stat.S_ISREG(info.st_mode):
+            raise PullConflict(f"pull destination is not a regular file: {path}")
+        return cls(FileEntry(path.name, "file", info.st_size, info.st_mtime_ns, sha256_file(path)))
+
+    def install(self, tmp: Path, dest: Path, incoming: str) -> str:
+        size = tmp.stat().st_size
+        if self.expected is None:
+            try:
+                _install_output_no_replace(tmp, dest)
+                return "pulled"
+            except FileExistsError:
+                pass
+        try:
+            info = dest.lstat()
+            if stat.S_ISREG(info.st_mode):
+                compare_expected_hash = (
+                    self.expected is not None and self.expected.sha256 is not None
+                    and self.expected.size == info.st_size
+                )
+                digest = sha256_file(dest) if info.st_size == size or compare_expected_hash else None
+                now = FileEntry(dest.name, "file", info.st_size, info.st_mtime_ns, digest)
+                # Hashing an open file does not prove its name still points at that version.
+                after = dest.lstat()
+                if (os.path.samestat(info, after) and info.st_size == after.st_size
+                        and info.st_mtime_ns == after.st_mtime_ns and info.st_ctime_ns == after.st_ctime_ns):
+                    if digest == incoming:
+                        return "skipped"
+                    if entries_same(self.expected, now):
+                        os.replace(tmp, dest)
+                        return "pulled"
+        except FileNotFoundError:
+            pass  # The planned file disappeared before or during inspection.
+        if self.conflict_copy is None:
+            raise PullConflict(f"pull destination changed: {dest}")
+        staged = tmp.stat()
+
+        def save(saved: Path) -> None:
+            shutil.copyfile(tmp, saved)
+            os.utime(saved, ns=(staged.st_atime_ns, staged.st_mtime_ns))
+
+        _atomic_write_local(self.conflict_copy, save, mode=stat.S_IMODE(staged.st_mode))
+        return "conflict"
+
+
 class MaterializationIdentityError(TransportError):
     """The target refused streamed bytes that did not match the frozen identity."""
 
@@ -1978,7 +2040,9 @@ class BaseTransport:
         """Copy a verified target-visible candidate into the same private input boundary."""
         raise NotImplementedError
 
-    def pull_file(self, remote_path: str, local_path: Path) -> None:
+    def pull_file(
+        self, remote_path: str, local_path: Path, *, destination: PullDestination | None = None,
+    ) -> str:
         raise NotImplementedError
 
     def fetch_output(self, remote_path: str, local_path: Path) -> dict[str, Any]:
@@ -2003,10 +2067,16 @@ class BaseTransport:
         for rel in rel_paths:
             self.push_file(local_root / _rel_to_path(rel), self.remote_join(remote_root, rel))
 
-    def pull_files(self, remote_root: str, local_root: Path, rel_paths: list[str]) -> None:
+    def pull_files(
+        self, remote_root: str, local_root: Path, rel_paths: list[str], *,
+        destinations: dict[str, PullDestination] | None = None,
+    ) -> dict[str, str]:
         """Pull several relative files under one root. See ``push_files``."""
-        for rel in rel_paths:
-            self.pull_file(self.remote_join(remote_root, rel), local_root / _rel_to_path(rel))
+        return {
+            rel: self.pull_file(self.remote_join(remote_root, rel), local_root / _rel_to_path(rel),
+                                destination=destinations[rel] if destinations is not None else None)
+            for rel in rel_paths
+        }
 
     def delete_remote(self, remote_path: str) -> None:
         raise NotImplementedError
@@ -2421,13 +2491,16 @@ class LocalSimTransport(BaseTransport):
             )
         return {**receipt, "schema": "verified-input-v1", "route": "shared-view"}
 
-    def pull_file(self, remote_path: str, local_path: Path) -> None:
+    def pull_file(
+        self, remote_path: str, local_path: Path, *, destination: PullDestination | None = None,
+    ) -> str:
+        destination = destination or PullDestination.snapshot(local_path)
         src = Path(remote_path)
 
         def fill(tmp: Path) -> None:
             shutil.copyfile(src, tmp)
             shutil.copystat(src, tmp)
-        _atomic_write_local(local_path, fill)
+        return _atomic_write_local(local_path, fill, destination=destination)
 
     def fetch_output(self, remote_path: str, local_path: Path) -> dict[str, Any]:
         source = Path(remote_path)
@@ -2465,18 +2538,6 @@ class LocalSimTransport(BaseTransport):
                 f"small file exceeds {limit} byte limit: {remote_path}"
             )
         return data
-
-    def push_files(self, local_root: Path, remote_root: str, rel_paths: list[str]) -> None:
-        if len(rel_paths) < 2:
-            return super().push_files(local_root, remote_root, rel_paths)
-        for rel in rel_paths:
-            self.push_file(local_root / _rel_to_path(rel), self.remote_join(remote_root, rel))
-
-    def pull_files(self, remote_root: str, local_root: Path, rel_paths: list[str]) -> None:
-        if len(rel_paths) < 2:
-            return super().pull_files(remote_root, local_root, rel_paths)
-        for rel in rel_paths:
-            self.pull_file(self.remote_join(remote_root, rel), local_root / _rel_to_path(rel))
 
     def delete_remote(self, remote_path: str) -> None:
         Path(remote_path).unlink(missing_ok=True)
@@ -2997,7 +3058,10 @@ class _SSHCommon(BaseTransport):
             detail = proc.stderr.decode("utf-8", "replace").strip()
             raise TransportError(f"fetch {remote_path} failed: {detail or f'exit {proc.returncode}'}")
 
-    def pull_file(self, remote_path: str, local_path: Path) -> None:
+    def pull_file(
+        self, remote_path: str, local_path: Path, *, destination: PullDestination | None = None,
+    ) -> str:
+        destination = destination or PullDestination.snapshot(local_path)
         command = self._file_python_command(_GET_FILE_METADATA_PROG, remote_path)
         meta = self._remote(self._address_or_resolve(), command)
         if meta.returncode != 0:
@@ -3020,7 +3084,8 @@ class _SSHCommon(BaseTransport):
             except (OSError, ValueError, OverflowError):
                 pass
 
-        _atomic_write_local(local_path, fill, mode=None if mode == -1 else mode)
+        return _atomic_write_local(local_path, fill, mode=None if mode == -1 else mode,
+                                   destination=destination, digest=digest)
 
     def fetch_output(self, remote_path: str, local_path: Path) -> dict[str, Any]:
         return _fetch_output_local(
@@ -3279,11 +3344,10 @@ def _is_retryable_windows_replace_error(exc: OSError) -> bool:
     }
 
 
-def _retry_windows_file_lock(operation) -> None:
+def _retry_windows_file_lock(operation):
     for delay in (*_LOCAL_REPLACE_RETRY_DELAYS, None):
         try:
-            operation()
-            return
+            return operation()
         except OSError as exc:
             if delay is None or not _is_retryable_windows_replace_error(exc):
                 raise
@@ -3307,7 +3371,10 @@ def _fsync_dir(directory: Path) -> None:
         pass
 
 
-def _atomic_write_local(dest: Path, fill, *, mode: int | None = None) -> None:
+def _atomic_write_local(
+    dest: Path, fill, *, mode: int | None = None, destination: PullDestination | None = None,
+    digest: str | None = None,
+) -> str:
     """Durably + atomically write a LOCAL file. ``fill(tmp_path)`` fully populates a temp
     file beside ``dest`` (and sets its mtime); we then fsync it and ``os.replace`` it onto
     ``dest`` (atomic on the same filesystem). An interrupted/failed write thus never leaves
@@ -3332,9 +3399,18 @@ def _atomic_write_local(dest: Path, fill, *, mode: int | None = None) -> None:
                     os.fchmod(f.fileno(), mode & 0o777)
                 os.fsync(f.fileno())
 
+        if destination is not None:
+            incoming = digest or sha256_file(tmp)
         _retry_windows_file_lock(fsync_tmp)
-        _replace_local_with_retry(tmp, dest)
+        if destination is not None:
+            outcome = _retry_windows_file_lock(lambda: destination.install(tmp, dest, incoming))
+            if outcome != "pulled":
+                tmp.unlink()
+                return outcome
+        else:
+            _replace_local_with_retry(tmp, dest)
         _fsync_dir(dest.parent)
+        return "pulled"
     except BaseException:
         # Cleanup is best effort. A Windows scanner can hold the very temp that made
         # replace fail; do not mask the original transfer error with cleanup's lock.
@@ -3731,13 +3807,21 @@ def _request_b64(payload: dict) -> str:
     return base64.b64encode(json.dumps(payload, sort_keys=True).encode("utf-8")).decode("ascii")
 
 
+# Cap archive payload memory; larger files use the single-file streaming protocol.
+MAX_BATCH_BYTES = 16 * 1024 * 1024
+
+
 def _tar_bytes_from_local(local_root: Path, rel_paths: list[str]) -> bytes:
+    total = 0
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
         for rel in rel_paths:
             safe = _safe_rel(rel)
             src = local_root / _rel_to_path(safe)
             st = src.stat()
+            total += st.st_size
+            if total > MAX_BATCH_BYTES:
+                raise TransportError("push archive grew beyond batch size; retry sync")
             info = tarfile.TarInfo(safe)
             info.size = st.st_size
             # Windows does not carry POSIX execute semantics. Normalize its archive
@@ -3750,13 +3834,17 @@ def _tar_bytes_from_local(local_root: Path, rel_paths: list[str]) -> bytes:
 
 
 def _extract_tar_to_local(
-    data: bytes, local_root: Path, *, preserve_posix_mode: bool = False
-) -> None:
+    data: bytes, local_root: Path, destinations: dict[str, PullDestination], *,
+    preserve_posix_mode: bool = False,
+) -> dict[str, str]:
+    outcomes = {}
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tf:
         for member in tf.getmembers():
             rel = _safe_rel(member.name)
             if not member.isfile():
                 continue
+            if rel not in destinations or rel in outcomes:
+                raise TransportError(f"unexpected pull archive member: {rel}")
             dest = local_root / _rel_to_path(rel)
             src = tf.extractfile(member)
 
@@ -3774,11 +3862,15 @@ def _extract_tar_to_local(
                 if preserve_posix_mode and os.name == "posix"
                 else None
             )
-            _atomic_write_local(dest, fill, mode=install_mode)
+            outcomes[rel] = _atomic_write_local(dest, fill, mode=install_mode,
+                                                destination=destinations[rel])
+    if outcomes.keys() != destinations.keys():
+        raise TransportError("pull archive is missing requested files")
+    return outcomes
 
 
 _TAR_EXTRACT_PROG = r"""
-import base64, io, json, os, shutil, sys, tarfile, tempfile
+import base64, json, os, shutil, sys, tarfile, tempfile
 req = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
 root = req["root"]
 os.makedirs(root, exist_ok=True)
@@ -3828,11 +3920,15 @@ def safe(name):
     if name.startswith("/") or any(p in ("", ".", "..") or ":" in p for p in parts):
         raise ValueError("unsafe archive path: " + name)
     return name
+total = 0
 with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tf:
     for name in req["paths"]:
         rel = safe(name)
         path = os.path.join(root, *rel.split("/"))
         st = os.stat(path)
+        total += st.st_size
+        if total > req["limit"]:
+            raise ValueError("pull archive grew beyond batch size; retry sync")
         info = tarfile.TarInfo(rel)
         info.size = st.st_size
         info.mode = st.st_mode & 0o777
@@ -4675,11 +4771,18 @@ class SSHPosixTransport(_SSHCommon):
             )
         return data
 
-    def pull_files(self, remote_root: str, local_root: Path, rel_paths: list[str]) -> None:
+    def pull_files(
+        self, remote_root: str, local_root: Path, rel_paths: list[str], *,
+        destinations: dict[str, PullDestination] | None = None,
+    ) -> dict[str, str]:
         if len(rel_paths) < 2:
-            return super().pull_files(remote_root, local_root, rel_paths)
+            return super().pull_files(remote_root, local_root, rel_paths, destinations=destinations)
+        if destinations is None:
+            destinations = {rel: PullDestination.snapshot(local_root / _rel_to_path(rel))
+                            for rel in rel_paths}
         address = self._address_or_resolve()
-        req = _request_b64({"root": remote_root, "paths": [_safe_rel(p) for p in rel_paths]})
+        req = _request_b64({"root": remote_root, "paths": [_safe_rel(p) for p in rel_paths],
+                            "limit": MAX_BATCH_BYTES})
         script = (
             f"{shlex.quote(self.device.remote_python)} -c "
             f"{shlex.quote(_TAR_CREATE_PROG)} {shlex.quote(req)}"
@@ -4689,7 +4792,7 @@ class SSHPosixTransport(_SSHCommon):
             raise TransportError(
                 f"pull archive from {remote_root} failed: {proc.stderr.decode('utf-8', 'replace')}"
             )
-        _extract_tar_to_local(proc.stdout, local_root, preserve_posix_mode=True)
+        return _extract_tar_to_local(proc.stdout, local_root, destinations, preserve_posix_mode=True)
 
     def delete_remote(self, remote_path: str) -> None:
         address = self._address_or_resolve()
@@ -5794,11 +5897,18 @@ class SSHPowerShellTransport(_SSHCommon):
             )
         return data
 
-    def pull_files(self, remote_root: str, local_root: Path, rel_paths: list[str]) -> None:
+    def pull_files(
+        self, remote_root: str, local_root: Path, rel_paths: list[str], *,
+        destinations: dict[str, PullDestination] | None = None,
+    ) -> dict[str, str]:
         if len(rel_paths) < 2:
-            return super().pull_files(remote_root, local_root, rel_paths)
+            return super().pull_files(remote_root, local_root, rel_paths, destinations=destinations)
+        if destinations is None:
+            destinations = {rel: PullDestination.snapshot(local_root / _rel_to_path(rel))
+                            for rel in rel_paths}
         address = self._address_or_resolve()
-        req = _request_b64({"root": remote_root, "paths": [_safe_rel(p) for p in rel_paths]})
+        req = _request_b64({"root": remote_root, "paths": [_safe_rel(p) for p in rel_paths],
+                            "limit": MAX_BATCH_BYTES})
         script = (
             "$ErrorActionPreference='Stop'\n"
             f"& {_ps_squote(self.device.remote_python)} '-c' {_ps_squote(_TAR_CREATE_PROG)} "
@@ -5810,7 +5920,7 @@ class SSHPowerShellTransport(_SSHCommon):
             raise TransportError(
                 f"pull archive from {remote_root} failed: {proc.stderr.decode('utf-8', 'replace')}"
             )
-        _extract_tar_to_local(proc.stdout, local_root)
+        return _extract_tar_to_local(proc.stdout, local_root, destinations)
 
     def delete_remote(self, remote_path: str) -> None:
         address = self._address_or_resolve()

@@ -635,7 +635,7 @@ def test_postrun_pull_verification_failure_cannot_return_a_baseline(
     pre = reconcile(local, remote_root, t, backup)
     (Path(remote_root) / "out.txt").write_text("expected-remote-output")
 
-    def corrupt_pull(_remote_path: str, local_path: Path) -> None:
+    def corrupt_pull(_remote_path: str, local_path: Path, **kwargs) -> None:
         local_path.parent.mkdir(parents=True, exist_ok=True)
         local_path.write_text("corrupt-transfer")
 
@@ -1059,7 +1059,7 @@ class _ScriptedRemote:
     def remote_join(self, root: str, rel: str) -> str:
         return f"{root}/{rel}"
 
-    def pull_file(self, remote_path: str, local_path: Path) -> None:
+    def pull_file(self, remote_path: str, local_path: Path, **kwargs):
         rel = remote_path.removeprefix("tree/")
         self.pulls.append(rel)
         local_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1133,12 +1133,12 @@ class _PausingTransport(LocalSimTransport):
         self.paused = threading.Event()
         self.resume = threading.Event()
 
-    def pull_file(self, remote_path: str, local_path: Path) -> None:
+    def pull_file(self, remote_path: str, local_path: Path, **kwargs):
         if Path(local_path) == self.pause_at and not self.paused.is_set():
             self.paused.set()
             if not self.resume.wait(timeout=30):
                 raise AssertionError("the paused pull was never released")
-        super().pull_file(remote_path, local_path)
+        return super().pull_file(remote_path, local_path, **kwargs)
 
 
 def _interleave(first, second, pausing: _PausingTransport) -> dict[str, object]:
@@ -1308,7 +1308,7 @@ def test_local_write_lock_is_released_when_the_pullback_fails(tmp_path: Path):
     held_during_write: list[bool] = []
 
     class FailingPull(LocalSimTransport):
-        def pull_file(self, remote_path: str, local_path: Path) -> None:
+        def pull_file(self, remote_path: str, local_path: Path, **kwargs):
             probe = local_write_lock(local)
             try:
                 probe.acquire()
@@ -1422,3 +1422,43 @@ def test_live_local_write_holder_bounds_the_wait_and_writes_nothing(
         holder.release()
     assert (local / "out.txt").read_text() == "before"
     assert [(e, f["lock"]) for e, f in events] == [("lock_wait", "local_writes")]
+
+@pytest.mark.parametrize("before", [None, b"original"])
+@pytest.mark.parametrize("delivered", [b"my edits", b"incoming"])
+def test_pullback_rechecks_after_download(tmp_path, monkeypatch, before, delivered):
+    import shutil
+
+    local, root, transport, backup = setup(tmp_path)
+    dest = local / "out"
+    if before:
+        dest.write_bytes(before)
+    pre = reconcile(local, root, transport, backup)
+    source = Path(root) / "out"
+    source.write_bytes(b"incoming")
+    planned_mtime = dest.stat().st_mtime_ns if before else None
+    copy = shutil.copyfile
+    installed = []
+
+    def deliver(src, dst, **kwargs):
+        result = copy(src, dst, **kwargs)
+        if Path(src) == source:
+            dest.write_bytes(delivered)
+            if planned_mtime is not None:
+                os.utime(dest, ns=(planned_mtime, planned_mtime))
+            installed.append(dest.stat().st_ino)
+        return result
+
+    monkeypatch.setattr(shutil, "copyfile", deliver)
+    conflict = tmp_path / "conflict"
+    result = postrun_pullback(
+        transport=transport, local_root=local, remote_root=root, excludes=[],
+        hash_below_bytes=1, pre_remote_manifest=pre.remote_manifest,
+        pre_local_manifest=build_manifest(local, [], hash_below_bytes=1), backup_root=backup, conflict_remote_root=conflict,
+    )
+    assert dest.read_bytes() == delivered and dest.stat().st_ino == installed[0]
+    assert not result.pulled
+    if delivered == b"incoming":
+        assert result.skipped_identical == ["out"] and result.next_baseline
+    else:
+        assert result.conflicts == ["out"] and result.next_baseline is None
+        assert (conflict / "out").read_bytes() == b"incoming"
