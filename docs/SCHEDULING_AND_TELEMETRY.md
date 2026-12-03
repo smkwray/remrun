@@ -55,25 +55,53 @@ windows = '~\notes\ROUTING.md'
 ```
 
 Only list items (`-`, `*` or `+`) under its `## Owner presence` heading count, one per device
-group, in the controller's local time; prose lines there are ignored:
+group. Without a timezone directive, times use the controller's local wall clock as before.
+An optional IANA timezone makes the schedule independent of the controller's timezone:
 
 ```markdown
 ## Owner presence
+Timezone: America/New_York
+- macbox, winbox: Wed 04:30-09:30; Sat 00:00-20:00
 
-- macbox, winbox: Wed 04:30-09:30; Sat 00:00-20:00 (owner note)
+## Owner presence overrides
+- macbox, winbox: 2026-11-03 08:00-12:00; 18:00-24:00
+- macbox: 2026-11-04 none
 ```
+
+`Timezone:` is the only directive, and only under `## Owner presence`; case and spaces in the
+key don't matter, so `Time zone :` works too. A key within two edits of it (`Timzone:`), or a
+`Timezone:` line under the overrides heading, makes the policy malformed rather than leaving
+the controller's local time in force. Every other line, labels such as `Note:` included, is
+prose and is ignored.
+
+An override replaces that device's entire weekly schedule for its stated calendar date;
+`none` clears it. A date and device may occur in only one override. An override can have
+multiple same-day intervals, with `24:00` marking the end of the day. Past overrides need no
+restoration and have no effect. Dates describe planned availability, not observed location.
+A timezone needs IANA timezone data available to Python (on Windows, this may require the
+`tzdata` package). Missing timezone data is an error, not a fallback. On daylight-saving folds
+or gaps, boundaries conservatively span both possible interpretations. With a timezone,
+`fleet presence --in` counts elapsed minutes across transitions; without one, it adds
+wall-clock minutes.
 
 For a heavy job — predicted to run at least `[scheduler] heavy_job_seconds`, or never
 measured — `--auto` takes a device inside one of its windows out of the ranking whenever
 another reachable candidate remains. When that changes the pick it reports
-`target_reason = "presence-avoided"`; otherwise the ordinary reason stands. If
-every reachable candidate is inside a window the job still runs, on the best of them, as
-`presence-fallback`: presence never refuses work. A named target is used as given, with an
-`owner_presence` warning. A list item that does not parse (a numbered one included), or names
-an unknown device, marks the whole policy `malformed`; an unreadable or unconfigured file is
-`unavailable`. Neither applies any rule, and both are reported in the `owner_presence` event,
-`plan --probe --json`, and `fleet presence` (which then exits nonzero). Every run records its
-`target_reason` and `label` under `plan` in `summary.json`.
+`target_reason = "presence-avoided"`; otherwise the ordinary reason stands. If every reachable
+candidate is inside a window, the job still runs as `presence-fallback`. A named target is used
+as given, with an `owner_presence` warning.
+
+Presence never refuses work. A list item that does not parse (a numbered one included), or
+names an unknown device, or a mistyped directive, marks the whole policy `malformed`; a file
+without an `## Owner presence` section is `absent`; a file that cannot be read for any reason,
+or a blank path for this OS with no default, is `unavailable`. None of them applies any rule: the job is placed as if no
+schedule existed, and a heavy job's `owner_presence` event and `plan --probe --json` report the
+status, detail and source with a hint to repair the section. A controller with no routing file for
+its OS (no `[scheduler.routing_file]`, or no entry for the current OS and no default) has
+presence switched off and gets no hint. `fleet presence` exits nonzero for any status but
+`valid`; check it after editing the schedule. Older readers ignore the override section:
+upgrade and verify all relevant controllers before adding overrides to a shared file. Every run
+records its `target_reason` and `label` under `plan` in `summary.json`.
 
 ## Static capabilities
 

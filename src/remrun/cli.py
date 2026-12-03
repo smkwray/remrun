@@ -1288,8 +1288,10 @@ def _resolve_targets(plan: RunPlan, target_name: str | None, sched: dict, report
         entry["detail"] = str(exc)
         return True
 
+    # Presence never refuses work: a schedule that is not valid applies no rule, and
+    # the event says so (with a repair hint when a routing file is configured).
     if presence is not None and emit_events and heavy and (
-            owner_until or presence.status in {"malformed", "unavailable"}):
+            owner_until or presence.status != "valid"):
         reporter.event("owner_presence", **presence.as_dict(), heavy=heavy,
                        predicted_dur_s=pred_dur, evaluated_at=now.isoformat(timespec="minutes"),
                        devices_in_window=owner_until or None)

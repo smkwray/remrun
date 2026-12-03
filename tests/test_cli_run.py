@@ -2076,14 +2076,83 @@ def test_the_owner_device_is_a_last_resort_not_a_refusal(env, capsys, monkeypatc
     assert payload["target_reason"] == "presence-fallback"
 
 
-def test_a_malformed_schedule_is_reported_and_applies_no_partial_rule(env, capsys, monkeypatch):
-    routing = _SIM_A_WEDNESDAY + "- SIM_B: Wednesday mornings\n"
-    _two_sims_with_presence(env, monkeypatch, routing)
+@pytest.mark.parametrize(("status", "broken"), [
+    ("malformed", lambda root: (root / "ROUTING.md").write_text(
+        _SIM_A_WEDNESDAY + "- SIM_B: Wednesday mornings\n", encoding="utf-8")),
+    ("absent", lambda root: (root / "ROUTING.md").write_text("# Routing\n", encoding="utf-8")),
+    ("unavailable", lambda root: (root / "ROUTING.md").unlink()),
+])
+def test_a_broken_configured_schedule_never_refuses_heavy_auto_work(
+        env, capsys, monkeypatch, status, broken):
+    """Owner decision: presence never refuses work. A broken schedule applies no rule,
+    so the preferred idle SIM_A wins exactly as if no schedule existed, and the plan
+    says loudly that the configured schedule needs repair."""
+    _two_sims_with_presence(env, monkeypatch, _SIM_A_WEDNESDAY)
+    broken(env["remrun_root"])
     payload = _probe_plan(capsys)
-    assert payload["owner_presence"]["status"] == "malformed"
-    assert "line 6" in payload["owner_presence"]["detail"]
     assert payload["target"]["name"] == "SIM_A"
     assert payload["target_reason"] == "auto"
+    presence = payload["owner_presence"]
+    assert presence["status"] == status
+    assert presence["detail"]
+    assert presence["source"].endswith("ROUTING.md")
+    assert "## Owner presence" in presence["hint"]
+
+
+def test_a_routing_path_that_cannot_be_opened_never_stops_the_run(env, capsys, monkeypatch):
+    """TOML can carry a NUL in a path, which no filesystem can open. That is an
+    unavailable schedule like any other unreadable one, never a failed run."""
+    _two_sims_with_presence(env, monkeypatch, _SIM_A_WEDNESDAY)
+    devices = env["remrun_root"] / "config" / "devices.toml"
+    devices.write_text(devices.read_text(encoding="utf-8").replace(
+        'ROUTING.md"', 'ROUT\\u0000ING.md"'), encoding="utf-8")
+    code = main(["run", "--auto", "--json", "--", "python", "-c", "print('ran')"])
+    err = capsys.readouterr().err
+    assert code == EXIT_OK, err
+    events = [json.loads(line) for line in err.splitlines() if line.startswith("{")]
+    presence = next(event for event in events if event["event"] == "owner_presence")
+    assert presence["status"] == "unavailable"
+    assert "null" in presence["detail"]
+    assert "\x00" in presence["source"]
+    assert "## Owner presence" in presence["hint"]
+
+
+def test_a_malformed_schedule_warns_and_the_heavy_run_still_executes(env, capsys, monkeypatch):
+    routing = _SIM_A_WEDNESDAY + "- SIM_B: Wednesday mornings\n"
+    _two_sims_with_presence(env, monkeypatch, routing)
+    marker = env["proj"] / "ran-despite-broken-schedule"
+    code = main(["run", "--auto", "--", "python", "-c",
+                 "from pathlib import Path; Path('ran-despite-broken-schedule').touch()"])
+    err = capsys.readouterr().err
+    assert code == EXIT_OK, err
+    assert marker.exists()
+    warning = next(line for line in err.splitlines() if "owner_presence" in line)
+    assert "status=malformed" in warning and "line 6" in warning
+    assert "ROUTING.md" in warning and "## Owner presence" in warning
+
+
+def test_broken_schedule_still_allows_measured_short_work(env, capsys, monkeypatch):
+    from remrun import cli as cli_mod
+
+    _two_sims_with_presence(env, monkeypatch, _SIM_A_WEDNESDAY + "- SIM_B: broken\n")
+    monkeypatch.setattr(cli_mod, "_job_prediction", lambda config, plan: {"dur_s": 120.0})
+    assert _probe_plan(capsys)["target"]["name"] == "SIM_A"
+
+
+def test_dated_override_affects_heavy_auto_placement(env, capsys, monkeypatch):
+    routing = _SIM_A_WEDNESDAY + "\n## Owner presence overrides\n- SIM_A: 2026-10-21 none\n"
+    _two_sims_with_presence(env, monkeypatch, routing)
+    assert _probe_plan(capsys)["target"]["name"] == "SIM_A"
+
+
+def test_dated_override_can_add_heavy_auto_protection(env, capsys, monkeypatch):
+    from datetime import datetime
+
+    routing = _SIM_A_WEDNESDAY + "\n## Owner presence overrides\n- SIM_A: 2026-10-21 11:00-13:00\n"
+    _two_sims_with_presence(env, monkeypatch, routing, now=datetime(2026, 10, 21, 12, 0))
+    payload = _probe_plan(capsys)
+    assert payload["target"]["name"] == "SIM_B"
+    assert payload["target_reason"] == "presence-avoided"
 
 
 def test_run_records_why_its_device_was_chosen_and_its_label(env, capsys, monkeypatch):
@@ -3927,3 +3996,34 @@ def test_plan_without_probe_says_push_was_not_measured(env, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["push"]["status"] == "not_measured"
     assert payload["push"]["max_files"] == 3
+
+
+def test_schedule_without_this_os_path_keeps_presence_optional(env, capsys, monkeypatch):
+    from remrun import presence as presence_mod
+
+    _two_sims_with_presence(env, monkeypatch, _SIM_A_WEDNESDAY)
+    devices = env["remrun_root"] / "config" / "devices.toml"
+    devices.write_text("\n".join(line for line in devices.read_text().splitlines()
+                                  if not line.startswith("default =")))
+    monkeypatch.setattr(presence_mod, "current_os_key", lambda: "linux")
+    payload = _probe_plan(capsys)
+    assert payload["target"]["name"] == "SIM_A"
+    assert payload["owner_presence"]["status"] == "unavailable"
+    assert "hint" not in payload["owner_presence"]
+
+
+def test_a_blank_os_path_without_default_is_configured_but_unavailable(env, capsys, monkeypatch):
+    """A blank path is a configured schedule that cannot be read, not an opt-out."""
+    from remrun import presence as presence_mod
+
+    _two_sims_with_presence(env, monkeypatch, _SIM_A_WEDNESDAY)
+    devices = env["remrun_root"] / "config" / "devices.toml"
+    devices.write_text("\n".join('linux = ""' if line.startswith("default =") else line
+                                  for line in devices.read_text().splitlines()))
+    monkeypatch.setattr(presence_mod, "current_os_key", lambda: "linux")
+    payload = _probe_plan(capsys)
+    assert payload["target"]["name"] == "SIM_A"
+    presence = payload["owner_presence"]
+    assert presence["status"] == "unavailable"
+    assert "linux path is blank" in presence["detail"]
+    assert "## Owner presence" in presence["hint"]

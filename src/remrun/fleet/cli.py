@@ -1842,8 +1842,9 @@ def build_parser() -> argparse.ArgumentParser:
 def cmd_presence(args, reporter: Reporter) -> int:
     """When the owner may be at a device, from the one place the owner states it.
 
-    Exits nonzero when the policy cannot be read or does not parse, so a script that
-    waits out owner windows never mistakes a broken schedule for an empty one.
+    Exits nonzero for any status but ``valid`` (unreadable, unparsable, or without a
+    presence section), so a script that waits out owner windows never mistakes a
+    broken schedule for an empty one.
     """
     from datetime import timedelta
 
@@ -1852,8 +1853,13 @@ def cmd_presence(args, reporter: Reporter) -> int:
 
     config = load_config()
     policy = load_presence(config)
-    at = local_now() + timedelta(minutes=args.in_minutes)
-    names = list(args.device or policy.windows)
+    at = policy.localize(local_now())
+    if at.tzinfo is not None:
+        from datetime import timezone
+        at = (at.astimezone(timezone.utc) + timedelta(minutes=args.in_minutes)).astimezone(at.tzinfo)
+    else:
+        at += timedelta(minutes=args.in_minutes)
+    names = list(args.device or dict.fromkeys((*policy.windows, *policy.overrides)))
     unknown = sorted(set(names) - set(config.devices))
     if unknown:
         raise ValueError(f"unknown device(s): {', '.join(unknown)}")
@@ -1871,10 +1877,12 @@ def cmd_presence(args, reporter: Reporter) -> int:
     else:
         print(f"owner presence: {policy.status} ({policy.source or '-'}) at {stamp(at)}"
               + (f": {policy.detail}" if policy.detail else ""))
+        if "hint" in payload:
+            print(f"hint: {payload['hint']}")
         for row in rows:
             print(f"{row['name']:<8} {'present until ' + row['window_until'] if row['window_until'] else '-':<32}"
                   f" next {row['next_window_start'] or '-'}")
-    return EXIT_OK if policy.status in {"valid", "absent"} else EXIT_ERROR
+    return EXIT_OK if policy.status == "valid" else EXIT_ERROR
 
 
 def main(argv: list[str]) -> int:

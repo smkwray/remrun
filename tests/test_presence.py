@@ -82,7 +82,7 @@ def test_next_window_start_looks_ahead_across_the_week():
     assert policy.next_window_start("linuxbox", thursday) is None
 
 
-def _fleet_presence(tmp_path, monkeypatch, capsys, routing: str, *argv: str):
+def _fleet_presence(tmp_path, monkeypatch, capsys, routing: str, *argv: str, now=WED):
     import json
 
     from remrun import presence as presence_mod
@@ -100,7 +100,7 @@ def _fleet_presence(tmp_path, monkeypatch, capsys, routing: str, *argv: str):
         encoding="utf-8",
     )
     monkeypatch.setenv("REMRUN_ROOT", str(root))
-    monkeypatch.setattr(presence_mod, "local_now", lambda: WED)
+    monkeypatch.setattr(presence_mod, "local_now", lambda: now)
     code = main(["fleet", "presence", "--json", *argv])
     return code, json.loads(capsys.readouterr().out)
 
@@ -137,3 +137,189 @@ def test_fleet_presence_rejects_a_numbered_item(tmp_path, monkeypatch, capsys):
     assert code != 0
     assert payload["status"] == "malformed"
     assert all(row["window_until"] is None for row in payload["devices"])
+
+
+def test_overrides_replace_only_the_specified_device_and_date():
+    text = ROUTING + """
+## Owner presence overrides
+
+- macbox: 2026-10-21 06:00-07:00; 08:00-10:00
+- winbox: 2026-10-21 none
+- tablet: 2026-10-20 23:00-24:00
+"""
+    policy = parsed(text)
+    assert policy.status == "valid"
+    assert policy.window_end("macbox", datetime(2026, 10, 21, 5, 0)) is None
+    assert policy.window_end("macbox", WED) == datetime(2026, 10, 21, 7, 0)
+    assert policy.window_end("macbox", datetime(2026, 10, 21, 7, 30)) is None
+    assert policy.window_end("winbox", WED) is None
+    assert policy.window_end("tablet", datetime(2026, 10, 20, 23, 30)) == datetime(2026, 10, 21)
+    assert policy.window_end("tablet", datetime(2026, 10, 21)) is None
+    assert policy.window_end("macbox", datetime(2026, 10, 28, 6)) == datetime(2026, 10, 28, 9, 30)
+
+
+def test_next_start_respects_suppression_and_future_override_only_devices():
+    text = ROUTING + """
+## Owner presence overrides
+- macbox: 2026-10-24 none
+- macbox: 2026-10-28 none
+- linuxbox: 2026-12-01 09:00-10:00
+"""
+    policy = parsed(text)
+    assert policy.next_window_start("macbox", WED) == datetime(2026, 10, 31)
+    assert policy.next_window_start("linuxbox", WED) == datetime(2026, 12, 1, 9)
+
+
+def test_invalid_and_duplicate_overrides_fail_the_entire_policy():
+    for bullet in [
+        "- macbox: 2026-02-30 none", "- macbox: 9999-12-31 00:00-24:00",
+        "- macbox: 2026-10-21 25:00-26:00",
+        "- macbox: 2026-10-21 10:00-09:00", "- macbox: 2026-10-21",
+        "- macbox: 2026-10-21 none; 09:00-10:00", "- typo: 2026-10-21 none",
+        "- macbox: 2026-10-21 none\n- MACBOX: 2026-10-21 08:00-09:00",
+    ]:
+        policy = parsed(ROUTING + "\n## Owner presence overrides\n" + bullet + "\n")
+        assert policy.status == "malformed", bullet
+        assert policy.window_end("macbox", WED) is None
+
+
+def test_explicit_timezone_handles_dst_fold_and_gap_conservatively():
+    from datetime import timezone
+
+    text = """## Owner presence
+Timezone: America/New_York
+- macbox: Sun 01:30-02:30
+## Owner presence overrides
+- winbox: 2026-03-08 02:10-02:20
+"""
+    policy = parsed(text)
+    assert policy.status == "valid"
+    # Both occurrences of 01:45 at the fall transition are protected.
+    for hour in (5, 6):
+        now = datetime(2026, 11, 1, hour, 45, tzinfo=timezone.utc)
+        assert policy.window_end("macbox", now).astimezone(timezone.utc) == datetime(
+            2026, 11, 1, 7, 30, tzinfo=timezone.utc)
+    # Nonexistent spring times expand to cover both possible boundary interpretations.
+    now = datetime(2026, 3, 8, 7, 0, tzinfo=timezone.utc)
+    assert policy.window_end("winbox", now).astimezone(timezone.utc) == datetime(
+        2026, 3, 8, 7, 20, tzinfo=timezone.utc)
+    assert policy.next_window_start("macbox", datetime(2026, 11, 1, 4, tzinfo=timezone.utc)).astimezone(
+        timezone.utc) == datetime(2026, 11, 1, 5, 30, tzinfo=timezone.utc)
+
+
+def test_bad_or_duplicate_timezone_fails():
+    for directive in ("Timezone: Mars/Olympus", "Timezone:",
+                      "Timezone: America/New_York\nTimezone: UTC"):
+        policy = parsed(ROUTING.replace("## Owner presence\n", "## Owner presence\n" + directive + "\n"))
+        assert policy.status == "malformed"
+
+
+def test_override_only_device_appears_in_fleet_presence(tmp_path, monkeypatch, capsys):
+    text = ROUTING + "\n## Owner presence overrides\n- linuxbox: 2026-10-21 05:00-07:00\n"
+    code, payload = _fleet_presence(tmp_path, monkeypatch, capsys, text)
+    assert code == 0
+    row = next(row for row in payload["devices"] if row["name"] == "linuxbox")
+    assert row["window_until"] == "2026-10-21T07:00"
+
+
+def test_fleet_presence_in_uses_elapsed_minutes_across_dst(tmp_path, monkeypatch, capsys):
+    from datetime import timezone
+
+    text = "## Owner presence\nTimezone: America/New_York\n- macbox: Sun 01:30-02:30\n"
+    code, payload = _fleet_presence(tmp_path, monkeypatch, capsys, text, "--device", "macbox",
+                                    "--in", "60", now=datetime(2026, 11, 1, 5, 15, tzinfo=timezone.utc))
+    assert code == 0
+    assert payload["evaluated_at"] == "2026-11-01T01:15-05:00"
+    assert payload["devices"][0]["window_until"] == "2026-11-01T02:30-05:00"
+
+
+def test_fleet_presence_fails_when_configured_file_has_no_presence_section(tmp_path, monkeypatch, capsys):
+    code, payload = _fleet_presence(tmp_path, monkeypatch, capsys, "# Routing\n\n## Global\n")
+    assert code != 0
+    assert payload["status"] == "absent"
+    assert "## Owner presence" in payload["hint"]
+
+
+def test_a_24_00_window_keeps_protecting_through_a_fold_that_repeats_midnight():
+    """America/Havana fell back from 01:00 to 00:00 on 2010-10-31, so Sunday's first
+    hour came twice. A Saturday window to 24:00 ends, conservatively, at the second
+    midnight; the first pass through Sunday 00:xx must not drop that protection just
+    because the local date already reads Sunday."""
+    from datetime import timezone
+
+    text = """## Owner presence
+Timezone: America/Havana
+- macbox: Sat 22:00-24:00
+## Owner presence overrides
+- winbox: 2010-10-30 23:00-24:00
+"""
+    policy = parsed(text)
+    assert policy.status == "valid"
+    second_midnight = datetime(2010, 10, 31, 5, 0, tzinfo=timezone.utc)
+    saturday_night = datetime(2010, 10, 31, 3, 30, tzinfo=timezone.utc)  # Sat 23:30 -04:00
+    first_pass = datetime(2010, 10, 31, 4, 30, tzinfo=timezone.utc)      # Sun 00:30 -04:00
+    assert policy.localize(first_pass).date().weekday() == 6
+    for device in ("macbox", "winbox"):
+        for now in (saturday_night, first_pass):
+            assert policy.window_end(device, now).astimezone(timezone.utc) == second_midnight
+        assert policy.window_end(device, second_midnight) is None
+    # Next Saturday 22:00 is after the fold, at -05:00.
+    assert policy.next_window_start("macbox", first_pass).astimezone(timezone.utc) == datetime(
+        2010, 11, 7, 3, 0, tzinfo=timezone.utc)
+
+
+def test_a_window_starting_inside_a_midnight_gap_protects_from_its_conservative_start():
+    """America/Santiago sprang from 00:00 to 01:00 on Sunday 2022-09-11. A Sunday window
+    starting inside that gap conservatively starts before the jump, while the local date
+    still reads Saturday, so Sunday's windows must be consulted from Saturday too."""
+    from datetime import timezone
+
+    utc = timezone.utc
+    text = """## Owner presence
+Timezone: America/Santiago
+- macbox: Sun 00:30-02:00
+## Owner presence overrides
+- winbox: 2022-09-11 00:00-01:00
+"""
+    policy = parsed(text)
+    assert policy.status == "valid"
+    before_jump = datetime(2022, 9, 11, 3, 45, tzinfo=utc)  # Sat 23:45 -04:00
+    assert policy.localize(before_jump).weekday() == 5
+    assert policy.window_end("macbox", before_jump).astimezone(utc) == datetime(
+        2022, 9, 11, 5, 0, tzinfo=utc)
+    assert policy.window_end("winbox", before_jump).astimezone(utc) == datetime(
+        2022, 9, 11, 4, 0, tzinfo=utc)
+    assert policy.window_end("macbox", datetime(2022, 9, 11, 3, 15, tzinfo=utc)) is None
+    assert policy.next_window_start("macbox", datetime(2022, 9, 11, 3, 0, tzinfo=utc)).astimezone(
+        utc) == datetime(2022, 9, 11, 3, 30, tzinfo=utc)
+
+
+def test_the_timezone_directive_tolerates_spacing_and_case():
+    for directive in ("Timezone : UTC", "TIMEZONE:UTC", "timezone :   UTC", "Time zone: UTC"):
+        policy = parsed(ROUTING.replace("## Owner presence\n", "## Owner presence\n" + directive + "\n"))
+        assert policy.status == "valid", directive
+        assert str(policy.zone) == "UTC", directive
+
+
+def test_a_mistyped_directive_is_malformed_but_other_labels_are_prose():
+    """A near-miss of Timezone must not read as prose and silently leave the schedule on
+    controller-local time, but an ordinary label must not disable protection either."""
+    overrides = "\n## Owner presence overrides\n"
+    for line, section in [("Timzone: UTC", "## Owner presence\n"),
+                          ("Timezon: UTC", "## Owner presence\n"),
+                          ("Time-zone: UTC", "## Owner presence\n"),
+                          ("Timezone: UTC", overrides.lstrip("\n"))]:
+        policy = parsed((ROUTING + overrides).replace(section, section + line + "\n", 1))
+        assert policy.status == "malformed", line
+        assert "directive" in policy.detail, line
+    prose = ("Note: windows are planned availability.\n"
+             "Owner: the person at the keyboard.\n"
+             "Updated: 2026-12-01\n"
+             "Zone: home office\n"
+             "At these devices on class Wednesdays the owner may be present.\n"
+             "linuxbox is away, outside every window.\n")
+    text = (ROUTING + overrides + prose).replace("## Owner presence\n",
+                                                 "## Owner presence\n" + prose, 1)
+    policy = parsed(text)
+    assert policy.status == "valid", policy.detail
+    assert policy.windows == parsed().windows
