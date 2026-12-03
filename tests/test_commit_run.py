@@ -1196,7 +1196,8 @@ def test_an_overlap_while_the_holder_saves_a_conflict_says_to_wait(
 def test_an_overlap_with_an_ended_holder_says_how_to_release_its_lease(
     commit_env, monkeypatch, capsys
 ):
-    """An ended run's kept lease never clears by itself: waiting would wait forever."""
+    """An ended run's kept lease clears only once it expires: the refusal says how to
+    release it sooner rather than to wait."""
     env = commit_env
 
     def broken_pull(self, remote_root, local_root, rel_paths, **kwargs):  # noqa: ANN001, ANN003
@@ -1213,6 +1214,48 @@ def test_an_overlap_with_an_ended_holder_says_how_to_release_its_lease(
     assert f"commit run {holder} on LOCAL_SIM has ended but keeps its lease" in err
     assert f"remrun resolve-unknown {holder} --confirmed-ended" in err
     assert "wait for it" not in err
+
+
+def test_an_expired_kept_lease_is_abandoned_and_the_overlapping_run_proceeds(
+    commit_env, monkeypatch, capsys
+):
+    """A lease kept because a pullback failed is abandoned once it has been unresolved
+    for [logging] abandon_unresolved_after_days: the overlapping run proceeds, nothing of
+    the old run is delivered, and its retained tree is no longer fenced from pruning."""
+    env = commit_env
+    real_pull = LocalSimTransport.pull_files
+
+    def broken_pull(self, remote_root, local_root, rel_paths, **kwargs):  # noqa: ANN001, ANN003
+        raise TransportError("injected pull failure")
+
+    monkeypatch.setattr(LocalSimTransport, "pull_files", broken_pull)
+    status, holder = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+        *_py(_write("out/old.txt", "never delivered")),
+    ])
+    assert status == 3  # EXIT_TRANSFER: the lease is kept
+    monkeypatch.setattr(LocalSimTransport, "pull_files", real_pull)
+    (fence,) = (env["state"] / "hazards" / "project").glob("*/runs/*.json")
+    record = json.loads(fence.read_text(encoding="utf-8"))
+    record["created_at"] = "2026-01-01T00:00:00Z"
+    fence.write_text(json.dumps(record), encoding="utf-8")
+    capsys.readouterr()
+
+    status, _run = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+        *_py(_write("out/new.txt", "delivered")),
+    ])
+
+    assert status == EXIT_OK
+    assert "stale_run_abandoned" in capsys.readouterr().err
+    assert (env["project"] / "out" / "new.txt").read_text() == "delivered"
+    assert not (env["project"] / "out" / "old.txt").exists()
+    assert not fence.exists()
+    assert _summary(env["state"], holder)["completion_state"] == "abandoned"
+    assert main(["clean", "--work", "--dry-run", "--json"]) == EXIT_OK
+    err = capsys.readouterr().err
+    # Kept now only by the tree retention window, which `clean --work` applies.
+    assert '"reason": "retention"' in err and holder in err
 
 
 def test_retained_trees_are_pruned_after_the_failed_log_retention(commit_env):

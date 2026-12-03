@@ -4,6 +4,9 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
+from remrun.config import RemrunConfig, load_retention
 from remrun.state import (
     RetentionPolicy,
     cap_text,
@@ -203,3 +206,47 @@ def test_backup_skips_large_files(tmp_path: Path):
     assert _backup_local(local, "big.bin", backup, max_bytes=100) is False
     assert (backup / "small.txt").exists()
     assert not (backup / "big.bin").exists()
+
+
+# --- abandoning unresolved runs -------------------------------------------------
+
+def _config(logging: dict) -> RemrunConfig:
+    return RemrunConfig(repo_root=Path("."), defaults={"logging": logging}, devices={},
+                        project_roots={})
+
+
+def test_abandon_unresolved_after_days_is_read_from_logging():
+    assert load_retention(_config({"abandon_unresolved_after_days": 3})) \
+        .abandon_unresolved_days == 3
+    assert load_retention(_config({})).abandon_unresolved_days == 7
+
+
+@pytest.mark.parametrize("value", [0, -1, 2.5, "7", True])
+def test_abandon_unresolved_after_days_must_be_a_positive_integer(value):
+    """A malformed age never becomes one: abandoning runs early, or never, is not a
+    plausible reading of a typo."""
+    with pytest.raises(ValueError, match="abandon_unresolved_after_days must be a positive"):
+        load_retention(_config({"abandon_unresolved_after_days": value}))
+
+
+def test_an_abandoned_run_is_aged_from_its_abandonment(tmp_path: Path):
+    """Its summary lives a full summary window after remrun abandons it, so `resume`
+    and `resolve-unknown` can say what became of it; an explicit --older-than still
+    goes by the run's own age."""
+    runs = tmp_path / "runs"
+    d = make_run(runs, 400)
+    summary = {"run_id": d.name, "completion_state": "abandoned", "unknown_resolution": {
+        "action": "abandoned", "reason": "test",
+        "resolved_at": (NOW - timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }}
+    (d / "summary.json").write_text(json.dumps(summary))
+
+    prune_state(POLICY, now=NOW, state_root=tmp_path)
+    assert (d / "summary.json").exists()
+    prune_state(POLICY, now=NOW + timedelta(days=366), state_root=tmp_path)
+    assert not d.exists()
+
+    d = make_run(runs, 400)
+    (d / "summary.json").write_text(json.dumps(summary))
+    prune_state(POLICY, now=NOW, state_root=tmp_path, older_than_days=30)
+    assert not d.exists()

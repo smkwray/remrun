@@ -494,12 +494,18 @@ def per_run_completion_fences(
     return fences
 
 
-def _active_unknown_completion_run_ids(state_root: Path) -> set[str]:
-    """Return run summaries pinned by active hazards, failing closed on bad bytes."""
+def unknown_completion_fences(
+    state_root: Path | None = None,
+) -> list[tuple[dict[str, Any], bool]]:
+    """Every fence on this controller, validated, with whether it is per-run.
+
+    Bad bytes, or a record stored under another project's or run's name, raise.
+    """
+    state_root = state_root or default_state_root()
     hazards_root = state_root / "hazards" / "project"
     if not hazards_root.exists():
-        return set()
-    run_ids: set[str] = set()
+        return []
+    fences: list[tuple[dict[str, Any], bool]] = []
     paths = [(path, False) for path in sorted(hazards_root.glob("*/unknown.json"))]
     paths += [(path, True) for path in sorted(hazards_root.glob("*/runs/*.json"))]
     for path, per_run in paths:
@@ -523,8 +529,17 @@ def _active_unknown_completion_run_ids(state_root: Path) -> set[str]:
             raise UnknownCompletionHazardError(
                 f"unknown-completion hazard is stored under the wrong project or run at {path}"
             )
-        run_ids.add(record["run_id"])
-    return run_ids
+        fences.append((record, per_run))
+    return fences
+
+
+def fence_age(record: dict[str, Any], now: datetime) -> timedelta | None:
+    """How long ago a fence was written; ``None`` when its ``created_at`` does not parse."""
+    try:
+        created = datetime.strptime(record["created_at"], "%Y-%m-%dT%H:%M:%SZ")
+    except (KeyError, TypeError, ValueError):
+        return None
+    return now - created.replace(tzinfo=timezone.utc)
 
 
 # --- project lock (one in-place writer per project per target) ---------------
@@ -548,13 +563,17 @@ class ProjectLock:
 
     A conflicting lock whose recorded pid has provably exited on this host is
     reclaimed, unless the project has an unknown-completion hazard: that fence, not
-    the lock, guards a remote command that may still be running.
+    the lock, guards a remote command that may still be running. ``abandon_expired``,
+    given the hazard, abandons it when it has been unresolved too long and returns
+    whether it did; it runs under the lock table's guard, so it must not wait on the
+    network.
     """
 
     def __init__(self, project_id: str, target: str, state_root: Path | None = None,
                  scope: str | None = None, *, run_id: str | None = None,
                  adopt_dead_run: bool = False,
-                 report: Callable[..., None] | None = None) -> None:
+                 report: Callable[..., None] | None = None,
+                 abandon_expired: Callable[[dict[str, Any]], object] | None = None) -> None:
         root = state_root or default_state_root()
         self.state_root = root
         project_key = hashlib.sha256(project_id.encode()).hexdigest()[:16]
@@ -572,6 +591,7 @@ class ProjectLock:
         self.run_id = run_id
         self.adopt_dead_run = adopt_dead_run
         self.report = report
+        self.abandon_expired = abandon_expired
 
     @contextmanager
     def _staged_guard_record(self) -> Iterator[Path]:
@@ -792,10 +812,16 @@ class ProjectLock:
         """Reclaim provably dead holders; raise ``LockError`` for any that remain."""
         try:
             hazard = read_unknown_completion_hazard(self.project_id, self.state_root)
+            if hazard is not None and self.abandon_expired is not None and (
+                self.abandon_expired(hazard)
+            ):
+                hazard = read_unknown_completion_hazard(self.project_id, self.state_root)
             hazard_note = None if hazard is None else (
                 f"unknown-completion hazard for run {hazard['run_id']} is recorded; "
                 "prove that command ended, then `remrun resolve-unknown "
-                f"{hazard['run_id']} --confirmed-ended`"
+                f"{hazard['run_id']} --confirmed-ended`, or leave it: remrun abandons it "
+                "by itself once `[logging] abandon_unresolved_after_days` have passed, "
+                "unless it is a durable job still running"
             )
         except UnknownCompletionHazardError as exc:
             hazard, hazard_note = {"run_id": None}, str(exc)
@@ -966,6 +992,7 @@ class RetentionPolicy:
     backup_below_bytes: int = 50 * 1024 * 1024   # don't snapshot files larger than this (0=unlimited)
     backup_days: int = 3                           # delete conflict/backup dirs older than this
     max_backup_bytes: int = 1024 * 1024 * 1024     # hard size budget for conflicts/ (0=unlimited)
+    abandon_unresolved_days: int = 7   # abandon a run whose completion stayed unknown this long
 
 
 @dataclass
@@ -985,6 +1012,20 @@ def _is_heavy(name: str) -> bool:
 
 def _dir_size(path: Path) -> int:
     return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+
+
+def _abandoned_at(summary: object) -> datetime | None:
+    """When remrun abandoned the run whose summary this is; ``None`` if it did not."""
+    if not isinstance(summary, dict) or summary.get("completion_state") != "abandoned":
+        return None
+    resolution = summary.get("unknown_resolution")
+    if not isinstance(resolution, dict) or resolution.get("action") != "abandoned":
+        return None
+    try:
+        when = datetime.strptime(resolution["resolved_at"], "%Y-%m-%dT%H:%M:%SZ")
+    except (KeyError, TypeError, ValueError):
+        return None
+    return when.replace(tzinfo=timezone.utc)
 
 
 def run_is_failed(summary: dict[str, Any] | None) -> bool:
@@ -1024,7 +1065,7 @@ def prune_state(
     # Active unknown-completion hazards pin their original summary so explicit
     # resolution can record the operator action. A malformed hazard aborts pruning
     # rather than deleting evidence needed to repair it.
-    exemptions.update(_active_unknown_completion_run_ids(root))
+    exemptions.update(record["run_id"] for record, _ in unknown_completion_fences(root))
     runs_root = root / "runs"
 
     run_dirs = sorted([d for d in runs_root.iterdir() if d.is_dir()],
@@ -1036,7 +1077,8 @@ def prune_state(
             continue
         ts = parse_run_timestamp(d.name)
         age_days = (now - ts).days if ts else None
-        failed = run_is_failed(read_json(d / "summary.json"))
+        summary = read_json(d / "summary.json")
+        failed = run_is_failed(summary)
 
         delete_whole = False
         trim_heavy = False
@@ -1045,6 +1087,11 @@ def prune_state(
         elif older_than_days is not None:
             delete_whole = age_days is not None and age_days > older_than_days
         else:
+            # An abandoned run is aged from its abandonment, so that `resume` and
+            # `resolve-unknown` can still say what became of it.
+            abandoned_at = _abandoned_at(summary)
+            if abandoned_at is not None:
+                age_days = (now - abandoned_at).days
             heavy_days = policy.failed_log_days if failed else policy.full_log_days
             if age_days is not None and age_days > policy.summary_days:
                 delete_whole = True

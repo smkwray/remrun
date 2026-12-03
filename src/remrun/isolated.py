@@ -827,24 +827,33 @@ def _names_target(path: Path, name: str) -> bool:
 
 # --- output leases --------------------------------------------------------------
 
-def lease_conflicts(project_id: str, outputs: tuple[str, ...]) -> list[dict[str, str]]:
+def lease_conflicts(
+    project_id: str,
+    outputs: tuple[str, ...],
+    abandon_expired: Callable[[dict[str, Any]], object] | None = None,
+) -> list[dict[str, str]]:
     """Other commit runs of the project whose leased outputs overlap ours.
 
     A holder that may still be running is waited for. One that has ended but kept its
-    lease, because its outputs were not all delivered, never releases it by itself, so
-    the refusal says how to release it instead.
+    lease, because its outputs were not all delivered, does not release it until it is
+    abandoned, so the refusal says how to release it sooner. ``abandon_expired``,
+    given an overlapping fence, abandons it when it has been unresolved too long and
+    returns whether it did; an abandoned fence no longer conflicts.
     """
     conflicts: list[dict[str, str]] = []
     for fence in per_run_completion_fences(project_id):
-        for mine in outputs:
-            theirs = next(
+        overlaps = [
+            (mine, theirs) for mine in outputs
+            if (theirs := next(
                 (other for other in fence.get("outputs", []) if paths_overlap(mine, other)),
                 None,
-            )
-            if theirs is None:
-                continue
-            holder = f"commit run {fence['run_id']} on {fence['target']}"
-            release = _ended_lease_guidance(fence["run_id"])
+            )) is not None
+        ]
+        if not overlaps or (abandon_expired is not None and abandon_expired(fence)):
+            continue
+        holder = f"commit run {fence['run_id']} on {fence['target']}"
+        release = _ended_lease_guidance(fence["run_id"])
+        for mine, theirs in overlaps:
             conflicts.append({
                 "path": mine,
                 "state": "output-leased",

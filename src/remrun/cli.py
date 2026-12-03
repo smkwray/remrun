@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any, NoReturn
@@ -104,6 +105,7 @@ from .state import (
     conflict_dir,
     default_state_root,
     directory_identity,
+    fence_age,
     new_run_id,
     per_run_completion_fences,
     prune_state,
@@ -112,6 +114,7 @@ from .state import (
     read_manifest,
     read_unknown_completion_hazard,
     run_dir,
+    unknown_completion_fences,
     utc_now_iso,
     write_baseline,
     write_json,
@@ -1555,7 +1558,7 @@ def _unknown_completion_guidance(hazard: dict[str, object], *, per_run: bool = F
             f"completion of {kind} {run_id} is not confirmed; its fence {blocks}. To "
             f"clear it, {first} a read-only process/artifact probe to prove the command "
             f"ended, then run `remrun resolve-unknown {run_id} --confirmed-ended`"
-        )
+        ) + _abandon_note()
     if _durable_record_path(run_dir(run_id)).is_file():
         # A durable run's target supervisor may still own the job and its result.
         # Resuming finalizes it and pulls outputs back; resolving it as ended would
@@ -1567,13 +1570,23 @@ def _unknown_completion_guidance(hazard: dict[str, object], *, per_run: bool = F
             "and pulls outputs back. Only if resume reports the target's durable state is "
             "missing or failed, use a read-only process/artifact probe to prove the command "
             f"ended, then run `remrun resolve-unknown {run_id} --confirmed-ended`"
-        )
+        ) + _abandon_note()
     return (
         f"project is blocked by controller-local unknown-completion hazard for run {run_id}; "
         "do not retry this project; use a read-only process/artifact probe to prove the prior "
         "command ended, then run "
         f"`remrun resolve-unknown {run_id} --confirmed-ended`. This legacy-mode hazard does "
         "not fence another controller that uses a different state root"
+    ) + _abandon_note()
+
+
+def _abandon_note() -> str:
+    """Says that nobody needs to settle a fence: remrun abandons it once it expires."""
+    days = load_retention(load_config()).abandon_unresolved_days
+    return (
+        f". Nothing needs deciding: once the run has been unresolved for {days} days, remrun "
+        "abandons it by itself and delivers nothing, unless it is a durable job its target "
+        "still reports running; the steps above only settle it sooner"
     )
 
 
@@ -1583,13 +1596,16 @@ def _report_unknown_completion_hazard(
     *,
     wait_for_live_owner: bool = False,
 ) -> dict[str, object] | None:
-    """Report and return a hazard that blocks this project.
+    """Report and return a hazard that blocks this project, once one that has expired
+    is abandoned (``_abandon_if_expired``).
 
     With ``wait_for_live_owner``, a hazard owned by a run that still holds this
     project's lock with a running pid is the in-progress run's own fence: the
     caller waits on the lock and re-checks the hazard after acquiring it.
     """
     hazard = read_unknown_completion_hazard(project_id)
+    if hazard is not None and _abandon_if_expired(hazard, per_run=False, reporter=reporter):
+        hazard = read_unknown_completion_hazard(project_id)
     if hazard is None:
         return None
     if wait_for_live_owner and hazard["run_id"] in ProjectLock(
@@ -2347,16 +2363,21 @@ def _release_after_recovery(
                        target=plan.target.name)
 
 
-def _release_confirmed_ended(run_id: str, target: str, reporter: Reporter) -> None:
-    """After `resolve-unknown --confirmed-ended`: release the grant the run recorded."""
+def _saved_plan(run_id: str) -> dict | None:
+    """The launch plan a run recorded, from its durable record or else its summary."""
     rdir = run_dir(run_id)
     try:
         record = read_json(_durable_record_path(rdir)) or read_json(rdir / "summary.json")
     except (OSError, ValueError):
         record = None
     plan_doc = record.get("plan") if isinstance(record, dict) else None
-    admission = plan_doc.get("admission") if isinstance(plan_doc, dict) else None
-    project = plan_doc.get("project") if isinstance(plan_doc, dict) else None
+    return plan_doc if isinstance(plan_doc, dict) else None
+
+
+def _release_confirmed_ended(run_id: str, target: str, reporter: Reporter) -> None:
+    """Once a run is known to have ended, or is abandoned: release the grant it recorded."""
+    plan_doc = _saved_plan(run_id) or {}
+    admission, project = plan_doc.get("admission"), plan_doc.get("project")
     if not isinstance(admission, dict) or not isinstance(project, dict):
         return
     try:
@@ -2367,6 +2388,187 @@ def _release_confirmed_ended(run_id: str, target: str, reporter: Reporter) -> No
         return
     _release_admission(admission, str(project.get("project_id")), [run_id], reporter, config,
                        confirmed_ended=True, target=target)
+
+
+def _abandon_if_expired(
+    fence: dict[str, Any],
+    *,
+    per_run: bool,
+    reporter: Reporter,
+    config=None,  # noqa: ANN001
+    probe: bool = True,
+    dry_run: bool = False,
+    now: datetime | None = None,
+) -> dict[str, object] | None:
+    """Abandon a run whose completion has stayed unknown too long, so no one has to.
+
+    Returns what was abandoned (with ``dry_run``, what would be), or None while the
+    fence stays: until ``[logging] abandon_unresolved_after_days`` have passed since it
+    was written, while a remrun process on this controller holds the run's lock, and,
+    for a durable run, while its target reports the job running, or for up to twice
+    that long while the target cannot be asked. Any other run's controller is gone,
+    and a command that is not durable does not outlive it for days. Without ``probe``
+    a fence whose verdict or grant release would need the network is left for later.
+
+    Abandoning records the outcome in the run's summary (left untouched when missing
+    or unreadable), clears the fence, releases the run's grant and, for a durable job
+    its target reports ended, asks the target to drop its record. It delivers nothing:
+    outputs stay on the target. A malformed fence never gets here; reading it raises.
+    """
+    config = config or load_config()
+    days = load_retention(config).abandon_unresolved_days
+    now = now or datetime.now(timezone.utc)
+    age = fence_age(fence, now)
+    if age is None or age < timedelta(days=days):
+        return None
+    run_id, target = str(fence["run_id"]), str(fence["target"])
+    found: dict[str, object] = {
+        "run_id": run_id, "project_id": fence["project_id"], "target": target,
+        "age_days": round(age / timedelta(days=1), 1),
+    }
+    mode = "commit" if "outputs" in fence else "none" if per_run else "safe"
+    lock = ProjectLock(_run_lock_key(str(fence["project_id"]), mode, run_id), "")
+    abandon, cleanup = True, None
+    if run_id in lock.live_holder_run_ids():
+        abandon, reason = False, "a remrun process on this controller still holds its lock"
+    elif _durable_record_path(run_dir(run_id)).is_file():
+        if not probe:
+            return None
+        abandon, reason, cleanup = _ask_durable_target(
+            fence, config, overdue=age >= timedelta(days=2 * days)
+        )
+    else:
+        admission = (_saved_plan(run_id) or {}).get("admission")
+        if not probe and isinstance(admission, dict) and admission.get("coordinator"):
+            return None  # its grant is released through the admission coordinator
+        reason = "it is not durable, so its command does not outlive its controller"
+    if not abandon:
+        if probe:
+            reporter.event("stale_run_kept", **found, reason=reason)
+        return None
+    found["reason"] = reason
+    summary_path = run_dir(run_id) / "summary.json"
+    try:
+        summary = read_json(summary_path)
+    except (OSError, ValueError):
+        summary = "unreadable"
+    if not isinstance(summary, dict) or summary.get("run_id") != run_id:
+        found["summary"] = "missing" if summary is None else "unreadable, left as it is"
+    if dry_run:
+        reporter.event("stale_run_abandonable", **found)
+        return found
+    if "summary" not in found:
+        summary.update(completion_state="abandoned", terminal=True, unknown_resolution={
+            "action": "abandoned", "reason": reason,
+            "resolved_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        })
+        write_json(summary_path, summary)
+    if not clear_unknown_completion_hazard(
+        str(fence["project_id"]), run_id, per_run=per_run
+    ):
+        return None  # another process settled it meanwhile
+    _release_confirmed_ended(run_id, target, reporter)
+    if cleanup is not None:
+        try:
+            cleanup()
+        except TransportError as exc:
+            reporter.event("durable_cleanup_deferred", run_id=run_id, message=str(exc))
+    reporter.event("stale_run_abandoned", **found)
+    return found
+
+
+def _ask_durable_target(
+    fence: dict[str, Any], config, *, overdue: bool,  # noqa: ANN001
+) -> tuple[bool, str, Callable[[], object] | None]:
+    """Whether an expired durable run may be abandoned, why, and the target cleanup to
+    try once it is.
+
+    The target is asked with the status call `resume` uses. A job it reports running
+    stays. One it reports ended or failed, or whose durable state it no longer holds
+    for this run, is abandoned, and so is one whose target is no longer configured or
+    is disabled. A target that cannot be asked keeps the run until ``overdue``.
+    """
+    run_id, target = str(fence["run_id"]), str(fence["target"])
+    device = config.devices.get(target)
+    if device is None or not device.enabled:
+        state = "no longer configured" if device is None else "disabled"
+        return True, f"its target {target} is {state}", None
+    try:
+        record = read_json(_durable_record_path(run_dir(run_id)))
+        if not isinstance(record, dict):
+            raise ValueError("the saved durable record is malformed")
+        token = _durable_record_token(record)
+        transport = make_transport(device)
+        status = transport.durable_status(run_id, token)
+        _validate_durable_identity(status, record)
+    except DurableStateError as exc:
+        return True, f"{target} holds no valid durable state for it ({exc})", None
+    except (TransportError, OSError, ValueError, KeyError) as exc:
+        return overdue, f"{target} could not be asked about it ({exc})", None
+    state = status.get("state")
+    if state in {"complete", "failed"}:
+        return True, f"{target} reports the durable job {state}", partial(
+            transport.durable_cleanup, run_id, token
+        )
+    return False, f"{target} reports the durable job {state}", None
+
+
+def _abandon_expired_fences(
+    reporter: Reporter,
+    config=None,  # noqa: ANN001
+    *,
+    probe: bool,
+    dry_run: bool = False,
+    now: datetime | None = None,
+) -> list[dict[str, object]]:
+    """``_abandon_if_expired`` for every fence on this controller; bad bytes raise."""
+    config = config or load_config()
+    abandoned = []
+    for fence, per_run in unknown_completion_fences():
+        found = _abandon_if_expired(
+            fence, per_run=per_run, reporter=reporter, config=config, probe=probe,
+            dry_run=dry_run, now=now,
+        )
+        if found is not None:
+            abandoned.append(found)
+    return abandoned
+
+
+def _abandoned_run(run_id: str) -> dict[str, object] | None:
+    """How remrun abandoned this run, from its summary, once no fence names it."""
+    try:
+        summary = read_json(run_dir(run_id) / "summary.json")
+    except (OSError, ValueError):
+        return None
+    if not isinstance(summary, dict) or summary.get("run_id") != run_id:
+        return None
+    resolution = summary.get("unknown_resolution")
+    if summary.get("completion_state") != "abandoned" or not (
+        isinstance(resolution, dict) and resolution.get("action") == "abandoned"
+    ):
+        return None
+    project_id = summary.get("project_id")
+    plan_doc = summary.get("plan")
+    project = plan_doc.get("project") if isinstance(plan_doc, dict) else None
+    if not isinstance(project_id, str) and isinstance(project, dict):
+        project_id = project.get("project_id")
+    if not isinstance(project_id, str) or not project_id:
+        return None
+    if (read_unknown_completion_hazard(project_id) or {}).get("run_id") == run_id or (
+        read_unknown_completion_hazard(project_id, run_id=run_id) is not None
+    ):
+        return None
+    return resolution
+
+
+def _report_abandoned(run_id: str, resolution: dict[str, object], reporter: Reporter) -> int:
+    reporter.event(
+        "run_abandoned", run_id=run_id, abandoned_at=resolution.get("resolved_at"),
+        reason=resolution.get("reason"),
+        note="remrun abandoned this run after its completion stayed unknown; nothing is "
+             "left to resume, resolve or deliver, and its outputs, if any, stay on the target",
+    )
+    return EXIT_OK
 
 
 def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
@@ -2453,7 +2655,10 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
                                reason="tracked file differs from HEAD")
             reporter.event("source_refused", message=str(exc), paths=len(exc.paths))
             return EXIT_CONFLICT
-        leased = lease_conflicts(plan.project.project_id, plan.outputs)
+        leased = lease_conflicts(
+            plan.project.project_id, plan.outputs,
+            partial(_abandon_if_expired, per_run=True, reporter=reporter, config=config),
+        )
         if plan.bootstrap is not None and plan.bootstrap.status == "bootstrap-needed":
             # Whether or not setup runs, the tree must hold the bytes readiness is
             # keyed to.
@@ -2736,6 +2941,11 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
                     scope=plan.write_scope,
                     run_id=run_id,
                     report=reporter.event,
+                    # Under the lock table's guard: never ask a target.
+                    abandon_expired=partial(
+                        _abandon_if_expired, per_run=False, reporter=reporter,
+                        config=config, probe=False,
+                    ),
                 ).acquire(wait_seconds=getattr(args, "wait_lock", 0.0))
             except LockError as exc:
                 if reservation is not None:
@@ -2845,6 +3055,11 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
                 transport.release_memory_guard(current_reservation, reserved_only=True)
             # Prune even when a run errors out early (preflight/exec/pullback may already have
             # written backups), so repeated failures can't grow the state unbounded.
+            try:
+                # Only what needs no target: this run must never wait on another's.
+                _abandon_expired_fences(reporter, config, probe=False)
+            except Exception:  # noqa: BLE001
+                pass
             try:
                 # Keep every receipt from this command alive until candidate selection ends.
                 prune_state(policy, exempt_run_ids=attempted_run_ids)
@@ -3194,6 +3409,7 @@ def _run_locked(
             fence["run_id"]
             for fence in per_run_completion_fences(plan.project.project_id)
             if fence["target"] == plan.target.name and "outputs" not in fence
+            and not _abandon_if_expired(fence, per_run=True, reporter=reporter)
         ]
         if busy:
             _refuse_candidate(
@@ -4811,16 +5027,19 @@ def _durable_run_lock(
     ``cancel`` that a controller is still waiting. Dead holders are reclaimed like any
     project lock.
     """
-    if plan.transfer_mode == "safe":
-        return ProjectLock(
-            plan.project.project_id, plan.target.name, scope=plan.write_scope,
-            run_id=run_id, adopt_dead_run=adopt_dead_run, report=reporter.event,
-        )
-    kind = "untransferred" if plan.transfer_mode == "none" else plan.transfer_mode
     return ProjectLock(
-        f"{plan.project.project_id} {kind} run {run_id}", plan.target.name,
+        _run_lock_key(plan.project.project_id, plan.transfer_mode, run_id), plan.target.name,
+        scope=plan.write_scope if plan.transfer_mode == "safe" else None,
         run_id=run_id, adopt_dead_run=adopt_dead_run, report=reporter.event,
     )
+
+
+def _run_lock_key(project_id: str, transfer_mode: str, run_id: str) -> str:
+    """Whose lock ``_durable_run_lock`` takes: the project's own for an ordinary run."""
+    if transfer_mode == "safe":
+        return project_id
+    kind = "untransferred" if transfer_mode == "none" else transfer_mode
+    return f"{project_id} {kind} run {run_id}"
 
 
 def _durable_record_token(record: dict[str, object]) -> str:
@@ -5956,6 +6175,9 @@ def _retry_commit_work_removal(
 
 
 def cmd_resume(args: argparse.Namespace, reporter: Reporter) -> int:
+    abandoned = _abandoned_run(args.run_id)
+    if abandoned is not None:
+        return _report_abandoned(args.run_id, abandoned, reporter)
     plan, record, rdir, summary_path, config = _load_resume_plan(args.run_id)
     # An untransferred or commit run is fenced by its own record and never held the
     # project lock.
@@ -6207,6 +6429,9 @@ def cmd_cancel(args: argparse.Namespace, reporter: Reporter) -> int:
     Anything that cannot be proved leaves completion unknown.
     """
     run_id = args.run_id
+    abandoned = _abandoned_run(run_id)
+    if abandoned is not None:
+        return _report_abandoned(run_id, abandoned, reporter)
     resume_args = argparse.Namespace(run_id=run_id, no_wait=False, json=args.json)
     plan, record, rdir, summary_path, config = _load_resume_plan(run_id)
     summary = read_json(summary_path)
@@ -6309,6 +6534,9 @@ def cmd_resolve_unknown(args: argparse.Namespace, reporter: Reporter) -> int:
     """
     if not args.confirmed_ended:  # argparse requires it; retain a direct-call guard.
         raise ValueError("--confirmed-ended is required")
+    abandoned = _abandoned_run(args.run_id)
+    if abandoned is not None:
+        return _report_abandoned(args.run_id, abandoned, reporter)
     summary_path = run_dir(args.run_id) / "summary.json"
     summary = read_json(summary_path)
     if not isinstance(summary, dict) or summary.get("run_id") != args.run_id:
@@ -6403,6 +6631,7 @@ def cmd_clean(args: argparse.Namespace, reporter: Reporter) -> int:
         return EXIT_OK if done else EXIT_INFRA
     if args.target is not None or args.forget_target is not None or args.include_unmarked:
         raise ValueError("--target, --forget-target and --include-unmarked apply only with --work")
+    abandoned = _abandon_expired_fences(reporter, config, probe=True, dry_run=args.dry_run)
     report = prune_state(
         policy,
         older_than_days=_parse_days(args.older_than),
@@ -6413,6 +6642,7 @@ def cmd_clean(args: argparse.Namespace, reporter: Reporter) -> int:
     if args.json:
         print(json.dumps({
             "dry_run": args.dry_run,
+            "runs_abandoned": abandoned,
             "runs_deleted": report.runs_deleted,
             "runs_trimmed": report.runs_trimmed,
             "freed_mb": freed_mb,
@@ -6420,7 +6650,8 @@ def cmd_clean(args: argparse.Namespace, reporter: Reporter) -> int:
         }, indent=2, sort_keys=True))
     else:
         prefix = "would remove" if args.dry_run else "removed"
-        reporter.event("clean", action=prefix, runs_deleted=report.runs_deleted,
+        reporter.event("clean", action=prefix, runs_abandoned=len(abandoned),
+                       runs_deleted=report.runs_deleted,
                        runs_trimmed=report.runs_trimmed, freed_mb=freed_mb)
     return EXIT_OK
 

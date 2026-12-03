@@ -136,9 +136,9 @@ target's state root, are keyed by the environment's resolved path, so two spelli
 one folder (through a symlink, say) never set it up at the same time. A failed setup may
 be retried. When the controller loses a commit run's setup reply, the run's private copy
 is kept and fenced like a command whose completion is unknown, until
-`remrun resolve-unknown`. Bootstrap still accepts arbitrary argv arrays: Remrun does not
-sandbox their filesystem writes, so a project should make its steps idempotent and
-avoid mutating declared lock inputs.
+`remrun resolve-unknown`, or until remrun abandons it. Bootstrap still accepts arbitrary
+argv arrays: Remrun does not sandbox their filesystem writes, so a project should make its
+steps idempotent and avoid mutating declared lock inputs.
 
 After upgrading remrun, a target sets up an environment once more where the earlier one
 does not match the new rules (for example when a step names `{project_root}`, or an

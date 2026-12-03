@@ -414,7 +414,8 @@ run's record), and is released only when remrun knows the command is not running
   output delivery. A failed delivery keeps the output lease until delivery or resolution.
 - a run whose completion is unknown (a lost connection, an interrupt during the command,
   or a memory guard that cannot confirm the process tree ended)
-  keeps its grant until `remrun resolve-unknown RUN --confirmed-ended` records the end;
+  keeps its grant until `remrun resolve-unknown RUN --confirmed-ended` records the end
+  or remrun abandons the run ([USAGE.md](USAGE.md#when-completion-is-unknown));
 - a `--durable` run that detaches (exit 4) keeps its grant until `remrun resume RUN` or
   `remrun cancel RUN` finalizes it.
 

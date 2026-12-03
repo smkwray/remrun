@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,7 @@ from remrun.transport import (
     TransportError,
 )
 from remrun.models import Device
+from remrun.output import Reporter
 from remrun.profile import command_key, load_profiles
 
 
@@ -1305,6 +1307,170 @@ def test_prune_keeps_summaries_pinned_by_per_run_fences(durable_env, monkeypatch
     assert main(["resolve-unknown", run_id, "--confirmed-ended"]) == EXIT_OK
     assert main(["clean", "--keep", "0"]) == EXIT_OK
     assert not (state / "runs" / run_id).exists()
+
+
+def _age_fence(fence: Path, days: float) -> None:
+    """Make ``fence`` look written ``days`` ago, as if its controller had died then."""
+    record = json.loads(fence.read_text(encoding="utf-8"))
+    record["created_at"] = (
+        datetime.now(timezone.utc) - timedelta(days=days)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fence.write_text(json.dumps(record), encoding="utf-8")
+
+
+def _detached_durable_run(durable_env, monkeypatch, *, days: float):
+    """A durable run on TEST whose controller lost it ``days`` ago; the target still has
+    the job (running) and is reachable again."""
+    state = durable_env["state"]
+    transports = _install_concurrent(monkeypatch)
+    code, run_id = _launch(state, ["run", "--durable", "TEST", "--", *LONG_JOB])
+    assert code == EXIT_INFRA and run_id is not None
+    (fence,) = _project_fences(state)
+    _age_fence(fence, days)
+    transports["TEST"].unreachable = False
+    return transports, run_id, fence
+
+
+def test_an_expired_durable_run_stays_while_its_target_reports_it_running(
+    durable_env, monkeypatch, capsys
+):
+    """A durable job can legitimately run for weeks: age alone never abandons it."""
+    transports, run_id, fence = _detached_durable_run(durable_env, monkeypatch, days=30)
+    capsys.readouterr()
+
+    assert main(["run", "OTHER", "--", *LONG_JOB]) == EXIT_INTERNAL
+
+    err = capsys.readouterr().err
+    assert "stale_run_kept" in err and "TEST reports the durable job running" in err
+    assert f"remrun resume {run_id}" in err
+    assert _project_fences(durable_env["state"]) == [fence]
+    assert transports["TEST"].cleanup_calls == 0
+    assert _summary(durable_env["state"], run_id)["completion_state"] == "detached"
+
+
+def test_an_expired_durable_run_its_target_reports_ended_is_abandoned(
+    durable_env, monkeypatch, capsys
+):
+    """The target says the job ended: the run is abandoned without delivering anything,
+    the target is asked to drop its record, the next run proceeds, and resume, cancel
+    and resolve-unknown then report the abandonment instead of failing."""
+    state = durable_env["state"]
+    transports, run_id, _fence = _detached_durable_run(durable_env, monkeypatch, days=8)
+    fake = transports["TEST"]
+    fake.finish(run_id, exit_code=3)
+    pullbacks = _counted_pullbacks(monkeypatch)
+    capsys.readouterr()
+
+    assert main(["run", "OTHER", "--", *LONG_JOB]) == EXIT_OK
+
+    err = capsys.readouterr().err
+    assert "stale_run_abandoned" in err and "TEST reports the durable job complete" in err
+    assert _project_fences(state) == []
+    assert fake.cleanup_calls == 1
+    assert pullbacks == [1]  # only the new run's own pullback
+    summary = _summary(state, run_id)
+    assert (summary["completion_state"], summary["terminal"]) == ("abandoned", True)
+    assert summary["unknown_resolution"]["action"] == "abandoned"
+    assert "exit_code" not in summary
+
+    assert main(["resume", run_id]) == EXIT_OK
+    assert main(["cancel", run_id]) == EXIT_OK
+    assert main(["resolve-unknown", run_id, "--confirmed-ended"]) == EXIT_OK
+    err = capsys.readouterr().err
+    assert err.count("remrun: run_abandoned") == 3
+    assert summary["unknown_resolution"]["resolved_at"] in err
+    assert fake.cleanup_calls == 1 and pullbacks == [1]
+
+
+@pytest.mark.parametrize(("days", "abandoned"), [(13.9, False), (14, True)])
+def test_an_expired_durable_run_whose_target_cannot_be_asked_waits_twice_as_long(
+    durable_env, monkeypatch, capsys, days, abandoned
+):
+    state = durable_env["state"]
+    transports, run_id, fence = _detached_durable_run(durable_env, monkeypatch, days=days)
+    transports["TEST"].unreachable = True
+    capsys.readouterr()
+
+    code = main(["run", "OTHER", "--", *LONG_JOB])
+
+    err = capsys.readouterr().err
+    assert "TEST could not be asked about it" in err
+    if abandoned:
+        assert code == EXIT_OK and "stale_run_abandoned" in err
+        assert _project_fences(state) == []
+        assert _summary(state, run_id)["completion_state"] == "abandoned"
+    else:
+        assert code == EXIT_INTERNAL and "stale_run_kept" in err
+        assert _project_fences(state) == [fence]
+    assert transports["TEST"].cleanup_calls == 0
+
+
+def test_unreachable_durable_fence_expires_exactly_at_twice_the_configured_age(
+    durable_env, monkeypatch
+):
+    transports, run_id, fence = _detached_durable_run(durable_env, monkeypatch, days=0)
+    transports["TEST"].unreachable = True
+    record = json.loads(fence.read_text(encoding="utf-8"))
+    created = datetime.strptime(record["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=timezone.utc
+    )
+
+    def abandon(after: timedelta):  # noqa: ANN202
+        return cli._abandon_if_expired(
+            record, per_run=False, reporter=Reporter(), now=created + after
+        )
+
+    assert abandon(timedelta(days=14) - timedelta(seconds=1)) is None
+    assert _project_fences(durable_env["state"]) == [fence]
+    assert abandon(timedelta(days=14))["run_id"] == run_id
+    assert _project_fences(durable_env["state"]) == []
+
+
+def test_automatic_prune_never_asks_a_target_but_clean_does(
+    durable_env, monkeypatch, capsys
+):
+    """The prune after a run abandons an expired run that needs no target, and leaves a
+    durable one alone rather than make that run wait on another device. `clean` asks."""
+    state = durable_env["state"]
+    _set_transfer_mode(durable_env, "none")
+    durable_env["remote_project"].mkdir()
+    transports = _install_concurrent(monkeypatch)
+    _, durable_run = _launch(state, ["run", "--durable", "TEST", "--", *LONG_JOB])
+    (durable_fence,) = (state / "hazards" / "project").glob("*/runs/*.json")
+    _age_fence(durable_fence, 30)
+    # An untransferred run on TEST that was not durable, lost as long ago.
+    plain = "20260101T000000Z-TEST-proj1-aaaaaa"
+    state_module.write_unknown_completion_hazard(
+        "proj1", "TEST", plain, per_run=True,
+        created_at=(datetime.now(timezone.utc) - timedelta(days=30)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"),
+    )
+    fake = transports["TEST"]
+    fake.unreachable = False
+    asked: list[str] = []
+    real_status = fake.durable_status
+
+    def counted_status(run_id, resume_token, *, include_logs=False):  # noqa: ANN001
+        asked.append(run_id)
+        return real_status(run_id, resume_token, include_logs=include_logs)
+
+    monkeypatch.setattr(fake, "durable_status", counted_status)
+    _set_transfer_mode(durable_env, "safe")
+    capsys.readouterr()
+
+    # Neither fence names OTHER, so only the prune that follows this run sees them.
+    assert main(["run", "OTHER", "--", *LONG_JOB]) == EXIT_OK
+
+    assert asked == []
+    assert _run_fences(state) == {durable_run}
+    assert f"stale_run_abandoned run_id={plain}" in capsys.readouterr().err
+
+    fake.finish(durable_run)
+    assert main(["clean"]) == EXIT_OK
+    assert asked == [durable_run]
+    assert _run_fences(state) == set()
+    assert fake.cleanup_calls == 1
+    assert _summary(state, durable_run)["completion_state"] == "abandoned"
 
 
 def _helper_call(helper: Path, *args: str, input_bytes: bytes | None = None):

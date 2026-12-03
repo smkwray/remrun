@@ -430,6 +430,12 @@ def load_retention(config: RemrunConfig):
         except (TypeError, ValueError):
             return int(default_mb * 1024 * 1024)
 
+    abandon_days = lg.get("abandon_unresolved_after_days", 7)
+    if isinstance(abandon_days, bool) or not isinstance(abandon_days, int) or abandon_days <= 0:
+        raise ValueError(
+            "defaults.toml [logging] abandon_unresolved_after_days must be a positive "
+            f"integer, got {abandon_days!r}"
+        )
     return RetentionPolicy(
         full_log_days=int(lg.get("full_log_retention_days", 3)),
         failed_log_days=int(lg.get("failed_log_retention_days", 7)),
@@ -438,6 +444,7 @@ def load_retention(config: RemrunConfig):
         backup_below_bytes=_mb("backup_below_mb", 50),
         backup_days=int(lg.get("backup_retention_days", 3)),
         max_backup_bytes=_mb("max_backup_mb", 1024),
+        abandon_unresolved_days=abandon_days,
     )
 
 

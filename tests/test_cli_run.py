@@ -11,16 +11,19 @@ import sys
 import threading
 import time
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
+import remrun.cli as cli_module
 from remrun import __version__
 from remrun.cli import (
     EXIT_CONFLICT, EXIT_GUARD, EXIT_INFRA, EXIT_INTERNAL, EXIT_OK, EXIT_TRANSFER,
     _best_remote_verdict,
     _workload_observation_from_run, main,
 )
+from remrun.output import Reporter
 from remrun.models import WorkloadSpec
 from remrun.profile import (
     LOCAL_DEVICE, WORKLOAD_PROFILES_KEY, command_key, device_profile, load_profiles,
@@ -29,7 +32,8 @@ from remrun.profile import (
 from remrun.resource_context import ReceiptValidation
 import remrun.state as state_module
 from remrun.state import (
-    ProjectLock, clear_unknown_completion_hazard, write_unknown_completion_hazard,
+    ProjectLock, clear_unknown_completion_hazard, read_unknown_completion_hazard,
+    unknown_completion_hazard_path, write_unknown_completion_hazard,
 )
 from remrun.transport import ExecResult, LocalSimTransport, TransportError
 
@@ -1050,6 +1054,192 @@ def test_run_wait_lock_refuses_hazard_without_live_owner_at_once(env, monkeypatc
     err = capsys.readouterr().err
     assert "unknown_completion_hazard" in err
     assert "lock_wait" not in err
+
+
+def _days_ago(days: float) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _stale_run(
+    env: dict, run_id: str, *, days: float, project_id: str = "proj1",
+    per_run: bool = False, summary: bool = True,
+) -> Path:
+    """A run whose completion stayed unknown, fenced ``days`` ago, as a controller that
+    died mid-command leaves it. Returns its summary's path."""
+    write_unknown_completion_hazard(
+        project_id, "LOCAL_SIM", run_id, per_run=per_run, created_at=_days_ago(days)
+    )
+    summary_path = env["state"] / "runs" / run_id / "summary.json"
+    if summary:
+        summary_path.parent.mkdir(parents=True)
+        summary_path.write_text(json.dumps({
+            "run_id": run_id, "project_id": project_id, "completion_state": "unknown",
+            "terminal": True, "error": "target result could not confirm command completion",
+        }), encoding="utf-8")
+    return summary_path
+
+
+# Run ids sort and age by their timestamp; these are long past every retention window.
+OLD_RUN = "20260101T000000Z-LOCAL_SIM-proj1-aaaaaa"
+OTHER_OLD_RUN = "20260101T000000Z-LOCAL_SIM-proj1-bbbbbb"
+
+
+def test_an_expired_unknown_completion_is_abandoned_and_the_next_run_proceeds(env, capsys):
+    """No one has to decide what to do with a run whose controller died long ago: once
+    its fence is older than [logging] abandon_unresolved_after_days, the next run of the
+    project abandons it, records why in its summary, and runs. Later, resolve-unknown
+    says what became of the run instead of failing on a fence that is gone."""
+    summary_path = _stale_run(env, OLD_RUN, days=7)
+
+    assert main(["run", "LOCAL_SIM", "--", "python", "-c", "open('ran.txt','w')"]) == EXIT_OK
+
+    assert (env["proj"] / "ran.txt").exists()
+    assert not unknown_completion_hazard_path("proj1").exists()
+    err = capsys.readouterr().err
+    assert "remrun: stale_run_abandoned" in err and OLD_RUN in err
+    assert "unknown_completion_hazard" not in err
+    # Retention ages an abandoned run from its abandonment, so its summary outlives the
+    # prune that follows the run although its run id is months old.
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert (summary["completion_state"], summary["terminal"]) == ("abandoned", True)
+    resolution = summary["unknown_resolution"]
+    assert resolution["action"] == "abandoned" and "not durable" in resolution["reason"]
+
+    assert main(["resolve-unknown", OLD_RUN, "--confirmed-ended"]) == EXIT_OK
+    err = capsys.readouterr().err
+    assert "remrun: run_abandoned" in err and resolution["resolved_at"] in err
+
+
+def test_an_unexpired_unknown_completion_still_blocks_and_says_when_it_expires(env, capsys):
+    summary_path = _stale_run(env, OLD_RUN, days=6.9)
+    fence = unknown_completion_hazard_path("proj1")
+    fence_bytes, summary_bytes = fence.read_bytes(), summary_path.read_bytes()
+
+    assert main(["run", "LOCAL_SIM", "--", "python", "-c", "open('ran.txt','w')"]) == EXIT_INTERNAL
+
+    assert not (env["remote_proj"] / "ran.txt").exists()
+    err = capsys.readouterr().err
+    assert "unknown_completion_hazard" in err and "stale_run" not in err
+    assert f"remrun resolve-unknown {OLD_RUN} --confirmed-ended" in err
+    assert "once the run has been unresolved for 7 days, remrun abandons it by itself" in err
+    assert (fence.read_bytes(), summary_path.read_bytes()) == (fence_bytes, summary_bytes)
+
+
+def test_a_fence_expires_exactly_at_the_configured_age(env):
+    """The configured age is the whole rule for a run that is not durable: a second
+    short of it the fence stands, at it the run is abandoned."""
+    defaults = env["remrun_root"] / "config" / "defaults.toml"
+    defaults.write_text(
+        defaults.read_text(encoding="utf-8")
+        + "\n[logging]\nabandon_unresolved_after_days = 3\n", encoding="utf-8",
+    )
+    write_unknown_completion_hazard(
+        "proj1", "LOCAL_SIM", OLD_RUN, created_at="2026-01-01T00:00:00Z"
+    )
+    fence = read_unknown_completion_hazard("proj1")
+    created = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    assert cli_module._abandon_if_expired(
+        fence, per_run=False, reporter=Reporter(),
+        now=created + timedelta(days=3) - timedelta(seconds=1),
+    ) is None
+    assert read_unknown_completion_hazard("proj1") == fence
+
+    found = cli_module._abandon_if_expired(
+        fence, per_run=False, reporter=Reporter(), now=created + timedelta(days=3)
+    )
+    assert found is not None and found["summary"] == "missing"
+    assert read_unknown_completion_hazard("proj1") is None
+
+
+def test_an_expired_untransferred_fence_no_longer_refuses_an_ordinary_run(env, capsys):
+    """An untransferred run's fence refuses an ordinary run on its target. Once that
+    fence has expired, the ordinary run abandons it and proceeds."""
+    summary_path = _stale_run(env, OLD_RUN, days=8, per_run=True)
+
+    assert main(["run", "LOCAL_SIM", "--", "python", "-c", "open('ran.txt','w')"]) == EXIT_OK
+
+    assert (env["proj"] / "ran.txt").exists()
+    assert "target-busy-untransferred" not in capsys.readouterr().err
+    assert read_unknown_completion_hazard("proj1", run_id=OLD_RUN) is None
+    assert json.loads(summary_path.read_text())["completion_state"] == "abandoned"
+
+
+def test_wait_lock_abandons_an_expired_fence_its_dead_holder_left(env, monkeypatch, capsys):
+    """A run waits on a live holder whose own fence has expired; the holder then dies.
+    The lock's reclaim abandons the fence instead of refusing, without asking a target."""
+    holder = _foreign_lock(4242)
+    write_unknown_completion_hazard(
+        "proj1", "LOCAL_SIM", "run-holder", created_at=_days_ago(8)
+    )
+    alive = {4242: True}
+    real = state_module.pid_liveness
+    monkeypatch.setattr(state_module, "pid_liveness", lambda p: alive.get(p, real(p)))
+    finisher = threading.Timer(0.3, alive.update, args=({4242: False},))
+    finisher.start()
+    try:
+        code = main([
+            "run", "LOCAL_SIM", "--wait-lock", "30", "--",
+            "python", "-c", "open('ran.txt','w')",
+        ])
+    finally:
+        finisher.join()
+
+    assert code == EXIT_OK
+    assert (env["proj"] / "ran.txt").exists()
+    err = capsys.readouterr().err
+    # While its holder ran, the expired fence was kept: that run was still going.
+    assert "stale_run_kept" in err and "still holds its lock" in err
+    assert "stale_run_abandoned run_id=run-holder" in err
+    assert "stale_lock_reclaimed" in err
+    assert not holder.path.exists()
+    assert read_unknown_completion_hazard("proj1") is None
+
+
+def test_clean_abandons_expired_fences_and_dry_run_only_lists_them(env, capsys):
+    stale = _stale_run(env, OLD_RUN, days=30, per_run=True)
+    _stale_run(env, "run-without-summary", days=30, project_id="proj2", summary=False)
+    _stale_run(env, OTHER_OLD_RUN, days=1, per_run=True)
+    fences = sorted((env["state"] / "hazards").rglob("*.json"))
+    assert len(fences) == 3
+    before = {path: path.read_bytes() for path in fences}
+    stale_bytes = stale.read_bytes()
+
+    assert main(["clean", "--dry-run", "--json"]) == EXIT_OK
+    listed = json.loads(capsys.readouterr().out)["runs_abandoned"]
+    assert sorted(item["run_id"] for item in listed) == [OLD_RUN, "run-without-summary"]
+    assert {item["run_id"]: item.get("summary") for item in listed}["run-without-summary"] \
+        == "missing"
+    assert {path: path.read_bytes() for path in fences} == before
+    assert stale.read_bytes() == stale_bytes
+
+    assert main(["clean", "--json"]) == EXIT_OK
+    out = capsys.readouterr()
+    done = json.loads(out.out)["runs_abandoned"]
+    assert sorted(item["run_id"] for item in done) == [OLD_RUN, "run-without-summary"]
+    assert out.err.count('"event": "stale_run_abandoned"') == 2
+    remaining = [json.loads(path.read_text())["run_id"]
+                 for path in (env["state"] / "hazards").rglob("*.json")]
+    assert remaining == [OTHER_OLD_RUN]
+    assert json.loads(stale.read_text())["completion_state"] == "abandoned"
+
+
+def test_a_malformed_expired_fence_is_never_abandoned(env, capsys):
+    fence = unknown_completion_hazard_path("proj1")
+    fence.parent.mkdir(parents=True)
+    bad = json.dumps({
+        "version": 1, "project_id": "proj1", "target": "LOCAL_SIM", "run_id": OLD_RUN,
+        "created_at": _days_ago(30), "completion_state": "maybe",
+    })
+    fence.write_text(bad, encoding="utf-8")
+
+    assert main(["run", "LOCAL_SIM", "--", "python", "-c", "open('ran.txt','w')"]) == EXIT_INTERNAL
+    assert main(["clean"]) == EXIT_INTERNAL
+
+    assert not (env["remote_proj"] / "ran.txt").exists()
+    err = capsys.readouterr().err
+    assert "hazard is malformed" in err and "stale_run" not in err
+    assert fence.read_text(encoding="utf-8") == bad
 
 
 def test_run_wait_lock_gives_up_after_timeout(env, monkeypatch, capsys):
