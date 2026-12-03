@@ -20,6 +20,8 @@ remrun/bin/remrun --version
 
 No install step is needed: the launchers in `bin/` (`remrun` for macOS and Linux, `remrun.cmd` or `remrun.ps1` for Windows) run remrun from the checkout. Put `bin/` on your `PATH`, or run `python -m pip install -e .` in the checkout to get a `remrun` command.
 
+To upgrade, update every controller's checkout to the same version before starting new runs, and let running ones finish first. An older remrun cannot read the run state a newer one writes, and while a checkout is only partly updated (for example while a file-sync tool delivers it) remrun refuses with a "checkout is mid-update" error rather than mixing versions; retry once the whole checkout has arrived.
+
 ## Configure
 
 Settings live in the checkout's `config/` folder. Copy `config/devices.example.toml` to `config/devices.toml` and describe your machines:
