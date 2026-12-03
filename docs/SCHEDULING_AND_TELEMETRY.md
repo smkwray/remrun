@@ -8,7 +8,9 @@
 > records whole-tree CPU and concurrent process-tree peak RAM on both backends.
 > Timing/CPU profiles use an EWMA; memory admission uses the observed RSS high-water
 > mark plus its guard margin. Profiles drive RAM-headroom placement and a skip-probe
-> shortcut for trivial jobs.
+> shortcut for trivial jobs. `--auto` placement judges every candidate on the largest peak
+> the command reached on any device; once the target is fixed, admission uses the peak of
+> completed runs on that target, or that largest peak when it has none.
 > `bench` is implemented. GPU-memory-aware scheduling and project data-policy
 > hints remain incomplete; the design notes below include future extensions.
 

@@ -24,6 +24,7 @@ from remrun.cli import (
 from remrun.models import WorkloadSpec
 from remrun.profile import (
     LOCAL_DEVICE, WORKLOAD_PROFILES_KEY, command_key, device_profile, load_profiles,
+    update_profile,
 )
 from remrun.resource_context import ReceiptValidation
 import remrun.state as state_module
@@ -2212,6 +2213,79 @@ def test_run_records_why_its_device_was_chosen_and_its_label(env, capsys, monkey
     assert summary["plan"]["label"] == "regen 2019"
 
 
+def _idle_sims_with_ram(env, monkeypatch, ram_gb: dict[str, int]) -> None:
+    """Idle local-sim candidates in the given preference order, each declaring its RAM."""
+    from remrun import transport as transport_mod
+
+    names = list(ram_gb)
+    devices = env["remrun_root"] / "config" / "devices.toml"
+    devices.write_text(
+        devices.read_text(encoding="utf-8")
+        + "\n[scheduler]\n"
+        + f'primary = "{names[0]}"\n'
+        + f"fallback = {json.dumps(names[1:])}\n"
+        + "".join(
+            f"\n[devices.{name}]\n"
+            + 'kind = "local-sim"\n'
+            + 'os = "posix"\n'
+            + f'project_root = "{posix(env["proj"].parent.parent / ("remote-" + name))}"\n'
+            + f'state_root = "{posix(env["state"])}"\n'
+            + "perf_cores = 8\n"
+            + f"ram_gb = {gb}\n"
+            for name, gb in ram_gb.items()
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(transport_mod.LocalSimTransport, "sample_load",
+                        lambda self: 0.0, raising=False)
+
+
+def test_auto_places_on_the_largest_learned_peak_not_a_small_hosts_own(
+    env, capsys, monkeypatch
+):
+    """One command key covers 3.7 GB batches (seen on the small host) and 29 GB batches
+    (seen on the big one). Placement cannot tell which batch it is placing, so the
+    small host's own history must not pull the job off the big host."""
+    _idle_sims_with_ram(env, monkeypatch, {"SIM_SMALL": 16, "SIM_BIG": 64})
+    key = command_key(["python", "-c", "print('p')"])
+    update_profile(env["state"], "proj1", key, "SIM_SMALL", peak_rss_mb=3700, now="t1")
+    update_profile(env["state"], "proj1", key, "SIM_BIG", peak_rss_mb=29000, now="t2")
+
+    payload = _probe_plan(capsys)
+
+    assert payload["target"]["name"] == "SIM_BIG"
+    entry = {e["name"]: e for e in payload["candidates_probed"]}
+    assert entry["SIM_SMALL"]["reachable"] is None
+    assert entry["SIM_SMALL"]["detail"] == "predicted ~29000.0MB > 80% of 16.0GB"
+
+
+def test_auto_keeps_a_reachable_host_above_the_ram_cutoff_when_the_fit_is_offline(
+    env, monkeypatch
+):
+    """The RAM cutoff is advisory: with the only host that fits offline, the run must
+    still go to the reachable host rather than report no target."""
+    from remrun import transport as transport_mod
+    from remrun.transport import ProbeResult
+
+    _idle_sims_with_ram(env, monkeypatch, {"SIM_SMALL": 16, "SIM_MID": 32})
+    argv = ["python", "-c", "open('ran.txt','w').write('ok')"]
+    key = command_key(argv)
+    update_profile(env["state"], "proj1", key, "SIM_SMALL", peak_rss_mb=3700, now="t1")
+    update_profile(env["state"], "proj1", key, "SIM_MID", peak_rss_mb=29000, now="t2")
+    real_probe = transport_mod.LocalSimTransport.probe
+    monkeypatch.setattr(
+        transport_mod.LocalSimTransport, "probe",
+        lambda self: ProbeResult(False, None, "offline")
+        if self.device.name == "SIM_SMALL" else real_probe(self),
+    )
+
+    assert main(["run", "--auto", "--", *argv]) == EXIT_OK
+
+    summary = json.loads(next((env["state"] / "runs").glob("*/summary.json")).read_text())
+    assert summary["target"] == "SIM_MID"
+    assert (env["proj"] / "ran.txt").read_text() == "ok"
+
+
 def test_plan_probe_reports_unknown_load_as_null_not_zero(env, capsys, monkeypatch):
     # A backend that cannot measure must yield null. Zero would read as "totally idle"
     # and attract every routing decision to the device we know least about.
@@ -3166,6 +3240,100 @@ def test_run_memory_limit_overrides_learned_rss_for_placement_and_admission(
     assert placement_predictions == [{"dur_s": 12.5}]
     assert reserve_calls == [{"explicit_limit_mib": 64}]
     assert (env["proj"] / "explicit-won.txt").read_text() == "ok"
+
+
+@pytest.mark.parametrize("own_peak_mib, sized_on_mib", [(64, 64), (None, 4096)])
+def test_guarded_admission_sizes_on_the_targets_own_learned_peak(
+    env, own_peak_mib, sized_on_mib
+):
+    """A 4 GiB peak learned on another host must not size this target when it has its
+    own history for the key; without that history the largest peak is the floor."""
+    configure_memory_guard(env, max_command_mib=512)
+    argv = [sys.executable, "-c", "print('sized')"]
+    key = command_key(argv)
+    update_profile(env["state"], "proj1", key, "BIGBOX", peak_rss_mb=4096, now="t1")
+    if own_peak_mib is not None:
+        update_profile(env["state"], "proj1", key, "LOCAL_SIM", peak_rss_mb=own_peak_mib,
+                       now="t2")
+
+    assert main(["run", "LOCAL_SIM", "--", *argv]) == EXIT_OK
+
+    summary_path = next((env["state"] / "runs").glob("*/summary.json"))
+    admission = json.loads(summary_path.read_text(encoding="utf-8"))["memory_admission"]
+    assert admission["allowance_basis"] == "learned_profile_plus_25_percent"
+    assert admission["predicted_rss_bytes"] == sized_on_mib * 1024**2
+
+
+def test_post_bootstrap_readmission_keeps_the_targets_own_learned_peak(env, monkeypatch):
+    """Bootstrap spends the run's lease and the run is admitted again afterwards; that
+    second admission must size on the same per-target peak as the first."""
+    configure_managed_bootstrap(env)
+    configure_memory_guard(env, max_command_mib=512)
+    argv = ["python", "-c", "print('sized')"]
+    key = command_key(argv)
+    update_profile(env["state"], "proj1", key, "BIGBOX", peak_rss_mb=4096, now="t1")
+    update_profile(env["state"], "proj1", key, "LOCAL_SIM", peak_rss_mb=64, now="t2")
+    calls: list[dict[str, object]] = []
+    real_reserve = LocalSimTransport.reserve_memory_guard
+
+    def reserve(self, **kwargs):
+        calls.append(kwargs)
+        return real_reserve(self, **kwargs)
+
+    monkeypatch.setattr(LocalSimTransport, "reserve_memory_guard", reserve)
+
+    assert main(["run", "LOCAL_SIM", "--", *argv]) == EXIT_OK
+    assert calls == [{"predicted_rss_mb": 64.0}, {"predicted_rss_mb": 64.0}]
+
+
+def test_a_guard_stopped_run_raises_the_targets_estimate_as_a_lower_bound(env, monkeypatch):
+    """A run the guard stops for memory never completed, so its peak is only a lower
+    bound. Dropping it would leave the target sized on its old, smaller history."""
+    from remrun.memory_guard import MemoryAdmissionResult
+
+    configure_memory_guard(env, max_command_mib=512)
+    argv = [
+        sys.executable, "-c",
+        "import time; x=bytearray(160*1024*1024); "
+        "[x.__setitem__(i,1) for i in range(0,len(x),4096)]; time.sleep(2)",
+    ]
+    key = command_key(argv)
+    update_profile(env["state"], "proj1", key, "LOCAL_SIM", peak_rss_mb=8, exec_s=1, now="t1")
+
+    assert main(["run", "LOCAL_SIM", "--memory-limit-mib", "64", "--", *argv]) == EXIT_GUARD
+
+    row = load_profiles(env["state"])["proj1"][key]["LOCAL_SIM"]
+    assert row["n"] == 1 and row["rss_high_mb"] == 8.0 and row["exec_s"] == 1.0
+    assert row["rss_floor_mb"] >= 64
+    calls: list[dict[str, object]] = []
+
+    def reserve(self, **kwargs):
+        calls.append(kwargs)
+        return MemoryAdmissionResult.refused("insufficient_live_memory", "stop here")
+
+    monkeypatch.setattr(LocalSimTransport, "reserve_memory_guard", reserve)
+    assert main(["run", "LOCAL_SIM", "--", *argv]) == EXIT_GUARD
+    assert calls == [{"predicted_rss_mb": row["rss_floor_mb"]}]
+
+
+def test_a_sigkilled_run_is_kept_only_as_a_lower_bound(env):
+    """Exit 137 is how a kernel out-of-memory kill ends a command, even under a guard
+    that had not yet stepped in; its peak bounds the job from below and must not count
+    as a completed run's cost."""
+    configure_memory_guard(env, max_command_mib=512)
+    argv = [
+        sys.executable, "-c",
+        "import os,time; x=bytearray(48*1024*1024); "
+        "[x.__setitem__(i,1) for i in range(0,len(x),4096)]; time.sleep(1); "
+        "os.kill(os.getpid(), 9)",
+    ]
+    key = command_key(argv)
+
+    assert main(["run", "LOCAL_SIM", "--", *argv]) == 137
+
+    row = load_profiles(env["state"])["proj1"][key]["LOCAL_SIM"]
+    assert row["n"] == 0 and "rss_high_mb" not in row
+    assert row["rss_floor_mb"] >= 48
 
 
 def test_successful_explicit_no_telemetry_run_seeds_learned_rss(env):

@@ -37,6 +37,7 @@ _LEGACY_PROFILE_FIELDS = frozenset(
         "n",
         "rss_mb",
         "rss_high_mb",
+        "rss_floor_mb",
         "cpu_pct",
         "dur_s",
         "exec_s",
@@ -466,23 +467,29 @@ def device_profile(profiles: dict, project_id: str, key: str, device: str) -> di
     return _devmap(profiles, project_id, key).get(device)
 
 
-def predict_job(profiles: dict, project_id: str, key: str) -> dict | None:
-    """Device-agnostic estimate for scheduler pre-selection.
+def _complete_peak(row: dict):
+    """A row's RSS high-water mark from runs that completed; older rows without one
+    (or with a null one) fall back to their rolling ``rss_mb`` estimate."""
+    peak = row.get("rss_high_mb")
+    return row.get("rss_mb") if peak is None else peak
 
-    ``rss_mb`` = max observed RSS high-water mark (a job property, roughly
-    device-independent).  Older rows without ``rss_high_mb`` fall back to their
-    rolling ``rss_mb`` estimate. ``dur_s`` = min remote ``exec_s`` (best-case "is
-    this quick?" for trivial-skip; ``LOCAL`` excluded). Returns None when nothing
-    is known.
+
+def predict_job(profiles: dict, project_id: str, key: str) -> dict | None:
+    """Estimate for scheduler pre-selection and memory admission.
+
+    ``rss_mb`` = the max over every row of its completed-run peak and its
+    ``rss_floor_mb`` lower bound: what placement uses, before any target is fixed.
+    ``rss_by_device`` = for each remote device with a completed-run peak, that peak
+    raised to its own floor (see ``target_rss_mb``). ``dur_s`` = min remote
+    ``exec_s`` (best-case "is this quick?" for trivial-skip; ``LOCAL`` excluded).
+    Returns None when nothing is known.
     """
     devs = _devmap(profiles, project_id, key)
     if not devs:
         return None
-    rss_vals = [
-        e.get("rss_high_mb", e.get("rss_mb"))
-        for e in devs.values()
-        if e.get("rss_high_mb", e.get("rss_mb")) is not None
-    ]
+    complete = {d: _complete_peak(e) for d, e in devs.items()}
+    floor = {d: e.get("rss_floor_mb") for d, e in devs.items()}
+    rss_vals = [v for d in devs for v in (complete[d], floor[d]) if v is not None]
     remote = {d: e for d, e in devs.items() if d != LOCAL_DEVICE}
     exec_src = remote or devs
     exec_vals = [e["exec_s"] for e in exec_src.values() if e.get("exec_s") is not None]
@@ -490,7 +497,25 @@ def predict_job(profiles: dict, project_id: str, key: str) -> dict | None:
     dur = min(exec_vals) if exec_vals else None
     if rss is None and dur is None:
         return None
-    return {"rss_mb": rss, "dur_s": dur}
+    by_device = {
+        d: max(complete[d], floor[d] or 0)
+        for d in remote
+        if complete[d] is not None and complete[d] > 0
+    }
+    return {"rss_mb": rss, "dur_s": dur, "rss_by_device": by_device}
+
+
+def target_rss_mb(prediction: dict | None, device: str) -> float | None:
+    """The learned peak RSS to admit and size the guard on, once ``device`` is fixed.
+
+    The device's own completed-run peak (never below a run there that was stopped
+    for memory) when it has one for this key; otherwise the max over every device,
+    so a device without trustworthy history is never sized below what the job
+    reached elsewhere. Placement does not use this: it ranks on ``rss_mb``.
+    """
+    if not prediction:
+        return None
+    return prediction.get("rss_by_device", {}).get(device, prediction.get("rss_mb"))
 
 
 def recommend_offload(profiles: dict, project_id: str, key: str, *,
@@ -912,12 +937,14 @@ def update_workload_profile(
 def update_profile(state_root: Path, project_id: str, key: str, device: str, *,
                    peak_rss_mb=None, avg_cpu_pct=None, exec_s=None, trip_s=None,
                    now: str = "", alpha: float = DEFAULT_ALPHA,
-                   max_entries: int = DEFAULT_MAX_ENTRIES) -> None:
+                   max_entries: int = DEFAULT_MAX_ENTRIES,
+                   truncated: bool = False) -> None:
     """Fold one run's observed cost for (project, command-key, device) into the
     store (bounded). Typical cost/timing remains an EWMA; ``rss_high_mb`` is a
     monotone observed maximum for safety-sensitive admission. ``overhead_s`` is
-    derived as ``trip_s - exec_s`` when both are present. Best-effort; never
-    raises."""
+    derived as ``trip_s - exec_s`` when both are present. A ``truncated`` run (one
+    stopped for memory) only raises the ``rss_floor_mb`` lower bound: its peak is
+    not a completed run's cost. Best-effort; never raises."""
     if (
         any(
             not isinstance(value, str) or not value
@@ -956,21 +983,31 @@ def update_profile(state_root: Path, project_id: str, key: str, device: str, *,
     if previous is not None and not isinstance(previous, dict):
         return
     prev = previous or {}
-    overhead = None
-    if trip_s is not None and exec_s is not None:
-        overhead = max(0.0, round(float(trip_s) - float(exec_s), 3))
-    node[device] = {
-        "n": int(prev.get("n", 0)) + 1,
-        "rss_mb": _ewma(prev.get("rss_mb"), peak_rss_mb, alpha),
-        "rss_high_mb": _high_water(
-            prev.get("rss_high_mb", prev.get("rss_mb")), peak_rss_mb
-        ),
-        "cpu_pct": _ewma(prev.get("cpu_pct"), avg_cpu_pct, alpha),
-        "exec_s": _ewma(prev.get("exec_s"), exec_s, alpha),
-        "trip_s": _ewma(prev.get("trip_s"), trip_s, alpha),
-        "overhead_s": _ewma(prev.get("overhead_s"), overhead, alpha),
-        "updated": now,
-    }
+    if truncated:
+        if peak_rss_mb is None:
+            return
+        node[device] = {
+            **prev,
+            "n": int(prev.get("n", 0)),
+            "rss_floor_mb": _high_water(prev.get("rss_floor_mb"), peak_rss_mb),
+            "updated": now,
+        }
+    else:
+        overhead = None
+        if trip_s is not None and exec_s is not None:
+            overhead = max(0.0, round(float(trip_s) - float(exec_s), 3))
+        node[device] = {
+            "n": int(prev.get("n", 0)) + 1,
+            "rss_mb": _ewma(prev.get("rss_mb"), peak_rss_mb, alpha),
+            "rss_high_mb": _high_water(_complete_peak(prev), peak_rss_mb),
+            "cpu_pct": _ewma(prev.get("cpu_pct"), avg_cpu_pct, alpha),
+            "exec_s": _ewma(prev.get("exec_s"), exec_s, alpha),
+            "trip_s": _ewma(prev.get("trip_s"), trip_s, alpha),
+            "overhead_s": _ewma(prev.get("overhead_s"), overhead, alpha),
+            "updated": now,
+        }
+        if prev.get("rss_floor_mb") is not None:
+            node[device]["rss_floor_mb"] = prev["rss_floor_mb"]
     # Bound total device-rows; evict oldest by 'updated', pruning empty parents.
     flat = [(pid, k, d, e.get("updated", ""))
             for pid, ks in profiles.items()

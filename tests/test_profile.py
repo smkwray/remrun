@@ -7,7 +7,7 @@ from remrun.profile import (
     LOCAL_DEVICE, MAX_WORKLOAD_METADATA_BYTES, WORKLOAD_PROFILES_KEY,
     WorkloadObservation, command_key, device_profile,
     load_job_costs, load_profiles, load_profiles_checked, merge_job_costs,
-    predict_job, profile_project_id, recommend_offload, update_profile,
+    predict_job, profile_project_id, recommend_offload, target_rss_mb, update_profile,
     update_workload_profile,
     workload_profile,
 )
@@ -114,6 +114,100 @@ def test_predict_job_aggregates(tmp_path):
 
 def test_predict_job_missing():
     assert predict_job({}, "proj", "k") is None
+    assert target_rss_mb(None, "MACBOX") is None
+
+
+def test_a_small_host_is_judged_on_its_own_peak_not_a_big_hosts(tmp_path):
+    # One command key: 3.7 GB batches on the small host, 29 GB batches on the big
+    # one. Judging the small host on 29 GB would refuse every batch it can run.
+    update_profile(tmp_path, "proj", "k", "MACBOX", peak_rss_mb=3700, now="t1")
+    update_profile(tmp_path, "proj", "k", "WINBOX", peak_rss_mb=29000, now="t2")
+    pred = predict_job(load_profiles(tmp_path), "proj", "k")
+    assert target_rss_mb(pred, "MACBOX") == 3700.0
+    assert target_rss_mb(pred, "WINBOX") == 29000.0
+    assert pred["rss_mb"] == 29000.0          # no target chosen yet: the max
+
+
+def test_a_device_without_its_own_peak_falls_back_to_the_max(tmp_path):
+    # No history (or a row with timings but no RSS) is not evidence of a smaller
+    # job, so it must never yield a figure below what the job reached elsewhere.
+    update_profile(tmp_path, "proj", "k", "MACBOX", peak_rss_mb=3700, now="t1")
+    update_profile(tmp_path, "proj", "k", "WINBOX", peak_rss_mb=29000, now="t2")
+    update_profile(tmp_path, "proj", "k", "LINBOX", exec_s=5, trip_s=6, now="t3")
+    update_profile(tmp_path, "proj", "k", LOCAL_DEVICE, peak_rss_mb=31000, now="t4")
+    pred = predict_job(load_profiles(tmp_path), "proj", "k")
+    assert target_rss_mb(pred, "LINBOX") == 31000.0
+    assert target_rss_mb(pred, "NEWBOX") == 31000.0
+    assert target_rss_mb(pred, "MACBOX") == 3700.0
+
+
+def test_a_run_stopped_for_memory_is_only_a_lower_bound(tmp_path):
+    # A run stopped for memory never finished, so its peak understates the job. It may
+    # raise an estimate but never stand in for a completed run's history.
+    update_profile(tmp_path, "proj", "k", "MACBOX", peak_rss_mb=3700, exec_s=60, now="t1")
+    update_profile(tmp_path, "proj", "k", "WINBOX", peak_rss_mb=29000, now="t2")
+    update_profile(tmp_path, "proj", "k", "MACBOX", peak_rss_mb=12000, now="t3",
+                   truncated=True)
+    update_profile(tmp_path, "proj", "k", "MACBOX", peak_rss_mb=1000, now="t4",
+                   truncated=True)
+    update_profile(tmp_path, "proj", "k", "LINBOX", peak_rss_mb=8000, now="t5",
+                   truncated=True)
+    loaded = load_profiles_checked(tmp_path)
+    assert loaded.status == "valid"
+    mac = device_profile(loaded.profiles, "proj", "k", "MACBOX")
+    assert mac["n"] == 1 and mac["rss_high_mb"] == 3700.0 and mac["exec_s"] == 60.0
+    pred = predict_job(loaded.profiles, "proj", "k")
+    assert target_rss_mb(pred, "MACBOX") == 12000.0    # raised, and not lowered again
+    assert target_rss_mb(pred, "LINBOX") == 29000.0    # no completed run there
+    assert pred["dur_s"] == 60.0
+
+    update_profile(tmp_path, "proj", "k", "LINBOX", peak_rss_mb=40000, now="t6",
+                   truncated=True)
+    pred = predict_job(load_profiles(tmp_path), "proj", "k")
+    assert pred["rss_mb"] == 40000.0                   # a lower bound still raises the max
+    update_profile(tmp_path, "proj", "k", "MACBOX", peak_rss_mb=3000, now="t7")
+    pred = predict_job(load_profiles(tmp_path), "proj", "k")
+    assert target_rss_mb(pred, "MACBOX") == 12000.0    # a completed run keeps the floor
+
+
+def test_a_null_high_water_mark_does_not_hide_imported_rss(tmp_path):
+    # A timing-only local row stores rss_high_mb as null; the 29 GB another controller
+    # measured on that device must still count, not the small host's 3.7 GB.
+    update_profile(tmp_path, "proj", "k", "WINBOX", exec_s=900, trip_s=910, now="t1")
+    update_profile(tmp_path, "proj", "k", "MACBOX", peak_rss_mb=3700, now="t2")
+    assert device_profile(load_profiles(tmp_path), "proj", "k", "WINBOX")["rss_high_mb"] is None
+    merged = merge_job_costs(load_profiles(tmp_path), "proj",
+                             {"k": {"WINBOX": {"rss_mb": 29000.0, "n": 3}}})
+    pred = predict_job(merged, "proj", "k")
+    assert pred["rss_mb"] == 29000.0
+    assert target_rss_mb(pred, "WINBOX") == 29000.0
+    assert target_rss_mb(pred, "NEWBOX") == 29000.0
+
+
+def test_old_profile_rows_still_give_per_device_peaks(tmp_path):
+    # Bytes in the shape earlier releases wrote: per-device rows, one from before
+    # the high-water field existed, plus a pre-per-device flat row.
+    path = tmp_path / "profiles.json"
+    path.write_text(json.dumps({"proj": {
+        "k": {
+            "MACBOX": {"n": 2, "rss_mb": 3700.0, "exec_s": 60.0, "updated": "t1"},
+            "WINBOX": {"n": 4, "rss_mb": 20000.0, "rss_high_mb": 29000.0,
+                       "exec_s": 900.0, "updated": "t2"},
+        },
+        "flat": {"n": 3, "rss_mb": 500, "dur_s": 9, "updated": "old"},
+    }}), encoding="utf-8")
+    loaded = load_profiles_checked(tmp_path)
+    assert loaded.status == "valid"
+    pred = predict_job(loaded.profiles, "proj", "k")
+    assert target_rss_mb(pred, "MACBOX") == 3700.0
+    assert target_rss_mb(pred, "WINBOX") == 29000.0
+    assert target_rss_mb(pred, "NEWBOX") == 29000.0
+    assert predict_job(loaded.profiles, "proj", "flat") is None
+
+    update_profile(tmp_path, "proj", "k", "MACBOX", peak_rss_mb=3000, now="t3")
+    pred = predict_job(load_profiles(tmp_path), "proj", "k")
+    assert target_rss_mb(pred, "MACBOX") == 3700.0     # old peak kept as the high-water
+    assert target_rss_mb(pred, "WINBOX") == 29000.0    # other device untouched
 
 
 def test_none_observation_keeps_old(tmp_path):
@@ -582,7 +676,7 @@ def test_merge_gives_fresh_controller_the_project_costs(tmp_path):
     job_costs = {"k": {"MACBOX": {"rss_mb": 8000.0, "cpu_pct": 250.0, "exec_s": 40.0, "n": 3}}}
     merged = merge_job_costs({}, "proj", job_costs)
     pred = predict_job(merged, "proj", "k")
-    assert pred == {"rss_mb": 8000.0, "dur_s": 40.0}
+    assert pred == {"rss_mb": 8000.0, "dur_s": 40.0, "rss_by_device": {"MACBOX": 8000.0}}
 
 
 def test_merge_local_refinement_wins_over_project(tmp_path):

@@ -62,7 +62,7 @@ from .project import (
 from .profile import (
     LOCAL_DEVICE, WorkloadObservation, command_key, device_profile, load_job_costs,
     load_profiles, merge_job_costs, predict_job, profile_project_id,
-    recommend_offload, update_profile, update_workload_profile,
+    recommend_offload, target_rss_mb, update_profile, update_workload_profile,
 )
 from .protocol import (
     build_capabilities_document, build_error_document, format_capabilities_human,
@@ -1355,7 +1355,10 @@ def _resolve_targets(plan: RunPlan, target_name: str | None, sched: dict, report
     load_balance = bool(sched.get("load_balance", True))
     candidates = plan.candidates if prefer_reachable else plan.candidates[:1]
 
-    # Job-cost-aware adjustments (advisory; only when a learned profile exists).
+    # Job-cost-aware adjustments (advisory; only when a learned profile exists). Every
+    # candidate is judged on the largest peak any device reached: one command key
+    # groups different inputs, so a small host's own small batches say nothing about
+    # the batch being placed.
     pred_rss = (prediction or {}).get("rss_mb")
     if pred_rss:
         frac = float(sched.get("ram_headroom_pct", 80)) / 100.0
@@ -2414,9 +2417,7 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
         )
     placement_prediction = prediction
     if memory_limit_mib is not None and prediction is not None:
-        placement_prediction = {
-            key: value for key, value in prediction.items() if key != "rss_mb"
-        }
+        placement_prediction = {"dur_s": prediction.get("dur_s")}
     selection = _resolve_targets(
         plan, target_name, sched, reporter, placement_prediction,
         presence=load_presence(config),
@@ -2586,6 +2587,7 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
 
         reservation: MemoryReservation | None = None
         admission: MemoryAdmissionResult | None = None
+        predicted_rss_mb = target_rss_mb(prediction, plan.target.name)
         if memory_limit_mib is not None and getattr(transport, "memory_guard", None) is None:
             admission = MemoryAdmissionResult.refused(
                 "guard_not_configured",
@@ -2597,7 +2599,6 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
                     explicit_limit_mib=memory_limit_mib
                 )
             else:
-                predicted_rss_mb = prediction.get("rss_mb") if prediction else None
                 admission = transport.reserve_memory_guard(
                     predicted_rss_mb=predicted_rss_mb
                 )
@@ -2627,9 +2628,7 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
                             "project_id": profile_id,
                             "key": profile_key,
                             "predicted_rss_mb": (
-                                None
-                                if memory_limit_mib is not None
-                                else prediction.get("rss_mb") if prediction else None
+                                None if memory_limit_mib is not None else predicted_rss_mb
                             ),
                             "explicit_memory_limit_mib": memory_limit_mib,
                         },
@@ -2711,7 +2710,7 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
                                telemetry_default, attempt > 0, attempted_run_ids,
                                resource_policy, reservation, begin_dispatch,
                                memory_limit_mib=memory_limit_mib,
-                               predicted_rss_mb=(prediction.get("rss_mb") if prediction else None),
+                               predicted_rss_mb=predicted_rss_mb,
                                memory_reservation_ref=reservation_ref,
                                verify_digests=verify_digests, work=work, source=source)
         except _PreflightConflict as exc:
@@ -3927,6 +3926,10 @@ def _run_locked(
         _record_job_profile(
             plan, result.telemetry, guard_result, exec_s=profile_exec_s, trip_s=duration
         )
+    elif _stopped_for_memory(guard_result, result.exit_code):
+        _record_job_profile(
+            plan, result.telemetry, guard_result, exec_s=None, trip_s=None, truncated=True
+        )
 
     workload_profile_result: dict[str, str] | None = None
     if plan.workload is not None:
@@ -4516,6 +4519,21 @@ def _positive_number(value: object) -> bool:
     )
 
 
+_MEMORY_STOP_REASONS = frozenset({"command_memory_limit", "host_memory_reserve"})
+
+
+def _stopped_for_memory(guard_result: dict | None, exit_code: object) -> bool:
+    """Whether a run ended for memory, so its observed peak is only a lower bound:
+    the memory guard stopped it, or it was SIGKILLed (exit 137) as kernel
+    out-of-memory killers do."""
+    if guard_result is not None and guard_result.get("status") != "ok" and (
+        guard_result.get("reason") in _MEMORY_STOP_REASONS
+        or guard_result.get("trigger_reason") in _MEMORY_STOP_REASONS
+    ):
+        return True
+    return exit_code == 137
+
+
 def _record_job_profile(
     plan: RunPlan,
     telemetry: dict | None,
@@ -4523,11 +4541,13 @@ def _record_job_profile(
     *,
     exec_s: float | None,
     trip_s: float | None,
+    truncated: bool = False,
 ) -> None:
-    """Fold one admissible run's measured cost into the learned job profiles.
+    """Fold one run's measured cost into the learned job profiles.
 
-    Callers decide admissibility (successful command, attributable pullback).
-    Best-effort storage must never break a valid run.
+    Callers decide admissibility (successful command, attributable pullback), or
+    pass ``truncated`` for a run stopped for memory, whose peak is kept only as a
+    lower bound. Best-effort storage must never break a valid run.
     """
     try:
         tel = telemetry or {}
@@ -4535,7 +4555,8 @@ def _record_job_profile(
         if not _positive_number(peak_rss_mb):
             guard_peak = (
                 guard_result.get("peak_command_bytes")
-                if guard_result is not None and guard_result.get("status") == "ok"
+                if guard_result is not None
+                and (truncated or guard_result.get("status") == "ok")
                 else None
             )
             peak_rss_mb = (
@@ -4555,6 +4576,7 @@ def _record_job_profile(
             exec_s=exec_s,
             trip_s=trip_s,
             now=utc_now_iso(),
+            truncated=truncated,
         )
     except Exception:
         pass
@@ -5090,6 +5112,10 @@ def _finalize_durable_run(
     ):
         _record_job_profile(
             plan, result.telemetry, guard_result, exec_s=duration, trip_s=None
+        )
+    elif _stopped_for_memory(guard_result, command_exit_code):
+        _record_job_profile(
+            plan, result.telemetry, guard_result, exec_s=None, trip_s=None, truncated=True
         )
     reporter.event(
         "command_finished",

@@ -136,9 +136,14 @@ an invented profile or receive an artificial concurrency share. The granted allo
 neither a later concurrency veto nor an RSS kill ceiling. Runtime
 host-reserve enforcement remains active and fail-closed. An allowance-only command may
 therefore exceed its admission allowance while the host reserve remains healthy.
-With a positive learned profile, remrun first uses the observed process-tree
-RSS high-water mark plus 25% headroom, rounded upward to MiB, when that allowance
-is backed by current live headroom. If the estimate is larger than the
+With a positive learned profile, remrun first uses the target's learned
+process-tree RSS high-water mark plus 25% headroom, rounded upward to MiB, when
+that allowance is backed by current live headroom. The target's figure is the
+highest peak of the command's completed runs there. A run the memory guard stopped
+for memory, or one killed with SIGKILL (exit 137), only raises that figure: its peak
+is a lower bound. A target with no completed run of the command uses the largest
+figure recorded on any device, which is also what `--auto` placement judges every
+candidate on. If the estimate is larger than the
 currently backed amount, remrun clips the admission commitment to the exact
 live-backed allowance and records the learned estimate and clipping basis; it
 does not refuse the command merely because the estimate is large. Learned and
