@@ -1036,8 +1036,8 @@ def test_windows_observed_root_breaks_from_ssh_job_before_named_job_assignment(
 
 
 def _keeper_ready_reads(monkeypatch, tmp_path, token, failures, winerror):
-    """Count reads of the keeper's ready file; read n raises ``winerror`` with message
-    ``failures(n)``, as Windows reports it (errno EACCES), when that message is set."""
+    """Count reads of the keeper's ready file; read n raises EACCES with message
+    ``failures(n)`` when that is set, carrying ``winerror`` unless it is None."""
     import errno
 
     ready = observer._win_keeper_ready_path(tmp_path, token)
@@ -1050,7 +1050,8 @@ def _keeper_ready_reads(monkeypatch, tmp_path, token, failures, winerror):
             message = failures(len(reads))
             if message:
                 exc = PermissionError(errno.EACCES, message, str(self))
-                exc.winerror = winerror
+                if winerror is not None:  # open() itself reports errno alone
+                    exc.winerror = winerror
                 raise exc
         return real_read(self, *args, **kwargs)
 
@@ -1059,7 +1060,7 @@ def _keeper_ready_reads(monkeypatch, tmp_path, token, failures, winerror):
     return reads
 
 
-@pytest.mark.parametrize("winerror", [32, 33], ids=["sharing", "lock"])
+@pytest.mark.parametrize("winerror", [32, 33, None], ids=["sharing", "lock", "errno-only"])
 def test_windows_keeper_ready_file_held_by_the_keeper_is_not_yet_ready(
     tmp_path, monkeypatch, winerror
 ):
@@ -1096,15 +1097,16 @@ def test_windows_keeper_ready_acl_denial_surfaces_at_once(tmp_path, monkeypatch)
     assert time.monotonic() - started < observer._WIN_KEEPER_READY_TIMEOUT / 2
 
 
+@pytest.mark.parametrize("winerror", [32, None], ids=["sharing", "errno-only"])
 def test_windows_keeper_ready_file_that_stays_in_use_surfaces_at_the_deadline(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, winerror
 ):
     from types import SimpleNamespace
 
     token = "persistent-in-use-token"
     observer._write_keeper_ready(tmp_path, token, "job-name")
     reads = _keeper_ready_reads(
-        monkeypatch, tmp_path, token, lambda _n: "file in use", winerror=32
+        monkeypatch, tmp_path, token, lambda _n: "file in use", winerror=winerror
     )
     monkeypatch.setattr(observer, "_WIN_KEEPER_READY_TIMEOUT", 0.2)
 

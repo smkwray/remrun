@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
+import errno
 import json
 import ntpath
 import os
@@ -930,9 +931,15 @@ def _wait_for_keeper_ready(
             raw = ""
         except PermissionError as exc:
             # The keeper may still hold the file it is replacing (a sharing or lock
-            # violation): not ready yet, and raised below if it never clears. Any other
-            # denial, such as an ACL's, is raised at once.
-            if getattr(exc, "winerror", None) not in _WIN_FILE_IN_USE_ERRORS:
+            # violation): not ready yet, and raised below if it never clears. With a
+            # Windows code, any other denial (an ACL's) is raised at once; open() reports
+            # only errno, so a bare EACCES is retried until the deadline.
+            winerror = getattr(exc, "winerror", None)
+            in_use = (
+                winerror in _WIN_FILE_IN_USE_ERRORS if winerror is not None
+                else exc.errno == errno.EACCES
+            )
+            if not in_use:
                 raise
             denied, raw = exc, ""
         if raw:
