@@ -322,26 +322,63 @@ def test_bootstrap_sets_hooks_path_when_githooks_present(bootstrap_repos, tmp_pa
     assert git(local, "config", "core.hooksPath") == ".githooks"
 
 
-def test_bootstrap_keeps_a_user_wide_hooks_path_in_charge(bootstrap_repos, tmp_path, monkeypatch):
-    # A user-wide hook chain (one that may itself run the project's .githooks) must stay
-    # in effect: a repository-level core.hooksPath would silently bypass it.
+def _local_hooks_path(repo):
+    return subprocess.run(
+        ["git", "config", "--local", "--get", "core.hooksPath"], cwd=repo,
+        capture_output=True, text=True, check=False,
+    )
+
+
+@pytest.mark.parametrize("user_config", [
+    # Set directly, through an included file, and set to empty on purpose: each is a
+    # hooks path git resolves for every repository, which a repository-level setting
+    # would silently replace.
+    "[core]\n\thooksPath = /example/user-hooks\n",
+    "[include]\n\tpath = {included}\n",
+    "[core]\n\thooksPath =\n",
+], ids=["direct", "include", "empty"])
+def test_bootstrap_keeps_a_user_wide_hooks_path_in_charge(
+    bootstrap_repos, tmp_path, monkeypatch, user_config,
+):
     cfg, local, remote, _peer_head = bootstrap_repos
     (local / ".githooks").mkdir()
-    user_config = tmp_path / "user.gitconfig"
-    user_config.write_text("[core]\n\thooksPath = /example/user-hooks\n", encoding="utf-8")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(user_config))
+    included = tmp_path / "included.gitconfig"
+    included.write_text("[core]\n\thooksPath = /example/user-hooks\n", encoding="utf-8")
+    user = tmp_path / "user.gitconfig"
+    user.write_text(user_config.format(included=included.as_posix()), encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(user))
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(tmp_path / "no-system.gitconfig"))
 
     result = run_git_sync_result(cfg, device_name="LOCAL_SIM", direction="pull",
                                  reporter=Reporter())
     assert result.bootstrap is not None
     assert result.bootstrap.hooks_path_set is False
-    local_value = subprocess.run(
-        ["git", "config", "--local", "--get", "core.hooksPath"], cwd=local,
-        capture_output=True, text=True, check=False,
-    )
-    assert local_value.returncode == 1, local_value.stdout
-    assert git(local, "config", "core.hooksPath") == "/example/user-hooks"
+    assert _local_hooks_path(local).returncode == 1
+
+
+def test_bootstrap_writes_its_settings_into_the_repository_even_with_git_config_set(
+    bootstrap_repos, tmp_path, monkeypatch,
+):
+    # GIT_CONFIG sends a bare `git config` to another file: the repository's own
+    # settings must still land in it, and that file must not decide the hooks path.
+    cfg, local, remote, _peer_head = bootstrap_repos
+    (local / ".githooks").mkdir()
+    empty = tmp_path / "empty.gitconfig"
+    empty.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(empty))
+    elsewhere = tmp_path / "elsewhere.gitconfig"
+    elsewhere.write_text("[core]\n\thooksPath = /example/elsewhere\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG", str(elsewhere))
+
+    result = run_git_sync_result(cfg, device_name="LOCAL_SIM", direction="pull",
+                                 reporter=Reporter())
+    assert result.bootstrap is not None
+    assert result.bootstrap.hooks_path_set is True
+    assert elsewhere.read_text(encoding="utf-8") == "[core]\n\thooksPath = /example/elsewhere\n"
+    monkeypatch.delenv("GIT_CONFIG")
+    assert git(local, "config", "--local", "core.autocrlf") == "false"
+    assert _local_hooks_path(local).stdout.strip() == ".githooks"
 
 
 def test_bootstrap_dry_run_creates_no_repo(bootstrap_repos):

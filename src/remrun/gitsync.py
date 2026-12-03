@@ -1295,11 +1295,13 @@ def _bootstrap_from_peer(
     created_git_dir = not git_dir.exists()
     _local_git_ok(local_root, ["init", "-q"])
     try:
-        _local_git_ok(local_root, ["config", "core.autocrlf", "false"])
+        _local_git_ok(local_root, ["config", "--local", "core.autocrlf", "false"])
         if os.name == "nt":
             # Without longpaths, deep artifact paths >260 chars show up as
             # hundreds of phantom modifications on Windows.
-            _local_git_ok(local_root, ["config", "core.longpaths", "true"])
+            _local_git_ok(local_root, ["config", "--local", "core.longpaths", "true"])
+        # Asked before anything is fetched, so a config git cannot read fails here.
+        hooks_path_inherited = _hooks_path_configured(local_root)
 
         with tempfile.TemporaryDirectory(prefix="remrun-gitsync-boot-") as td:
             local_bundle = Path(td) / "peer.bundle"
@@ -1364,11 +1366,12 @@ def _bootstrap_from_peer(
                 EXIT_TRANSFER,
             )
 
-        # A hooks path set for the user or the system is a hook chain of its own; a
-        # repository-level one would replace it, so only an unset one is filled in.
+        # A hooks path git already resolves (user, system, an included file, the
+        # environment) is a hook chain of its own; a repository-level one would replace
+        # it, so only an unset one is filled in.
         hooks_path_set = False
-        if (local_root / ".githooks").is_dir() and not _inherited_hooks_path(local_root):
-            _local_git_ok(local_root, ["config", "core.hooksPath", ".githooks"])
+        if (local_root / ".githooks").is_dir() and not hooks_path_inherited:
+            _local_git_ok(local_root, ["config", "--local", "core.hooksPath", ".githooks"])
             hooks_path_set = True
 
         commits_fetched = int(_local_git_ok(
@@ -1448,22 +1451,24 @@ def _ensure_remote_git_repo(transport: BaseTransport, remote_root: str) -> None:
 def _local_git(
     repo: Path, args: list[str], env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
+    # GIT_CONFIG points a bare `git config` at one other file: this repository's
+    # settings would be written there and read back from there.
+    base = {key: value for key, value in os.environ.items() if key != "GIT_CONFIG"}
     return subprocess.run(["git", *args], cwd=str(repo), text=True, capture_output=True,
-                          check=False, env={**os.environ, **env} if env else None)
+                          check=False, env={**base, **(env or {})})
 
 
-def _inherited_hooks_path(repo: Path) -> bool:
-    """Whether the user's or the system's git config already sets ``core.hooksPath``."""
-    for scope in ("--global", "--system"):
-        res = _local_git(repo, ["config", scope, "--get", "core.hooksPath"])
-        if res.returncode == 0 and res.stdout.strip():
-            return True
-        if res.returncode not in (0, 1):
-            msg = (res.stderr or res.stdout).strip()
-            raise GitSyncError(
-                f"git config {scope} --get core.hooksPath failed: {msg}", EXIT_TRANSFER,
-            )
-    return False
+def _hooks_path_configured(repo: Path) -> bool:
+    """Whether git's effective config for ``repo`` sets ``core.hooksPath``, even empty.
+
+    The value is resolved the way a commit resolves it, includes and environment
+    settings among them.
+    """
+    res = _local_git(repo, ["config", "--get", "core.hooksPath"])
+    if res.returncode in (0, 1):
+        return res.returncode == 0
+    msg = (res.stderr or res.stdout).strip()
+    raise GitSyncError(f"git config --get core.hooksPath failed: {msg}", EXIT_TRANSFER)
 
 
 def _local_git_ok(repo: Path, args: list[str]) -> subprocess.CompletedProcess:
