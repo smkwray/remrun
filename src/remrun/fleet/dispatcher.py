@@ -481,9 +481,12 @@ def _mapped_remote_root(config: RemrunConfig, device_name: str, head: FleetTask)
     return device, tree + ("/" + sub if sub else "")
 
 
-def _remote_output_mtimes(config: RemrunConfig, device_name: str, head: FleetTask) -> dict[str, int]:
-    """``{relpath: mtime_ns}`` for files under the batch's mapped remote output root — best-effort,
-    empty on any failure / no mapped tree. Snapshotted BEFORE and AFTER the run so verification can
+def _remote_output_mtimes(
+    config: RemrunConfig, device_name: str, head: FleetTask,
+) -> dict[str, int] | None:
+    """``{relpath: mtime_ns}`` for files under the batch's mapped remote output root: empty
+    when no tree is mapped or the root does not exist yet, None when the snapshot failed (an
+    unreadable root is unknown, never empty). Snapshotted BEFORE and AFTER the run so verification can
     require the worker to have ADDED a new file OR rewritten one (newer mtime) — not merely leave a
     non-empty root (a stale file must not mask a worker that wrote elsewhere; and a re-run that
     overwrites a same-named file must still count). mtimes are the REMOTE's own (same clock for
@@ -496,7 +499,7 @@ def _remote_output_mtimes(config: RemrunConfig, device_name: str, head: FleetTas
         # SSH backends resolve a leading ~ from the home captured during probe(), so probe FIRST;
         # otherwise expand_remote leaves the literal config path and the manifest finds nothing.
         if not transport.probe().reachable:
-            return {}
+            return None
         mapping = sync.resolve_sync_paths(config, arg, device)
         remote_root = transport.remote_join(transport.expand_remote(mapping.remote_base),
                                              mapping.remote_sub)
@@ -504,13 +507,13 @@ def _remote_output_mtimes(config: RemrunConfig, device_name: str, head: FleetTas
             return {}
         manifest = transport.manifest(remote_root, list(global_excludes(config)), 0)
         return {p: int(e.mtime_ns or 0) for p, e in manifest.items()}
-    except Exception:  # noqa: BLE001 - a baseline snapshot must never block a run
-        return {}
+    except Exception:  # noqa: BLE001 - a snapshot must never block a run; it is unknown
+        return None
 
 
 def _verify_batch_output(config: RemrunConfig, device_name: str, head: FleetTask,
                          reporter: Reporter,
-                         pre_output: dict[str, int] | None = None) -> dict[str, Any]:
+                         pre_output: dict[str, int] | None) -> dict[str, Any]:
     """VERIFY (not fetch): confirm the worker produced NEW output under the mapped
     ``[sync_roots]`` tree on the runner, then let the user's sync tool deliver
     files to the controller and other devices.
@@ -522,10 +525,10 @@ def _verify_batch_output(config: RemrunConfig, device_name: str, head: FleetTask
 
     Returns ``{"status": ok|skip|final, "detail": ...}``:
       * ``ok``   — new output appeared under the mapped tree (or it's a cmd job); complete.
-      * ``skip`` — no ``[sync_roots]`` tree maps this output root (cmd custom root / local-sim).
+      * ``skip`` — no ``[sync_roots]`` tree maps this output root (cmd custom root / local-sim),
+        or a snapshot before or after the run failed, so nothing is certified as new.
       * ``final`` — the configured output contract proves a non-retryable mismatch.
     """
-    pre_output = pre_output or {}
     if head.prepared["kind"] == "command":
         return {"status": "skip", "detail": "raw commands have no output contract"}
     contract = head.resolved_spec["definition"]["output"]
@@ -539,6 +542,10 @@ def _verify_batch_output(config: RemrunConfig, device_name: str, head: FleetTask
         return {"status": status,
                 "detail": "no [sync_roots] tree maps the frozen output root"}
     post = _remote_output_mtimes(config, device_name, head)
+    if pre_output is None or post is None:
+        when = "before" if pre_output is None else "after"
+        return {"status": "skip",
+                "detail": f"output under {arg} not verified: the snapshot {when} the run failed"}
     produced = [path for path, mtime in post.items()
                 if mtime > pre_output.get(path, -1)]
     if not produced and contract["no_change"] == "final":

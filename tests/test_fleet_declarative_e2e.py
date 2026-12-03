@@ -62,6 +62,48 @@ def _config(
     )
 
 
+def test_output_is_not_certified_new_against_a_failed_baseline_snapshot(
+    tmp_path, monkeypatch,
+) -> None:
+    """A failed pre-run snapshot is unknown, not empty: once the probe recovers, a file
+    left by an earlier run would otherwise be certified as this run's new output."""
+    output_root = tmp_path / "outputs"
+    output_root.mkdir()
+    (output_root / "earlier.zout").write_text("from an earlier run", encoding="utf-8")
+    worker = tmp_path / "worker.py"
+    worker.write_text("raise SystemExit(0)\n", encoding="utf-8")
+    definition = _definition(worker, output_root)
+    definition["output"].update({
+        "verification": "mapped-tree-change-v1", "missing_mapping": "final",
+        "no_change": "final",
+    })
+    config = _config(tmp_path, definition, sync_roots={"outputs": {"default": str(output_root)}})
+    spec = resolve_task_spec("zotomatic", definition, devices=config.devices, repo_root=tmp_path)
+    source = tmp_path / "input.zot"
+    source.write_bytes(b"one")
+    head = as_fleet_task(prepare_task_job(spec, repo_root=tmp_path, inputs=[str(source)]), spec)
+    real_make_transport = dispatcher.make_transport
+    snapshots = 0
+
+    def baseline_probe_drops(device):  # noqa: ANN001
+        nonlocal snapshots
+        snapshots += 1
+        transport = real_make_transport(device)
+        if snapshots == 1:
+            transport.probe = lambda: ProbeResult(False, None, "connection dropped")
+        return transport
+
+    monkeypatch.setattr(dispatcher, "make_transport", baseline_probe_drops)
+    baseline = dispatcher._remote_output_mtimes(config, "LOCAL_SIM", head)
+    verify = dispatcher._verify_batch_output(
+        config, "LOCAL_SIM", head, Reporter(json_events=False), baseline,
+    )
+
+    assert verify["status"] == "skip" and "new_files" not in verify
+    assert "not verified" in verify["detail"]
+    assert baseline is None
+
+
 def test_novel_name_submits_claims_executes_closes_and_validates(
     tmp_path, monkeypatch,
 ) -> None:
