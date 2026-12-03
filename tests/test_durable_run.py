@@ -2392,3 +2392,33 @@ def test_restored_checkout_receives_the_outputs_captured_at_completion(
     assert not _project_fences(durable_env["state"])
     assert main(["resume", run_id]) == EXIT_OK
     assert fake.cleanup_calls == 1
+
+
+def test_logs_that_fail_to_journal_keep_the_target_record(durable_env, monkeypatch, capsys):
+    # Cleaning the target deletes its spool, the only other copy of the logs: a full
+    # disk while saving them must leave the target's record for a later resume.
+    import errno
+
+    project = durable_env["project"]
+    fake, run_id = _finished_detached_run(durable_env, monkeypatch)
+    real_open = Path.open
+
+    def disk_full(self, mode="r", *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        if self.name.startswith("stdout.log") and any(flag in mode for flag in "wax+"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", disk_full)
+    assert main(["resume", run_id]) == EXIT_INFRA
+    assert "journal_failed" in capsys.readouterr().err
+    assert fake.cleanup_calls == 0
+    summary = _summary(durable_env["state"], run_id)
+    assert summary["completion_state"] == "finalization_failed"
+    assert "durable_cleanup_complete" not in summary
+    assert _project_fences(durable_env["state"])
+    assert not (project / "result.txt").exists()
+    monkeypatch.setattr(Path, "open", real_open)
+    assert main(["resume", run_id]) == EXIT_OK
+    assert (durable_env["state"] / "runs" / run_id / "stdout.log").read_text() == fake.stdout
+    assert (project / "result.txt").read_text() == "remote result"
+    assert fake.cleanup_calls == 1

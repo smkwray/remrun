@@ -115,6 +115,7 @@ from .state import (
     write_baseline,
     write_json,
     write_manifest,
+    write_text_atomic,
     write_unknown_completion_hazard,
 )
 from .transport import (
@@ -5074,11 +5075,37 @@ def _finalize_durable_run(
         _release_admission(plan.admission, plan.project.project_id, [run_id], reporter,
                            target=plan.target.name)
 
-    for log_name, text in (("stdout.log", result.stdout), ("stderr.log", result.stderr)):
+    # Cleaning the target deletes its copy of the logs, so they must be durable here
+    # first. Otherwise the target keeps its record and a later `resume` retries.
+    try:
+        for log_name, text in (("stdout.log", result.stdout), ("stderr.log", result.stderr)):
+            write_text_atomic(rdir / log_name, cap_text(text, policy.max_log_bytes), durable=True)
+    except OSError as exc:
+        error = f"the run's logs could not be saved on this controller: {exc}"
+        guidance = (
+            f"the target keeps the logs and outputs; free space or fix access in {rdir} "
+            f"and run `remrun resume {run_id}`"
+        )
+        reporter.event("journal_failed", run_id=run_id, message=error, guidance=guidance)
         try:
-            (rdir / log_name).write_text(cap_text(text, policy.max_log_bytes), encoding="utf-8")
+            write_json(summary_path, {
+                "run_id": run_id,
+                "project_id": plan.project.project_id,
+                "target": plan.target.name,
+                "phase": "journal",
+                "completion_state": "finalization_failed",
+                "terminal": True,
+                "exit_code": EXIT_INFRA,
+                "command_exit_code": command_exit_code_checkpoint,
+                "error": error,
+                "guidance": guidance,
+                "durable": True,
+                **verify_fields,
+                "plan": record["plan"],
+            })
         except OSError:
-            pass
+            pass  # the command_complete checkpoint above keeps the run resumable
+        return EXIT_INFRA
     if result.stdout:
         sys.stdout.write(result.stdout)
         sys.stdout.flush()
@@ -5281,7 +5308,7 @@ def _finalize_durable_run(
         )
         reporter.event("output_lease_kept", run_id=run_id, guidance=checkpoint["guidance"])
     else:
-        write_json(summary_path, checkpoint)
+        write_json(summary_path, checkpoint, durable=True)
         if not clear_unknown_completion_hazard(
             plan.project.project_id, run_id, per_run=per_run
         ):
@@ -5290,7 +5317,8 @@ def _finalize_durable_run(
             )
     checkpoint["completion_state"] = "complete"
     checkpoint["terminal"] = True
-    write_json(summary_path, checkpoint)
+    # Durable before the target's record (and its copy of the logs) is cleaned below.
+    write_json(summary_path, checkpoint, durable=True)
     # Same admission rule as an ordinary run: only a successful command with a
     # positively attributable pullback (none for an untransferred run) is evidence of
     # a reusable job cost. The trip time is not comparable (the controller may have
@@ -5926,7 +5954,7 @@ def cmd_resume(args: argparse.Namespace, reporter: Reporter) -> int:
             )
         summary["completion_state"] = "complete"
         summary["terminal"] = True
-        write_json(summary_path, summary)
+        write_json(summary_path, summary, durable=True)
         reporter.event(
             "durable_finalization_recovered", run_id=args.run_id, exit_code=code
         )

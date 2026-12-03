@@ -95,11 +95,38 @@ def cap_text(text: str, max_bytes: int) -> str:
     return head + marker.decode("ascii") + tail
 
 
-def write_json(path: Path, payload: dict[str, Any]) -> None:
+def write_json(path: Path, payload: dict[str, Any], *, durable: bool = False) -> None:
+    write_text_atomic(path, json.dumps(payload, indent=2, sort_keys=True), durable=durable)
+
+
+def write_text_atomic(path: Path, text: str, *, durable: bool = False) -> None:
+    """Replace ``path`` with ``text`` through a sibling temp file.
+
+    ``durable`` also fsyncs the file and, on POSIX, its directory before returning, for
+    a journal that must survive a crash before something else is deleted. Any failure
+    (a full disk included) raises and leaves the previous contents in place.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-    tmp.replace(path)
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(text)
+            if durable:
+                handle.flush()
+                os.fsync(handle.fileno())
+        tmp.replace(path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    if durable and os.name != "nt":
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 def read_json(path: Path) -> dict[str, Any] | None:
