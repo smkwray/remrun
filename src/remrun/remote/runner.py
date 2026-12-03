@@ -4271,10 +4271,17 @@ def work_tree(request: dict) -> dict:
 # The target's --input cache: one file per content, ``<state_root>/work/inputs/<sha256>``.
 # A run's tree names the entries it used in ``<id>/input-digests``; the controller
 # streams a missing input to ``<id>/input.upload`` and the cache publishes it from there.
+# Every use, publication and removal of an entry holds that digest's lock, an exclusive
+# lock on ``inputs/.locks/<sha256>``: a use records its tree's name for the entry,
+# publishes, refreshes and copies it under the lock, and a prune takes the lock without
+# waiting, skips an entry whose lock is held and judges it again while holding it.
 INPUT_CACHE = "inputs"
 INPUT_STAGED = "input.upload"
 _INPUT_REFS = "input-digests"
+_INPUT_LOCKS = ".locks"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+# Windows refuses to replace or delete a file another process holds open.
+_REPLACE_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4, 0.8)
 
 
 def _at(directory, name):
@@ -4337,11 +4344,159 @@ def _open_plain(directory, name, flags):
     return fd
 
 
+def _recheck(root: str) -> None:
+    """By path (Windows), check the cache directory again just before a write in it: a
+    link swapped in after the first check would redirect the write. Through directory
+    handles there is nothing to check again."""
+    if not _PINNED and _tree_by_path(root, INPUT_CACHE) is None:
+        raise _Refused("the input cache vanished")
+
+
+def _lock_dir(cache):
+    """``inputs/.locks``, made if absent, as a handle or checked path."""
+    path, dir_fd = _at(cache, _INPUT_LOCKS)
+    try:
+        os.mkdir(path, dir_fd=dir_fd)
+    except FileExistsError:
+        pass
+    if isinstance(cache, int):
+        fd = _open_below(cache, _INPUT_LOCKS)
+        if fd is None:
+            raise _Refused("the input cache's lock directory vanished")
+        return fd
+    info = os.lstat(path)
+    if _linked(info) or not stat.S_ISDIR(info.st_mode):
+        raise _Refused(f"{path} is a link or not a directory")
+    return path
+
+
+def _try_lock(fd: int, wait: bool) -> bool:
+    """Lock the open lock file ``fd`` exclusively, waiting while ``wait``; ``False`` when
+    another process holds it and ``wait`` is false."""
+    if os.name == "nt":
+        import msvcrt
+        while True:
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return True
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, getattr(errno, "EDEADLOCK", errno.EDEADLK)}:
+                    raise
+                if not wait:
+                    return False
+                time.sleep(0.05)
+    import fcntl
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except BlockingIOError:
+        return False
+    return True
+
+
+def _digest_lock(locks, digest: str, *, wait: bool = True):
+    """Hold ``digest``'s lock: the open lock file, for ``_release``; ``None`` when another
+    process holds it and ``wait`` is false. A lock file a prune removed after it was
+    opened is never trusted: the lock is taken again on the one now at that name."""
+    raced = 0
+    while True:
+        try:
+            fd = _open_plain(locks, digest, os.O_RDWR | os.O_CREAT)
+        except FileNotFoundError:
+            # macOS can answer one of two processes creating the same file at once with
+            # ENOENT. By path the directory itself may be gone (or no longer reached).
+            raced += 1
+            if isinstance(locks, str) and not os.path.isdir(locks):
+                raise _Refused(f"{locks} vanished") from None
+            if raced > 50:
+                raise
+            time.sleep(0.01)
+            continue
+        try:
+            if not _try_lock(fd, wait):
+                os.close(fd)
+                return None
+            path, dir_fd = _at(locks, digest)
+            try:
+                current = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                current = None
+            if current is not None and os.path.samestat(current, os.fstat(fd)):
+                return fd
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+
+
+def _release(fd: int, locks, digest: str, *, remove: bool = False) -> None:
+    """Release a digest's lock; ``remove`` also deletes its lock file (its entry is gone).
+    POSIX deletes it while holding the lock, which ``_digest_lock`` detects; Windows only
+    once no process has it open."""
+    path, dir_fd = _at(locks, digest)
+    if remove and os.name != "nt":
+        try:
+            os.unlink(path, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+    if os.name == "nt":
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    os.close(fd)
+    if remove and os.name == "nt":
+        try:
+            os.unlink(path)
+        except OSError:
+            pass  # another process opened it meanwhile; it stays theirs
+
+
+def _evict(root: str, cache, digest: str, expect=None):
+    """Remove the entry ``digest`` (its lock held) without following it: a link goes
+    itself, a real directory never; with ``expect``, only while it is still that file.
+    ``None``, or why it stays (on Windows another process may hold it open)."""
+    path, dir_fd = _at(cache, digest)
+    try:
+        now = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+        if stat.S_ISDIR(now.st_mode) and not _linked(now):
+            return f"{digest} is a directory"
+        if expect is not None and not os.path.samestat(now, expect):
+            return f"{digest} was replaced as it was judged"
+        _recheck(root)
+        os.unlink(path, dir_fd=dir_fd)
+    except FileNotFoundError:
+        pass
+    except (OSError, _Refused) as exc:
+        return str(exc)
+    return None
+
+
+def _publish(root: str, run, cache, digest: str):
+    """Move the run's verified upload over the entry ``digest`` (its lock held), whatever
+    is there: the same bytes, a corrupt file or a link. ``None``, or why the entry could
+    not be replaced; then the upload stays in the run's directory."""
+    staged, staged_fd = _at(run, INPUT_STAGED)
+    entry, entry_fd = _at(cache, digest)
+    for delay in (*_REPLACE_RETRY_DELAYS, None):
+        try:
+            _recheck(root)
+            os.replace(staged, entry, src_dir_fd=staged_fd, dst_dir_fd=entry_fd)
+            return None
+        except _Refused as exc:
+            return str(exc)
+        except OSError as exc:
+            if not isinstance(exc, PermissionError) or delay is None:
+                return str(exc)
+            time.sleep(delay)
+
+
 def _use_input(request: dict) -> dict:
     """Copy cache entry ``sha256`` into the run's tree at ``path``: ``materialized``, or
-    ``missing`` or ``corrupt`` (then discarded) when the controller must send it. With
-    ``staged``, the run's just-sent ``input.upload`` is published as the entry first.
-    The run's directory must carry the request's owner marker."""
+    ``missing`` or ``corrupt`` (then removed) when the controller must send it. With
+    ``staged``, the run's just-sent ``input.upload`` replaces the entry first; when the
+    entry cannot be replaced, the run copies its upload instead. Either answer carries
+    ``stuck`` when a bad entry stays. The run's directory must carry the request's owner
+    marker."""
     root, work_id, owner = request["state_root"], request["work_id"], request.get("owner")
     digest, size, rel = request["sha256"], request["bytes"], request["path"]
     if not isinstance(work_id, str) or not _WORK_TREE_ID.fullmatch(work_id) \
@@ -4360,6 +4515,7 @@ def _use_input(request: dict) -> dict:
     if not inside or any(part in {"", ".", ".."} or "\\" in part for part in parts):
         return {"status": "refused", "reason": f"{rel!r} is not a path in the run's tree"}
     handles: list = []
+    lock = locks = None
     try:
         opened = _work_child(root, work_id)
         if opened is None:
@@ -4372,41 +4528,48 @@ def _use_input(request: dict) -> dict:
             raise _Refused("the input cache vanished as it was made")
         handles.extend(opened)
         cache = opened[1]
-        # Named in the run's directory before the entry is opened, so a prune that reads
-        # the names after this keeps the entry.
+        locks = _lock_dir(cache)
+        handles.append(locks)
+        lock = _digest_lock(locks, digest)
+        # Named in the run's directory under the lock, so a prune that judges the entry
+        # after this keeps it.
         with os.fdopen(_open_plain(run, _INPUT_REFS, os.O_WRONLY | os.O_CREAT | os.O_APPEND),
                        "a", encoding="ascii") as refs:
             refs.write(digest + "\n")
-        entry, entry_fd = _at(cache, digest)
+        done = {"status": "materialized", "bytes": size, "sha256": "sha256:" + digest}
         if request.get("staged"):
             staged, staged_fd = _at(run, INPUT_STAGED)
-            try:
-                # POSIX replaces an entry atomically; Windows refuses an existing one,
-                # which another run published, with these same bytes, first.
-                os.rename(staged, entry, src_dir_fd=staged_fd, dst_dir_fd=entry_fd)
-            except FileExistsError:
-                os.unlink(staged, dir_fd=staged_fd)
+            info = os.stat(staged, dir_fd=staged_fd, follow_symlinks=False)
+            if _linked(info) or not stat.S_ISREG(info.st_mode) or info.st_size != size:
+                raise _Refused(f"{INPUT_STAGED} is not a regular file of the sent size")
+            stuck = _publish(root, run, cache, digest)
+            if stuck is not None:
+                with os.fdopen(_open_plain(run, INPUT_STAGED, os.O_RDONLY), "rb") as source:
+                    if not _copy_hashed(source, dest, size, digest):
+                        raise _Refused(f"{INPUT_STAGED} changed after it was sent")
+                return {**done, "stuck": stuck}
         try:
             source = os.fdopen(_open_plain(cache, digest, os.O_RDONLY), "rb")
         except FileNotFoundError:
             return {"status": "missing"}
+        except _Refused:
+            # A link or other non-regular entry is never read; it goes, itself.
+            stuck = _evict(root, cache, digest)
+            return {"status": "corrupt", **({"stuck": stuck} if stuck else {})}
         with source:
             info = os.fstat(source.fileno())
-            # Last used: a prune judges an entry's age by it, again just before removing.
-            os.utime(source.fileno() if os.utime in os.supports_fd else entry)
+            # Last used: a prune judges an entry's age by it, under the lock.
+            os.utime(source.fileno() if os.utime in os.supports_fd else _at(cache, digest)[0])
             good = info.st_size == size and _copy_hashed(source, dest, size, digest)
         if not good:
-            try:
-                if os.path.samestat(os.stat(entry, dir_fd=entry_fd, follow_symlinks=False),
-                                    info):
-                    os.unlink(entry, dir_fd=entry_fd)
-            except FileNotFoundError:
-                pass
-            return {"status": "corrupt"}
-        return {"status": "materialized", "bytes": size, "sha256": "sha256:" + digest}
+            stuck = _evict(root, cache, digest, info)
+            return {"status": "corrupt", **({"stuck": stuck} if stuck else {})}
+        return done
     except _Refused as exc:
         return {"status": "refused", "reason": str(exc)}
     finally:
+        if lock is not None:
+            _release(lock, locks, digest)
         _close(*handles)
 
 
@@ -4463,10 +4626,11 @@ def _input_refs(work, removing) -> set:
 
 def _prune_inputs(request: dict) -> dict:
     """Remove (``prune``) or list (``size``) the cache entries that no tree under ``work``
-    names, ``keep`` does not list, and nothing used for ``max_age_seconds``. A listing
-    leaves out the names of the trees in ``removing``, which its caller would remove
-    first. Each entry is judged again just before it is removed; one that cannot be
-    removed is ``failed``."""
+    names, ``keep`` does not list, and nothing used for ``max_age_seconds``, and every
+    entry that is not a regular file (removed without following it). A listing leaves
+    out the names of the trees in ``removing``, which its caller would remove first. An
+    entry whose lock a run holds is kept (``in-use``); any other due one is judged again
+    under its lock just before it is removed. One that cannot be removed is ``failed``."""
     root, action = request["state_root"], request["action"]
     keep, removing = request.get("keep", []), request.get("removing", [])
     max_age = request.get("max_age_seconds")
@@ -4475,41 +4639,58 @@ def _prune_inputs(request: dict) -> dict:
         return {"status": "refused", "reason": "no retention, or no lists, to prune by"}
     answer = {"status": "pruned" if action == "prune" else "measured",
               "removed": [], "kept": [], "failed": []}
-    opened = None
+    handles: list = []
     try:
         opened = _work_child(root, INPUT_CACHE)
         if opened is None:
             return answer
+        handles.extend(opened)
         work, cache = opened
-        referenced = _input_refs(work, removing)
         cutoff = time.time() - max_age
+
+        def due(name: str, info, referenced: set) -> str | None:
+            """Why the entry stays, or ``None``."""
+            if _linked(info) or not stat.S_ISREG(info.st_mode):
+                return None
+            return ("in-use" if name in keep else "referenced" if name in referenced
+                    else "retention" if info.st_mtime > cutoff else None)
+
+        referenced = _input_refs(work, removing)
+
+        locks = _lock_dir(cache) if action == "prune" else None
+        handles.append(locks)
         for name, info in _entries(cache):
             if not _DIGEST.fullmatch(name):
                 continue
-            item = {"sha256": name, "bytes": info.st_size}
-            if _linked(info) or not stat.S_ISREG(info.st_mode):
-                answer["failed"].append({**item, "reason": "not a regular file"})
-                continue
-            reason = ("in-use" if name in keep else "referenced" if name in referenced
-                      else "retention" if info.st_mtime > cutoff else None)
+            plain = stat.S_ISREG(info.st_mode) and not _linked(info)
+            item = {"sha256": name, "bytes": info.st_size if plain else 0}
+            reason = due(name, info, referenced)
             if reason is None and action == "prune":
                 try:
-                    # By path, the directories are checked again just before (as for trees).
-                    if not _PINNED and _tree_by_path(root, INPUT_CACHE) is None:
-                        continue
-                    path, dir_fd = _at(cache, name)
-                    now = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
-                    if now.st_mtime > cutoff:
-                        reason = "retention"  # used, or published again, meanwhile
-                    elif _linked(now) or not stat.S_ISREG(now.st_mode):
-                        raise _Refused(f"{name} is a link or not a regular file")
-                    else:
-                        os.unlink(path, dir_fd=dir_fd)
-                except FileNotFoundError:
-                    continue
-                except (OSError, _Refused) as exc:
+                    lock = _digest_lock(locks, name, wait=False)
+                except _Refused as exc:
                     answer["failed"].append({**item, "reason": str(exc)})
                     continue
+                if lock is None:
+                    reason = "in-use"  # a run holds it right now
+                else:
+                    stuck, gone = None, False
+                    try:
+                        path, dir_fd = _at(cache, name)
+                        now = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+                        # A run may have used it before the lock: judged again.
+                        reason = due(name, now, _input_refs(work, removing))
+                        if reason is None:
+                            stuck = _evict(root, cache, name, now)
+                            gone = stuck is None
+                    except FileNotFoundError:
+                        gone = True
+                        continue
+                    finally:
+                        _release(lock, locks, name, remove=gone)
+                    if stuck is not None:
+                        answer["failed"].append({**item, "reason": stuck})
+                        continue
             if reason is None:
                 answer["removed"].append(item)
             else:
@@ -4518,8 +4699,7 @@ def _prune_inputs(request: dict) -> dict:
     except _Refused as exc:
         return {"status": "refused", "reason": str(exc)}
     finally:
-        if opened is not None:
-            _close(*opened)
+        _close(*handles)
 
 
 def input_cache(request: dict) -> dict:

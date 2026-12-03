@@ -122,7 +122,8 @@ def _launch(state: Path, argv: list[str]) -> tuple[int, str | None]:
 
 def _work_dirs(env: dict) -> set[str]:
     work = env["target_state"] / "work"
-    return {p.name for p in work.iterdir() if p.name != "git"} if work.exists() else set()
+    return {p.name for p in work.iterdir() if p.name not in {"git", "inputs"}} \
+        if work.exists() else set()
 
 
 def _registry(env: dict) -> dict[str, dict]:
@@ -1789,61 +1790,86 @@ def test_a_corrupted_cache_entry_is_discarded_and_the_input_sent_again(
     assert hashlib.sha256(entry.read_bytes()).hexdigest() == digest
 
 
+def _cache_entries(root: Path) -> list[str]:
+    return sorted(p.name for p in (root / "work" / "inputs").iterdir()
+                  if not p.name.startswith("."))
+
+
+def _mark_runs(runner, root: Path, *work_ids: str) -> None:
+    for index, work_id in enumerate(work_ids):
+        assert runner.work_tree({"action": "mark", "state_root": str(root),
+                                 "work_id": work_id, "owner": f"o{index}"}) \
+            == {"status": "marked"}
+
+
+def _use(runner, root: Path, work_id: str, owner: str, *, staged: bool = False) -> dict:
+    return runner.input_cache({
+        "action": "use", "state_root": str(root), "work_id": work_id, "owner": owner,
+        "sha256": hashlib.sha256(_SEED).hexdigest(), "bytes": len(_SEED),
+        "path": "data/seed.tar", "staged": staged,
+    })
+
+
+def _prune(runner, root: Path) -> dict:
+    return runner.input_cache({"action": "prune", "state_root": str(root),
+                               "max_age_seconds": 3600, "keep": [], "removing": []})
+
+
+def _unused_old_entry(runner, root: Path) -> Path:
+    """The seed, published by run ``0123456789`` long ago; no tree names it now."""
+    (root / "work" / "0123456789" / runner.INPUT_STAGED).write_bytes(_SEED)
+    assert _use(runner, root, "0123456789", "o0", staged=True)["status"] == "materialized"
+    (root / "work" / "0123456789" / "input-digests").unlink()
+    entry = root / "work" / "inputs" / hashlib.sha256(_SEED).hexdigest()
+    os.utime(entry, (946684800, 946684800))
+    return entry
+
+
 @pytest.mark.parametrize("platform", ["posix", "windows"])
 def test_two_runs_publishing_one_input_at_once_leave_one_valid_entry(
     tmp_path, monkeypatch, platform
 ):
-    """Two runs on one target that both missed the cache send the same input and publish
-    it at the same moment. Each upload is verified in its own run's directory and only
-    then renamed into the cache, so the entry is always one whole, verified file. On
-    POSIX the later rename replaces it atomically. The Windows case is simulated here:
-    the runner takes its by-path checks, and a rename onto an existing entry is refused,
-    as MoveFileEx does, so the later run discards its copy and uses the first."""
+    """Two runs on one target that both missed the cache send the same input and reach
+    the cache at the same moment. Each upload is verified in its own run's directory and
+    published under the digest's lock, so the entry is always one whole, verified file
+    and each run copies a whole one. The Windows case is simulated: the runner takes its
+    by-path checks."""
     from remrun.remote import runner
 
     if platform == "windows":
         monkeypatch.setattr(runner, "_PINNED", False)
     root = tmp_path / "st"
-    digest = hashlib.sha256(_SEED).hexdigest()
-    runs = {"0123456789": "o1", "abcdef0123": "o2"}
-    for work_id, owner in runs.items():
-        assert runner.work_tree({"action": "mark", "state_root": str(root),
-                                 "work_id": work_id, "owner": owner}) == {"status": "marked"}
+    runs = ("0123456789", "abcdef0123")
+    _mark_runs(runner, root, *runs)
+    for work_id in runs:
         (root / "work" / work_id / runner.INPUT_STAGED).write_bytes(_SEED)
-    together, atomic = threading.Barrier(len(runs)), threading.Lock()
-    real_rename = os.rename
+    together, real_lock = threading.Barrier(len(runs)), runner._digest_lock
 
-    def rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):  # noqa: ANN001
+    def lock_together(*args, **kwargs):  # noqa: ANN002, ANN003
         together.wait(timeout=30)
-        with atomic:
-            if platform == "windows" and os.path.lexists(dst):
-                raise FileExistsError(17, "Cannot create a file when that file already exists",
-                                      dst)
-            return real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        return real_lock(*args, **kwargs)
 
-    monkeypatch.setattr(runner.os, "rename", rename)
+    monkeypatch.setattr(runner, "_digest_lock", lock_together)
     answers: dict[str, dict] = {}
-
-    def use(work_id: str, owner: str) -> None:
-        answers[work_id] = runner.input_cache({
-            "action": "use", "state_root": str(root), "work_id": work_id, "owner": owner,
-            "sha256": digest, "bytes": len(_SEED), "path": "data/seed.tar", "staged": True,
-        })
-
-    threads = [threading.Thread(target=use, args=item) for item in runs.items()]
+    threads = [
+        threading.Thread(target=lambda w=work_id, o=f"o{index}": answers.update(
+            {w: _use(runner, root, w, o, staged=True)}))
+        for index, work_id in enumerate(runs)
+    ]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join(timeout=60)
-    assert {answer["status"] for answer in answers.values()} == {"materialized"}
-    assert os.listdir(root / "work" / "inputs") == [digest]
+    assert [answers.get(work_id, {}).get("status") for work_id in runs] \
+        == ["materialized"] * 2
+    digest = hashlib.sha256(_SEED).hexdigest()
+    assert _cache_entries(root) == [digest]
     assert hashlib.sha256((root / "work" / "inputs" / digest).read_bytes()).hexdigest() \
         == digest
     for work_id in runs:
         assert os.listdir(root / "work" / work_id / "tree" / "data") == ["seed.tar"]
         assert (root / "work" / work_id / "tree" / "data" / "seed.tar").read_bytes() == _SEED
         assert not (root / "work" / work_id / runner.INPUT_STAGED).exists()
-
 
 
 def test_a_windows_target_opens_cached_inputs_in_binary_mode(tmp_path, monkeypatch):
@@ -1876,6 +1902,165 @@ def test_a_windows_target_opens_cached_inputs_in_binary_mode(tmp_path, monkeypat
     })["status"] == "materialized"
     assert {name: wanted for name, wanted in opened if name in {digest, "input-digests"}} \
         == {digest: True, "input-digests": True}
+
+
+@pytest.mark.parametrize("taken_by", ["a refresh", "a new upload"])
+def test_a_prune_never_removes_an_input_another_run_takes_as_it_decides(
+    tmp_path, monkeypatch, taken_by
+):
+    """A prune judges an unused entry no tree names due, but another run may take it
+    just then: name it from its tree and refresh it, or publish its own upload over it.
+    A seam starts that run at the moment the prune removes the entry. Use and prune hold
+    the digest's lock, so the run waits, then finds the entry gone (and sends it) or
+    publishes its upload after the removal: it never holds an entry the prune deletes."""
+    from remrun.remote import runner
+
+    root = tmp_path / "st"
+    _mark_runs(runner, root, "0123456789", "abcdef0123")
+    entry = _unused_old_entry(runner, root)
+    staged = taken_by == "a new upload"
+    if staged:
+        (root / "work" / "abcdef0123" / runner.INPUT_STAGED).write_bytes(_SEED)
+    answers: dict[str, dict] = {}
+    other = threading.Thread(target=lambda: answers.update(
+        use=_use(runner, root, "abcdef0123", "o1", staged=staged)))
+    real_unlink = os.unlink
+
+    def unlink(path, *, dir_fd=None):  # noqa: ANN001
+        if os.path.basename(path) == entry.name and not other.ident:
+            other.start()  # the other run goes now, while the prune removes the entry
+            other.join(timeout=0.5)
+        return real_unlink(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(runner.os, "unlink", unlink)
+    assert [item["sha256"] for item in _prune(runner, root)["removed"]] == [entry.name]
+    other.join(timeout=30)
+    monkeypatch.undo()
+    answer = answers["use"]
+    assert answer["status"] == ("materialized" if staged else "missing")
+    if answer["status"] == "materialized":  # the entry it published is still there
+        assert hashlib.sha256(entry.read_bytes()).hexdigest() == entry.name
+
+
+@pytest.mark.parametrize("held", ["throughout", "for two tries"])
+def test_a_corrupt_entry_held_open_on_windows_never_stops_the_run(
+    tmp_path, monkeypatch, held
+):
+    """Simulated Windows target: another process holds a corrupt cached copy open, so it
+    can be neither deleted nor replaced. The run sends its input, and its upload replaces
+    the corrupt copy once the holder lets go within the retries; if it never does, the
+    run copies its own upload and the stuck entry is reported."""
+    from remrun.remote import runner
+
+    monkeypatch.setattr(runner, "_PINNED", False)
+    monkeypatch.setattr(runner, "_REPLACE_RETRY_DELAYS", (0, 0, 0), raising=False)
+    root = tmp_path / "st"
+    _mark_runs(runner, root, "0123456789")
+    entry = root / "work" / "inputs" / hashlib.sha256(_SEED).hexdigest()
+    entry.parent.mkdir(parents=True)
+    corrupt = bytes(len(_SEED))
+    entry.write_bytes(corrupt)
+    busy = {"tries": 10**6 if held == "throughout" else 2}
+    real = {name: getattr(os, name) for name in ("unlink", "replace", "rename")}
+
+    def in_use(path: str) -> PermissionError:
+        return PermissionError(13, "The process cannot access the file because it is "
+                                   "being used by another process", path)
+
+    def unlink(path, *, dir_fd=None):  # noqa: ANN001
+        if path == str(entry) and busy["tries"] > 0:
+            raise in_use(path)
+        return real["unlink"](path, dir_fd=dir_fd)
+
+    def replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):  # noqa: ANN001
+        if dst == str(entry) and busy["tries"] > 0:
+            busy["tries"] -= 1
+            raise in_use(dst)
+        return real["replace"](src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    def rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):  # noqa: ANN001
+        if os.path.lexists(dst):  # MoveFileEx without MOVEFILE_REPLACE_EXISTING
+            raise FileExistsError(17, "Cannot create a file when that file already exists",
+                                  dst)
+        return real["rename"](src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    for name, fake in (("unlink", unlink), ("replace", replace), ("rename", rename)):
+        monkeypatch.setattr(runner.os, name, fake)
+    first = _use(runner, root, "0123456789", "o0")
+    assert first["status"] == "corrupt" and "being used" in first["stuck"]
+    (root / "work" / "0123456789" / runner.INPUT_STAGED).write_bytes(_SEED)
+    second = _use(runner, root, "0123456789", "o0", staged=True)
+    assert second["status"] == "materialized"
+    assert (root / "work" / "0123456789" / "tree" / "data" / "seed.tar").read_bytes() == _SEED
+    if held == "throughout":
+        assert "being used" in second["stuck"] and entry.read_bytes() == corrupt
+    else:
+        assert "stuck" not in second and entry.read_bytes() == _SEED
+
+
+@_posix_links
+def test_a_link_never_enters_the_input_cache_and_one_found_there_is_cleared(tmp_path):
+    """An upload that became a link after it was checked must not be published: the
+    cache would hold a link that every later run refuses and no prune removes. A link
+    found in the cache is removed itself, by a run and by a prune, never what it names."""
+    from remrun.remote import runner
+
+    root = tmp_path / "st"
+    _mark_runs(runner, root, "0123456789")
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(_SEED)
+    (root / "work" / "0123456789" / runner.INPUT_STAGED).symlink_to(outside)
+    entry = root / "work" / "inputs" / hashlib.sha256(_SEED).hexdigest()
+    assert _use(runner, root, "0123456789", "o0", staged=True)["status"] == "refused"
+    assert not os.path.lexists(entry)
+
+    entry.symlink_to(outside)
+    assert _use(runner, root, "0123456789", "o0")["status"] == "corrupt"
+    assert not os.path.lexists(entry) and outside.read_bytes() == _SEED
+    entry.symlink_to(outside)
+    assert [item["sha256"] for item in _prune(runner, root)["removed"]] == [entry.name]
+    assert not os.path.lexists(entry) and outside.read_bytes() == _SEED
+
+
+@_posix_links
+@pytest.mark.parametrize("checks", ["by path", "through handles"])
+def test_a_prune_never_follows_a_cache_swapped_for_a_link(tmp_path, monkeypatch, checks):
+    """`work/inputs` replaced by a link (a junction on Windows) as a due entry is looked
+    at would carry its removal outside the cache. Through directory handles (POSIX) the
+    swap changes nothing. By path (Windows, simulated here) the cache is checked again
+    immediately before the removal, which is refused."""
+    from remrun.remote import runner
+
+    if checks == "by path":
+        monkeypatch.setattr(runner, "_PINNED", False)
+    root = tmp_path / "st"
+    _mark_runs(runner, root, "0123456789")
+    entry = _unused_old_entry(runner, root)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / entry.name).write_bytes(b"precious")
+    os.utime(outside / entry.name, (946684800, 946684800))
+    real_stat, swapped = os.stat, []
+
+    def stat_then_swap(path, *, dir_fd=None, follow_symlinks=True):  # noqa: ANN001
+        # The entry's last look before its removal (not its lock file's).
+        if os.path.basename(path) == entry.name and ".locks" not in path and not swapped:
+            swapped.append(path)
+            entry.parent.rename(entry.parent.with_name("inputs-moved"))
+            entry.parent.symlink_to(outside, target_is_directory=True)
+        return real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(runner.os, "stat", stat_then_swap)
+    answer = _prune(runner, root)
+    monkeypatch.undo()
+    assert swapped and (outside / entry.name).read_bytes() == b"precious"
+    moved = entry.parent.with_name("inputs-moved") / entry.name
+    if checks == "by path":
+        assert [item["sha256"] for item in answer["failed"]] == [entry.name]
+        assert "link" in answer["failed"][0]["reason"] and moved.exists()
+    else:
+        assert [item["sha256"] for item in answer["removed"]] == [entry.name]
+        assert not moved.exists()
 
 # --- leases ------------------------------------------------------------------------------
 

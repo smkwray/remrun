@@ -699,7 +699,8 @@ def _input_run(target: str, data: bytes, *, fail: bool = False) -> str:
 
 def _inputs(root: Path, target: str) -> set[str]:
     cache = root / target / "work" / "inputs"
-    return {p.name for p in cache.iterdir()} if cache.is_dir() else set()
+    return {p.name for p in cache.iterdir() if not p.name.startswith(".")} \
+        if cache.is_dir() else set()
 
 
 def _unused_since_2000(root: Path, target: str, digest: str) -> None:
