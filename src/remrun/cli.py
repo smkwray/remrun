@@ -3239,6 +3239,7 @@ def _run_locked(
                 "started_at": started_at,
                 "ended_at": utc_now_iso(),
                 "error": str(exc),
+                "exit_code": EXIT_TRANSFER,
                 "phase": "preflight",
                 "completion_state": "not_started",
                 "command_started": False,

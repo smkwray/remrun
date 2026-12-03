@@ -70,9 +70,9 @@ def _changed_since(prev: FileEntry | None, cur: FileEntry | None) -> bool:
 
     A None->entry (created) or entry->None (deleted) counts as changed.
     """
-    if prev is None and cur is None:
-        return False
-    if (prev is None) != (cur is None):
+    if prev is None or cur is None:
+        return prev is not cur
+    if (prev.sha256 is None or cur.sha256 is None) and prev.identity != cur.identity:
         return True
     return not entries_same(prev, cur)
 
@@ -196,7 +196,7 @@ def diff_remote_changes(
     for path in sorted(set(pre_remote) | set(post_remote)):
         before = pre_remote.get(path)
         after = post_remote.get(path)
-        if after is not None and (before is None or not entries_same(before, after)):
+        if after is not None and _changed_since(before, after):
             changed.append(path)
         elif before is not None and after is None:
             deleted.append(path)

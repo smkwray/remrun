@@ -680,6 +680,7 @@ def test_disappearing_file_during_preflight_hash_is_concise_retryable_failure(
     summary_path = next((env["state"] / "runs").glob("*/summary.json"))
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     assert summary["phase"] == "preflight"
+    assert summary.get("exit_code") == code
     assert summary["completion_state"] == "not_started"
     assert summary["command_started"] is False
     assert summary["terminal"] is True

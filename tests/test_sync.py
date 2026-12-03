@@ -649,3 +649,32 @@ def test_pull_never_creates_a_missing_local_root(tmp_path: Path, monkeypatch, ba
         monkeypatch.setattr("remrun.sync.make_transport", lambda d: _BatchingLocalTransport(remote))
     assert _run(local, remote, direction="pull") != EXIT_OK
     assert not local.exists()
+
+
+@pytest.mark.parametrize("destination", ["local", "remote"])
+def test_sync_delete_rechecks_planned_state(tmp_path, monkeypatch, destination):
+    import remrun.sync as sync
+
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+    rel = "report.txt"
+    for root in (local, remote):
+        (root / rel).write_bytes(b"before")
+    assert _run(local, remote) == EXIT_OK
+    source, target = (local, remote) if destination == "remote" else (remote, local)
+    (source / rel).unlink()
+    boundary = "compare_manifests" if destination == "remote" else "_snapshot_local"
+    original = getattr(sync, boundary)
+
+    def then_edit(*args):
+        result = original(*args)
+        (target / rel).write_bytes(b"edited")
+        return result
+
+    monkeypatch.setattr(sync, boundary, then_edit)
+    code = _run(local, remote)
+    assert (target / rel).exists() and (target / rel).read_bytes() == b"edited"
+    assert code == EXIT_CONFLICT
+    monkeypatch.undo()
+    assert _run(local, remote) == EXIT_CONFLICT  # the previous baseline still applies

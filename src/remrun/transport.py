@@ -25,6 +25,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, BinaryIO, Callable, Iterable, Iterator
 
+from . import _stage_owner
 from ._durable_runner import MAX_TOKEN_CHARS
 from .frame import decode_file_frame, encode_file_frame
 from .job_observation import JobObservation, RegistryRetirement, observation_warning
@@ -39,6 +40,7 @@ from .memory_guard import (
     parse_memory_guard,
 )
 from .models import Device, ProjectContext
+from .remote import transfer_paths
 from .runenv import local_command_env
 from .state import ManifestFormatError, manifest_from_json
 from .transfer_plan import entries_same
@@ -1512,6 +1514,13 @@ class TransferIncomplete(TransportError):
         self.outcomes = dict(outcomes)
 
 
+def _target_plan(entry: FileEntry | None) -> list | None:
+    if entry is None:
+        return None
+    return [entry.size, entry.mtime_ns, entry.sha256,
+            None if entry.identity is None else list(entry.identity)]
+
+
 class _LocalDir:
     """The existing directory holding ``rel`` under ``root``, reached without following
     a link or junction below ``root``. A pull creates no directory: its caller makes
@@ -1608,7 +1617,7 @@ class _LocalDir:
         if self.fd is None:
             self.check()
         (src, src_fd), (dst, dst_fd) = self.at(name), self.at(leaf)
-        _retry_windows_file_lock(lambda: os.replace(src, dst, src_dir_fd=src_fd, dst_dir_fd=dst_fd))
+        os.replace(src, dst, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
 
     def add(self, name: str, leaf: str) -> None:
         """Publish ``name`` as ``leaf`` only while ``leaf`` is absent (FileExistsError)."""
@@ -1616,7 +1625,7 @@ class _LocalDir:
             self.check()
             src, dst = self.at(name)[0], self.at(leaf)[0]
             # Windows rename is atomic and refuses an existing destination.
-            _retry_windows_file_lock(lambda: os.rename(src, dst))
+            os.rename(src, dst)
             return
         # A same-directory hard link provides create-if-absent semantics on POSIX.
         os.link(name, leaf, src_dir_fd=self.fd, dst_dir_fd=self.fd)
@@ -2438,6 +2447,49 @@ class BaseTransport:
         (``_STDIN_PROGRAM``)."""
         raise NotImplementedError
 
+    def mirror_delete(
+        self, local_root: Path, remote_root: str, rel: str, *, expected: FileEntry | None,
+        delete_local: bool, backup: Callable[[], object] | None = None,
+        before_unlink: Callable[[], None] | None = None,
+    ) -> str:
+        """Recheck that the origin is absent and remove only the listed destination."""
+        rel = _safe_rel(rel)
+        if not delete_local:
+            if transfer_paths.planned_delete(local_root, rel, None) != "absent":
+                return "conflict"
+            return self._remote_planned_delete(remote_root, rel, expected)
+
+        def prepare() -> bool:
+            if backup is not None:
+                backup()
+            return self._remote_planned_delete(remote_root, rel, None) == "absent"
+
+        outcome = transfer_paths.planned_delete(
+            local_root, rel, _target_plan(expected), prepare, before_unlink,
+        )
+        if outcome == "absent":
+            # Already gone locally; verify the tombstone before advancing the baseline.
+            return self._remote_planned_delete(remote_root, rel, None)
+        return outcome
+
+    def _remote_planned_delete(self, root: str, rel: str, expected: FileEntry | None) -> str:
+        argv, env = self._program_process()
+        req = {"root": root, "rel": rel, "plan": _target_plan(expected)}
+        program = _TRANSFER_PATH_PROGRAM + "\nprint(planned_delete(**header()))"
+        try:
+            response = subprocess.run(
+                argv, env=env, input=_program_bytes(program) + _stdin_header(req),
+                capture_output=True, **_stream_spawn_kwargs(),
+            )
+        except OSError as exc:
+            raise TransportError(f"cannot check planned deletion of {rel}: {exc}") from exc
+        outcome = response.stdout.strip()
+        allowed = (b"absent", b"conflict") if expected is None else (b"deleted", b"absent", b"conflict")
+        if response.returncode or outcome not in allowed:
+            detail = _program_failure(response.returncode, response.stderr.decode("utf-8", "replace"))
+            raise TransportError(f"could not verify planned deletion of {rel}: {detail}")
+        return outcome.decode("ascii")
+
     def push_files(
         self, local_root: Path, remote_root: str, rel_paths: list[str], *, expected: Manifest,
     ) -> dict[str, str]:
@@ -2462,10 +2514,7 @@ class BaseTransport:
                     # Windows does not carry POSIX execute semantics; send a fixed mode.
                     "mode": info.st_mode & 0o777 if os.name == "posix" else 0o644,
                     "sha256": hashlib.file_digest(source, "sha256").hexdigest(),
-                    "plan": None if entry is None else [
-                        entry.size, entry.mtime_ns, entry.sha256,
-                        None if entry.identity is None else list(entry.identity),
-                    ],
+                    "plan": _target_plan(entry),
                 }
         argv, env = self._program_process()
         prefix = _program_bytes(_TAR_EXTRACT_PROG) + _stdin_header(
@@ -3753,10 +3802,8 @@ _READ_SMALL_FILE_PROG = (
 
 # Target-side helpers shared by the receive and archive programs. A directory is a
 # descriptor on POSIX and a path on Windows, which has no ``dir_fd``.
-_TRANSFER_LIB = Path(__file__).with_name("_stage_owner.py").read_text(encoding="utf-8") + r"""
-import json, re, socket, stat, tarfile, time, uuid
-BINARY = getattr(os, 'O_BINARY', 0)
-NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+_TRANSFER_PATH_PROGRAM = Path(transfer_paths.__file__).read_text(encoding="utf-8") + r"""
+import json, sys
 def frame(cap):
     # Exactly eight digits, a newline, then that many bytes; anything else fails.
     head = sys.stdin.buffer.read(9)
@@ -3771,65 +3818,10 @@ def frame(cap):
     return data
 def header():
     return json.loads(frame(1048576).decode('utf-8'))
-def safe(name):
-    name = str(name).replace('\\', '/')
-    parts = name.split('/')
-    if name.startswith('/') or any(p in ('', '.', '..') or ':' in p for p in parts):
-        raise ValueError('unsafe archive path: ' + name)
-    return name
-def at(d, name):
-    return (os.path.join(d, name), None) if NT else (name, d)
-def linked(rel):
-    return ValueError('archive path crosses a link or junction: ' + rel)
-def parent(root, rel, create):
-    # Each component is opened without following a link, so none can redirect the walk.
-    parts = rel.split('/')[:-1]
-    if NT:
-        d = root
-        for part in parts:
-            d = os.path.join(d, part)
-            if create:
-                try:
-                    os.mkdir(d)
-                except FileExistsError:
-                    pass
-            info = os.lstat(d)
-            if not stat.S_ISDIR(info.st_mode) or info.st_file_attributes & 0x400:
-                raise linked(rel)
-        return d
-    d = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in parts:
-            if create:
-                try:
-                    os.mkdir(part, 0o777, dir_fd=d)
-                except FileExistsError:
-                    pass
-            try:
-                step = os.open(part, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW, dir_fd=d)
-            except OSError:
-                if stat.S_ISLNK(os.stat(part, dir_fd=d, follow_symlinks=False).st_mode):
-                    raise linked(rel) from None
-                raise
-            os.close(d)
-            d = step
-    except BaseException:
-        os.close(d)
-        raise
-    return d
-def close(d):
-    if not NT:
-        os.close(d)
-def ident(info):
-    # The listing's identity of a version: device, inode (the file index on Windows),
-    # size, mtime and, on POSIX only, ctime; Windows has no unforgeable change stamp.
-    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns] + (
-        [] if NT else [info.st_ctime_ns])
-def digest(f):
-    h = hashlib.sha256()
-    for block in iter(lambda: f.read(1048576), b''):
-        h.update(block)
-    return h.hexdigest()
+"""
+
+_TRANSFER_LIB = _TRANSFER_PATH_PROGRAM + Path(_stage_owner.__file__).read_text(encoding="utf-8") + r"""
+import re, socket, tarfile, time, uuid
 
 def replace_file(d, name, leaf):
     # On Windows ReplaceFileW keeps the replaced file's ACLs. Its error 1177 leaves the
@@ -4659,27 +4651,12 @@ def settle(d, name, leaf, plan, incoming, size, recheck):
         info = os.stat(dst, dir_fd=dst_dir, follow_symlinks=False)
     except FileNotFoundError:
         return 'conflict'
-    if not stat.S_ISREG(info.st_mode):
-        return 'conflict'
-    have = None
-    if info.st_size == size or (plan and plan[2] and plan[0] == info.st_size):
-        with os.fdopen(os.open(dst, os.O_RDONLY | BINARY | NOFOLLOW, dir_fd=dst_dir), 'rb') as f:
-            have = digest(f)
-    after = os.stat(dst, dir_fd=dst_dir, follow_symlinks=False)
-    key = lambda s: (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-    if key(info) != key(after):
-        return 'conflict'
-    if have == incoming:
-        return 'skipped'
-    # A planned version with no hash is proved by its listed identity, which a same-size
-    # replacement that keeps the mtime still changes; a plan with neither is refused.
-    if plan and plan[0] == info.st_size and (
-        have == plan[2] if plan[2] else plan[3] is not None and ident(info) == plan[3]
-    ):
+    outcome = planned_state(d, leaf, info, plan, incoming, size)
+    if outcome == 'matched':
         recheck()
         replace_file(d, name, leaf)
         return 'pushed'
-    return 'conflict'
+    return outcome
 def report(rel, outcome):
     sys.stdout.write(json.dumps([rel, outcome]) + '\n')
     sys.stdout.flush()

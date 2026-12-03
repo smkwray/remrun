@@ -2190,3 +2190,105 @@ def test_a_verification_that_raises_still_lists_every_member_that_landed(tmp_pat
     partial = caught.value.partial
     assert partial.pulled == ["out/keep.txt", "out/part-0000.csv", "out/part-0001.csv"]
     assert partial.failed == ["out/keep.txt"]
+
+
+@pytest.mark.parametrize("change", ["target", "unhashed-target", "link", "origin"])
+def test_remote_delete_rechecks_planned_state(tmp_path, change):
+    local, root, transport, backup = setup(tmp_path)
+    source = local / "report.txt"
+    target = Path(root) / source.name
+    source.write_bytes(b"before")
+    options = dict(transport=transport, local_root=local, remote_root=root, excludes=[],
+                   hash_below_bytes=1 if change == "unhashed-target" else 100,
+                   backup_root=backup, conflict_remote_root=backup.parent / "remote")
+    first = preflight_reconcile(**options, prev_local=None, prev_remote=None)
+    source.unlink()
+
+    def edit():
+        if change == "link":
+            target.unlink()
+            target.symlink_to("absent")
+        elif change == "origin":
+            source.write_bytes(b"edited")
+        else:
+            _replace_keeping_size_and_mtime(target, b"edited", "renamed over")
+
+    _converge_after_manifest(transport, edit)
+    result = preflight_reconcile(**options, prev_local=first.local_manifest,
+                                 prev_remote=first.remote_manifest)
+
+    if change == "link":
+        assert target.is_symlink()
+    else:
+        assert target.exists()
+        assert target.read_bytes() == (b"before" if change == "origin" else b"edited")
+    if change == "unhashed-target":
+        assert result.remote_manifest[target.name].sha256 is None
+    assert result.deleted_remote == []
+    assert [item.path for item in result.conflicts] == [source.name]
+
+
+@pytest.mark.parametrize("changed_side", ["target", "origin"])
+@pytest.mark.parametrize("phase", ["preflight", "pullback"])
+def test_local_delete_rechecks_planned_state_after_backup(tmp_path, monkeypatch, phase, changed_side):
+    local, root, transport, backup = setup(tmp_path)
+    target = local / "report.txt"
+    target.write_bytes(b"before")
+    first = reconcile(local, root, transport, backup)
+    origin = Path(root) / target.name
+    origin.unlink()
+    copy = reconcile_module._backup_local
+
+    def copy_then_edit(*args):
+        copy(*args)
+        (target if changed_side == "target" else origin).write_bytes(b"edited")
+
+    monkeypatch.setattr(reconcile_module, "_backup_local", copy_then_edit)
+    if phase == "preflight":
+        result = reconcile(local, root, transport, backup, first.local_manifest, first.remote_manifest)
+    else:
+        result = postrun_pullback(
+            transport=transport, local_root=local, remote_root=root, excludes=[],
+            hash_below_bytes=100, pre_local_manifest=first.local_manifest,
+            pre_remote_manifest=first.remote_manifest, backup_root=backup,
+            conflict_remote_root=backup.parent / "remote",
+        )
+    assert target.exists()
+    assert target.read_bytes() == (b"edited" if changed_side == "target" else b"before")
+    assert result.deleted_local == []
+    if phase == "preflight":
+        assert [item.path for item in result.conflicts] == [target.name]
+    else:
+        assert result.conflicts == [target.name] and result.next_baseline is None
+
+
+@pytest.mark.parametrize("local_edit", [True, False], ids=["local-edit", "remote-output"])
+def test_mtime_restored_during_run(tmp_path, local_edit):
+    local, root, transport, backup = setup(tmp_path)
+    dest = local / "report.txt"
+    target = Path(root) / dest.name
+    dest.write_bytes(b"before")
+    args = dict(transport=transport, local_root=local, remote_root=root, excludes=[],
+                hash_below_bytes=1, backup_below_bytes=1, backup_root=backup,
+                conflict_remote_root=backup.parent / "remote")
+    initial = preflight_reconcile(**args, prev_local=None, prev_remote=None)
+    pre = preflight_reconcile(**args, prev_local=initial.local_manifest,
+                              prev_remote=initial.remote_manifest)
+    assert not pre.has_conflicts
+    for listing in (pre.local_manifest, pre.remote_manifest):
+        assert listing[dest.name].sha256 is None and listing[dest.name].identity is not None
+
+    if local_edit:
+        _replace_keeping_size_and_mtime(dest, b"edited", "renamed over")
+        target.write_bytes(b"remote output")
+    else:
+        _replace_keeping_size_and_mtime(target, b"remote", "renamed over")
+    post = postrun_pullback(**args, pre_local_manifest=pre.local_manifest,
+                            pre_remote_manifest=pre.remote_manifest)
+    if local_edit:
+        assert dest.read_bytes() == b"edited"
+        assert post.conflicts == [dest.name] and post.next_baseline is None
+        assert (args["conflict_remote_root"] / dest.name).read_bytes() == target.read_bytes()
+    else:
+        assert post.pulled == [dest.name]
+        assert dest.read_bytes() == b"remote" and post.next_baseline is not None

@@ -256,9 +256,9 @@ identified by these, so a same-size replacement that keeps the modification time
 still caught. Windows has no such change stamp: there a file is identified by its file
 index, size and modification time only.
 
-A change to a file's permissions alone (a POSIX `chmod`) is not a change to transfers:
-files are compared by size and content, or by size and modification time above the hash
-threshold, so such a file is neither pushed nor pulled back. Helper uploads, git bundle
+Changes since launch are checked against each side's own listing. A POSIX permission
+change can trigger a comparison above the hash threshold because it changes ctime.
+If the content hashes match, the existing file stays in place. Helper uploads, git bundle
 uploads and downloads, target action and fleet task files, and the copies `sync` saves in
 its conflict folder move as single verified file streams instead of archives, outside the
 listing checks above.
@@ -299,6 +299,11 @@ Do not delete unknown remote-only files during pre-run reconciliation.
 Propagate deletions only when remrun has previous manifest evidence.
 Back up before applying command-caused deletions locally.
 ```
+
+Before mirroring a deletion, remrun verifies that the originating path is still absent
+and the destination still matches its listed hash or file identity. It repeats the
+destination check after a local backup. A changed or unverifiable file stays in place
+and remrun reports a conflict.
 
 ## Active run surface
 

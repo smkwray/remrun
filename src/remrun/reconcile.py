@@ -456,7 +456,7 @@ def _settled_or_partial(result: PullbackResult) -> Iterator[None]:
 def _local_moved(path: Path, planned: FileEntry | None) -> bool:
     """Has the local file changed since the manifest a plan was built from?
 
-    By content when the plan hashed the file, otherwise by size and mtime.
+    By content when the plan hashed the file, otherwise by its recorded identity.
     """
     hashed = planned is not None and planned.sha256 is not None
     now = _fresh_local_entry(path, hash_if_size=planned.size if hashed else None)
@@ -723,6 +723,20 @@ def preflight_reconcile(
         if progress and (completed == total or completed % 25 == 0):
             progress(completed, total, action_totals)
 
+    refused_deletes: set[str] = set()
+
+    def record_delete(rel: str, expected: FileEntry, *, local: bool) -> None:
+        outcome = transport.mirror_delete(
+            local_root, remote_root, rel, expected=expected, delete_local=local,
+            backup=lambda: _backup_local(local_root, rel, backup_root, backup_below_bytes),
+        )
+        if outcome == "deleted":
+            (result.deleted_local if local else result.deleted_remote).append(rel)
+        elif outcome == "absent":
+            result.skipped_identical.append(rel)
+        else:
+            refused_deletes.add(rel)
+
     # Local writes first, under the local tree's write lock: another remrun process (a
     # commit run's pullback) may write these files too. Each is re-checked under the
     # lock against the manifest it was planned from; one that changed since is left as
@@ -732,7 +746,6 @@ def preflight_reconcile(
     if local_actions:
         with _local_writes(local_root, report):
             for item in local_actions:
-                remote_path = transport.remote_join(remote_root, item.path)
                 local_path = local_root / item.path
                 if item.action == PULL:
                     # Re-check the LOCAL file RIGHT BEFORE writing it. The plan above was
@@ -765,16 +778,13 @@ def preflight_reconcile(
                         else:
                             paths = result.skipped_identical if outcome == "skipped" else result.pulled
                             paths.append(item.path)
-                elif not _local_moved(local_path, local_manifest.get(item.path)):
-                    _backup_local(local_root, item.path, backup_root, backup_below_bytes)
-                    local_path.unlink(missing_ok=True)
-                    result.deleted_local.append(item.path)
+                else:
+                    record_delete(item.path, local_manifest[item.path], local=True)
                 advance()
 
     for item in actions:
         if item.action in (PULL, DELETE_LOCAL):
             continue
-        remote_path = transport.remote_join(remote_root, item.path)
         local_path = local_root / item.path
         if item.action == PUSH:
             # The same guard in the other direction: if the remote already holds these exact
@@ -793,8 +803,7 @@ def preflight_reconcile(
                     paths = result.skipped_identical if outcome == "skipped" else result.pushed
                     paths.append(item.path)
         elif item.action == DELETE_REMOTE:
-            transport.delete_remote(remote_path)
-            result.deleted_remote.append(item.path)
+            record_delete(item.path, remote_manifest[item.path], local=False)
         advance()
 
     # A writer can change either tree after an applied transfer. Verify the final
@@ -818,7 +827,13 @@ def preflight_reconcile(
         ))
     touched = set(result.pushed + result.pulled + result.skipped_identical
                   + result.converged_conflicts)
-    for rel in sorted(set(result.local_manifest) | set(result.remote_manifest)):
+    for rel in sorted(refused_deletes | set(result.local_manifest) | set(result.remote_manifest)):
+        if rel in refused_deletes:
+            result.conflicts.append(ClassifiedPath(
+                rel, "preflight-changed", ABORT_CONFLICT,
+                "the planned deletion could no longer be verified",
+            ))
+            continue
         left = result.local_manifest.get(rel)
         right = result.remote_manifest.get(rel)
         if left is not None and right is not None:
@@ -828,10 +843,10 @@ def preflight_reconcile(
             elif (
                 rel not in touched and have_prev
                 and prev_local.get(rel) is not None and prev_remote.get(rel) is not None
-                and entries_same(prev_local[rel], local_manifest.get(rel))
-                and entries_same(prev_remote[rel], remote_manifest.get(rel))
-                and entries_same(local_manifest.get(rel), left)
-                and entries_same(remote_manifest.get(rel), right)
+                and not _changed_since(prev_local[rel], local_manifest.get(rel))
+                and not _changed_since(prev_remote[rel], remote_manifest.get(rel))
+                and not _changed_since(local_manifest.get(rel), left)
+                and not _changed_since(remote_manifest.get(rel), right)
             ):
                 # Retain an untouched historical generation without rehashing it.
                 continue
@@ -1189,29 +1204,18 @@ def postrun_pullback(
         for rel in deleted:
             local_path = local_root / rel
             pre_local_entry = pre_local_manifest.get(rel)
-            local_now = _fresh_local_entry(
-                local_path,
-                hash_if_size=(pre_local_entry.size if pre_local_entry is not None else None),
+            outcome = transport.mirror_delete(
+                local_root, remote_root, rel, expected=pre_local_entry, delete_local=True,
+                backup=lambda: _backup_local(local_root, rel, backup_root, backup_below_bytes),
+                before_unlink=require_checkout,
             )
-            if local_now is None:
-                # The command-attributed remote deletion is already reflected locally
-                # (for example, Syncthing delivered it first).
-                next_local.pop(rel, None)
-                next_remote.pop(rel, None)
-                continue
-            local_changed_during_run = _changed_since(
-                pre_local_entry, local_now
-            )
-            if local_changed_during_run:
-                # Remote deleted it but local changed it during the run -> keep local.
+            if outcome == "conflict":
                 result.conflicts.append(rel)
                 continue
-            _backup_local(local_root, rel, backup_root, backup_below_bytes)
-            require_checkout()
-            local_path.unlink(missing_ok=True)
-            if _fresh_local_entry(local_path, hash_if_size=None) is not None:
-                raise TransportError(f"delete verification failed for {rel}")
-            result.deleted_local.append(rel)
+            if outcome == "deleted":
+                if _fresh_local_entry(local_path, hash_if_size=None) is not None:
+                    raise TransportError(f"delete verification failed for {rel}")
+                result.deleted_local.append(rel)
             next_local.pop(rel, None)
             next_remote.pop(rel, None)
 

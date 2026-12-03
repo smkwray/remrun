@@ -849,3 +849,78 @@ def test_a_hashed_member_is_not_refused_for_an_unstable_identity(tmp_path, chang
     assert (dst / "hashed.txt").read_bytes() == b"x" * 10
     with pytest.raises(TransportError, match="changed after it was listed"):
         pull("unhashed.bin")
+
+
+@pytest.mark.parametrize("edit", [b"edited", b"remote"])
+def test_retry_rechecks_destination(tmp_path, monkeypatch, edit):
+    import remrun.transport as transport_mod
+    from remrun.manifest import build_manifest
+    from remrun.transport import PullDestination
+
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+    dest = local / "report.txt"
+    dest.write_bytes(b"before")
+    (remote / dest.name).write_bytes(b"remote")
+    saved = tmp_path / "conflict" / dest.name
+    binding = PullDestination(build_manifest(local, [], hash_below_bytes=100)[dest.name], saved,
+                              incoming=build_manifest(remote, [], hash_below_bytes=100)[dest.name])
+    replace = os.replace
+    attempts = []
+
+    def fail_first(src, dst, **kwargs):
+        if Path(dst).name == dest.name and not attempts:
+            attempts.append(dst)
+            raise PermissionError("sharing violation")
+        return replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "replace", fail_first)
+    monkeypatch.setattr(transport_mod, "_is_retryable_windows_replace_error",
+                        lambda exc: isinstance(exc, PermissionError))
+    monkeypatch.setattr(transport_mod.time, "sleep", lambda delay: dest.write_bytes(edit))
+    result = _local_pipe_posix().pull_files(str(remote), local, [dest.name],
+                                            destinations={dest.name: binding})
+    assert attempts and result[dest.name] == ("skipped" if edit == b"remote" else "conflict")
+    assert dest.read_bytes() == edit
+    if edit == b"edited":
+        assert saved.read_bytes() == b"remote"
+    else:
+        assert not saved.exists()
+
+
+def test_add_retry_rechecks_destination_parent(tmp_path, monkeypatch):
+    """A locked rename must recheck a parent that became a link during backoff."""
+    import remrun.transport as transport_mod
+    from remrun.manifest import build_manifest
+    from remrun.transport import PullDestination, TransferIncomplete
+
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    (local / "sub").mkdir(parents=True)
+    (remote / "sub").mkdir(parents=True)
+    rel = "sub/new.txt"
+    (remote / rel).write_bytes(b"remote")
+    listed = build_manifest(remote, [], hash_below_bytes=100)
+    moved = tmp_path / "moved"
+    original_rename = os.rename
+
+    def share_violation(src, dst):
+        if not moved.exists():
+            raise PermissionError("sharing violation")
+        return original_rename(src, dst)
+
+    def link_parent(delay):
+        original_rename(local / "sub", moved)
+        (local / "sub").symlink_to(moved, target_is_directory=True)
+
+    # Exercise Windows by-name publication through the regular archive pull.
+    monkeypatch.setattr(transport_mod._LocalDir, "__enter__", lambda d: d)
+    monkeypatch.setattr(os, "rename", share_violation)
+    monkeypatch.setattr(transport_mod, "_is_retryable_windows_replace_error",
+                        lambda exc: isinstance(exc, PermissionError))
+    monkeypatch.setattr(transport_mod.time, "sleep", link_parent)
+    with pytest.raises(TransferIncomplete, match="crosses a link"):
+        _local_pipe_posix().pull_files(str(remote), local, [rel], destinations={
+            rel: PullDestination(None, incoming=listed[rel]),
+        })
+    assert moved.is_dir() and not (moved / "new.txt").exists()

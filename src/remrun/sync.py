@@ -430,13 +430,20 @@ def run_sync_result(config: RemrunConfig, *, arg: str, device_name: str,
                     pulls.append(item)
                 elif item.action == PUSH:
                     pushes.append(item)
-                elif item.action == DELETE_LOCAL:
-                    _snapshot_local(local_path, item.path, backup_root, policy.backup_below_bytes)
-                    local_path.unlink(missing_ok=True)
-                    result.deleted_local.append(item.path)
-                elif item.action == DELETE_REMOTE:
-                    transport.delete_remote(remote_path)
-                    result.deleted_remote.append(item.path)
+                elif item.action in (DELETE_LOCAL, DELETE_REMOTE):
+                    delete_local = item.action == DELETE_LOCAL
+                    outcome = transport.mirror_delete(
+                        mapping.local_root, remote_root, item.path, delete_local=delete_local,
+                        expected=(local_m if delete_local else remote_m)[item.path],
+                        backup=lambda: _snapshot_local(local_path, item.path, backup_root,
+                                                       policy.backup_below_bytes),
+                    )
+                    if outcome == "deleted":
+                        (result.deleted_local if delete_local else result.deleted_remote).append(item.path)
+                    elif outcome == "absent":
+                        result.skipped.append(item.path)
+                    else:
+                        result.conflicts.append(item.path)
                 elif item.action == ABORT_CONFLICT:
                     # Save the remote version aside ONLY if it still exists. A "remote deleted
                     # the file, local modified it" conflict has no remote file to pull — record
@@ -538,7 +545,8 @@ def run_sync_result(config: RemrunConfig, *, arg: str, device_name: str,
 
         result.exit_code = EXIT_CONFLICT if result.conflicts else EXIT_OK
         for rel in result.conflicts:
-            reporter.event("conflict", path=rel, saved=str((conflict_root or Path()) / rel))
+            saved = conflict_root / rel if conflict_root is not None else None
+            reporter.event("conflict", path=rel, saved=str(saved) if saved and saved.is_file() else None)
         reporter.event("synced", pulled=len(result.pulled), pushed=len(result.pushed),
                        verified_pushed=len(result.verified_pushed),
                        deleted_local=len(result.deleted_local),
