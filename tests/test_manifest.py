@@ -107,8 +107,70 @@ def test_scratch_is_listed_unhashed_and_covered_directories_are_not_entered(
         tmp_path, side, excludes, include_paths=["results/final/"], unhashed=scratch
     ) == {
         "src/a.py": True, "src/run.log": False, "results/final/r.csv": True,
-        "results/loose.bin": False, "res.out/x.csv": True, "pkg/dist/m.js": False,
+        "results/loose.bin": False, "res.out/x.csv": True,
     }
+
+
+@pytest.mark.parametrize("side", ["controller", "target runner"])
+def test_a_directory_is_pruned_exactly_when_a_pattern_covers_all_under_it(
+    tmp_path: Path, side: str
+):
+    """`cache/*` and `**/dist/**` cover everything under `cache/` and `pkg/dist/`
+    without matching the directory itself; walking them only lists scratch. A pattern
+    covering part of a directory (`keep/a*`) leaves it walked, so `keep/b.txt` keeps
+    its hash. `odd/?*` covers all of `odd/` too but is not recognised: walked, and
+    its files listed unhashed."""
+    for rel in (
+        "cache/top.bin", "cache/a/b.bin", "pkg/dist/m.js", "keep/a.txt", "keep/b.txt",
+        "odd/x.bin",
+    ):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rel)
+    scratch = ["cache/*", "**/dist/**", "keep/a*", "odd/?*"]
+    assert _hashed_by_path(tmp_path, side, [], unhashed=scratch) == {
+        "keep/a.txt": False, "keep/b.txt": True, "odd/x.bin": False,
+    }
+
+
+@pytest.mark.parametrize("side", ["controller", "target runner"])
+def test_matching_ignores_the_target_os(tmp_path: Path, side: str, monkeypatch):
+    """A Windows target once matched with `fnmatch.fnmatch`, which folds case and turns
+    `/` into `\\` there: `CACHE*` pruned `cache/` and `DATA/*.csv` unhashed `data/x.csv`
+    while the controller called both outside the excludes, so a clean run removed the
+    only copy of a result or hid a rewrite. Both sides now match case-sensitively and
+    take a backslash literally, whatever `os.path` the target has."""
+    import ntpath
+
+    import remrun.manifest as manifest_module
+    from remrun.remote import runner as remote_runner
+
+    for rel in ("cache/result.csv", "data/x.csv"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rel)
+    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)  # as on Windows
+    matcher = manifest_module if side == "controller" else remote_runner
+    assert not matcher.should_exclude("cache/result.csv", ["CACHE*"])
+    assert not matcher.should_exclude("cache/x.csv", ["cache\\*.csv"])
+    assert matcher.should_exclude("cache/x.csv", ["cache/*.csv"])
+    assert _hashed_by_path(
+        tmp_path, side, [], unhashed=["CACHE*", "DATA/*.csv", "cache\\*.csv"]
+    ) == {"cache/result.csv": True, "data/x.csv": True}
+
+
+@pytest.mark.parametrize("side", ["controller", "target runner"])
+def test_no_spelling_of_an_output_is_pruned_or_left_unhashed(tmp_path: Path, side: str):
+    """On a target that ignores case, a command given `--output results/` may write
+    `RESULTS/a.csv`: that is the output, so a scratch pattern matching the spelling on
+    disk neither prunes it nor leaves it unhashed."""
+    path = tmp_path / "RESULTS" / "a.csv"
+    path.parent.mkdir(parents=True)
+    path.write_text("a")
+    for scratch in (["RESULTS*"], ["*.csv"]):
+        assert _hashed_by_path(
+            tmp_path, side, [], include_paths=["results/"], unhashed=scratch
+        ) == {"RESULTS/a.csv": True}
 
 
 @pytest.mark.parametrize("side", ["controller", "target runner"])

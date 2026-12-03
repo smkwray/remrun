@@ -34,6 +34,7 @@ from .manifest import (
     ManifestError,
     build_manifest,
     nonregular_paths,
+    path_identity,
     path_within,
     sha256_file,
     should_exclude,
@@ -183,8 +184,10 @@ def commit_source(plan: RunPlan) -> CommitSource:
         )
     tree_bytes = 0
     links: list[str] = []
+    tracked: list[str] = []
     for line in _nul_fields(_git(root, "ls-tree", "-r", "-l", "-z", "--full-tree", commit)):
         meta, _tab, path = line.partition("\t")
+        tracked.append(path)
         parts = meta.split()
         if len(parts) == 4 and parts[1] == "commit":
             raise CommitSourceError(
@@ -204,6 +207,7 @@ def commit_source(plan: RunPlan) -> CommitSource:
                 f"--output {rel}: HEAD has a symlink at {link}; remrun returns only "
                 "regular files"
             )
+    _refuse_respelled_outputs(plan.outputs, [*tracked, *plan.inputs])
     try:
         odd = nonregular_paths(root, plan.outputs)
     except ManifestError as exc:
@@ -236,6 +240,39 @@ def commit_source(plan: RunPlan) -> CommitSource:
             )
         inputs.append({"path": rel, "bytes": local.stat().st_size, "sha256": sha256_file(local)})
     return CommitSource(commit=commit, tree_bytes=tree_bytes, inputs=tuple(inputs))
+
+
+def _refuse_respelled_outputs(outputs: tuple[str, ...], present: list[str]) -> None:
+    """Refuse an output that spells a path of the private tree another way.
+
+    The tree is HEAD plus the ``--input`` files. On a target that ignores case or
+    Unicode form, `--output Results/` is HEAD's `results/`: the command writes under
+    HEAD's spelling, while the pullback returns paths as declared.
+    """
+    spellings: dict[str, set[str]] = {}
+    for rel in outputs:
+        for prefix in _prefixes(rel.rstrip("/")):
+            spellings.setdefault(path_identity(prefix), set()).add(prefix)
+    for path in present:
+        for prefix in _prefixes(path):
+            names = spellings.get(path_identity(prefix))
+            if names is None:
+                break  # outputs' prefixes are prefix-closed: nothing deeper can match
+            names.add(prefix)
+    for rel in outputs:
+        for prefix in _prefixes(rel.rstrip("/")):
+            other = sorted(spellings[path_identity(prefix)] - {prefix})
+            if other:
+                raise CommitSourceError(
+                    f"--output {rel}: {prefix} is spelled {other[0]} in the commit, an "
+                    "--input or another --output; a target that ignores case or Unicode "
+                    "form takes them for one path, so spell them alike"
+                )
+
+
+def _prefixes(rel: str) -> list[str]:
+    parts = rel.split("/")
+    return ["/".join(parts[:depth]) for depth in range(1, len(parts) + 1)]
 
 
 def _head_link(rel: str, links: list[str]) -> str | None:
@@ -1027,8 +1064,14 @@ def finalize_commit_outputs(
         _retain(plan, run_id, registry, f"pullback failed: {exc}", report)
         raise
     write_manifest(rdir / "post_remote_manifest.json", post.post_remote_manifest)
-    scratch = [path for path in post.outside if should_exclude(path, plan.excludes)]
-    unexpected = [path for path in post.outside if not should_exclude(path, plan.excludes)]
+    # An output in another spelling only (`Results/x` from a command given --output
+    # results/ on a target that ignores case) is never scratch: it is reported, and
+    # the retained tree keeps it.
+    scratch = [
+        path for path in post.outside if should_exclude(path, plan.excludes)
+        and not path_within(path, plan.outputs, fold=True)
+    ]
+    unexpected = [path for path in post.outside if path not in set(scratch)]
     report("work_pulled", pulled=len(post.pulled), deleted_local=len(post.deleted_local),
            conflicts=len(post.conflicts))
     if scratch:

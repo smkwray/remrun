@@ -495,6 +495,132 @@ def test_output_under_a_project_exclude_still_returns(commit_env):
     assert (summary["work"]["state"], summary["work"]["scratch_writes"]) == ("removed", 1)
 
 
+class _WindowsMatchingTarget(LocalSimTransport):
+    """A target whose manifests come from the runner's own builder as Windows runs it,
+    where `os.path.normcase` folds case and turns `/` into `\\`. With
+    ``upgraded_mid_run`` the launch manifest is one an earlier remrun wrote: no
+    scratch patterns, so every file listed and hashed."""
+
+    def __init__(self, device: Device, *, upgraded_mid_run: bool = False) -> None:
+        super().__init__(device)
+        self.upgraded_mid_run = upgraded_mid_run
+        self.manifests = 0
+
+    def manifest(self, remote_root, exclude_patterns, hash_below_bytes=0, *,  # noqa: ANN001
+                 include_paths=(), unhashed=()):
+        import ntpath
+
+        from remrun.remote import runner as remote_runner
+        from remrun.state import manifest_from_json
+
+        if self.upgraded_mid_run and self.manifests == 0:
+            unhashed = ()
+        self.manifests += 1
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(os.path, "normcase", ntpath.normcase)
+            files = remote_runner.build_manifest(
+                remote_root, list(exclude_patterns), hash_below_bytes, False,
+                list(include_paths), list(unhashed),
+            )
+        return manifest_from_json({"version": 1, "files": files})
+
+
+def _windows_matching_target(monkeypatch, **kwargs) -> None:  # noqa: ANN003
+    targets: dict[str, _WindowsMatchingTarget] = {}
+    monkeypatch.setattr(cli, "make_transport", lambda device: targets.setdefault(
+        device.name, _WindowsMatchingTarget(device, **kwargs)))
+
+
+def test_a_windows_target_judges_writes_as_its_controller_does(commit_env, monkeypatch):
+    """`CACHE*` once pruned `cache/` on a Windows target, whose matcher folded case,
+    while the controller called `cache/result.csv` unexpected: the clean run removed
+    the only copy. `DATA/*.csv` there left `data/x.csv` unhashed, hiding a same-size
+    rewrite with its timestamp restored. Both writes are now reported and kept."""
+    env = commit_env
+    (env["project"] / "data").mkdir()
+    (env["project"] / "data" / "x.csv").write_text("1,2\n", encoding="utf-8")
+    _project_excludes(env, "CACHE*", "DATA/*.csv")
+    _windows_matching_target(monkeypatch)
+    code = ";".join([
+        _write("out/r.txt", "result"), _write("cache/result.csv", "only copy"),
+        "import os;p=pathlib.Path('data/x.csv');st=p.stat();p.write_bytes(b'9,9\\n');"
+        "os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))",
+    ])
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--", *_py(code),
+    ])
+    assert status == EXIT_CONFLICT
+    work = _summary(env["state"], run_id)["work"]
+    assert work["state"] == "retained"
+    assert work["unexpected_paths"] == ["cache/result.csv", "data/x.csv"]
+    assert (Path(work["tree"]) / "cache" / "result.csv").read_text() == "only copy"
+
+
+def test_a_run_launched_before_the_upgrade_finalizes_after_it(commit_env, monkeypatch):
+    """A durable run can outlive an upgrade: its launch manifest lists and hashes
+    scratch, and the post-run one prunes or leaves it unhashed. Paths the scratch
+    patterns cover are scratch however either manifest holds them, so an unchanged
+    cached file never reads as an unexpected deletion; and the target matches as the
+    controller does, so `CACHE*` leaves `cache/` alone on Windows too."""
+    env = commit_env
+    for rel in ("cache/seed.bin", ".cache/s.bin", "src/old.log"):
+        path = env["project"] / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rel, encoding="utf-8")
+    _project_excludes(env, "CACHE*", ".cache/**", "*.log")
+    _windows_matching_target(monkeypatch, upgraded_mid_run=True)
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+        *_py(_write("out/r.txt", "result")),
+    ])
+    assert status == EXIT_OK
+    work = _summary(env["state"], run_id)["work"]
+    assert (work["state"], work["unexpected_writes"]) == ("removed", 0)
+    assert (env["project"] / "out" / "r.txt").read_text() == "result"
+
+
+@pytest.mark.parametrize("argv", [
+    ["--output", "Results/"],                                  # HEAD has results/
+    ["--output", "data/out.csv", "--input", "Data/in.csv"],    # an --input's spelling
+    ["--output", "results/a.csv", "--output", "RESULTS/b.csv"],  # outputs disagree
+])
+def test_an_output_spelled_unlike_the_tree_is_refused_before_any_target(commit_env, argv):
+    """On a target that ignores case, `--output Results/` is HEAD's `results/`: the
+    command writes under HEAD's spelling, the pullback looks under the declared one,
+    and an exclude such as `results*` discarded the output as scratch. Refused before
+    a target is chosen, naming the spelling to use."""
+    env = commit_env
+    (env["project"] / "results").mkdir()
+    (env["project"] / "results" / "keep.csv").write_text("k", encoding="utf-8")
+    _project_excludes(env, "results*")
+    (env["project"] / "Data").mkdir()
+    (env["project"] / "Data" / "in.csv").write_text("i", encoding="utf-8")
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", *argv, "--",
+        *_py(_write("results/r.csv", "r")),
+    ])
+    assert (status, run_id) == (EXIT_CONFLICT, None)
+    assert not env["target_state"].exists()
+
+
+@pytest.mark.parametrize("scratch", ["RESULTS*", "*.csv"])
+def test_an_output_the_command_spells_otherwise_is_kept_and_reported(commit_env, scratch):
+    """A command given `--output results/` that writes `RESULTS/a.csv` has, on a
+    target that ignores case, written the output under another spelling. A scratch
+    pattern matching that spelling once pruned it or called it scratch, and the clean
+    run deleted it. It is now an unexpected write: reported, and the tree keeps it."""
+    env = commit_env
+    _project_excludes(env, scratch)
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "results/", "--",
+        *_py(_write("RESULTS/a.csv", "a")),
+    ])
+    assert status == EXIT_CONFLICT
+    work = _summary(env["state"], run_id)["work"]
+    assert (work["state"], work["unexpected_paths"]) == ("retained", ["RESULTS/a.csv"])
+    assert (Path(work["tree"]) / "RESULTS" / "a.csv").read_text() == "a"
+
+
 def test_everything_under_a_directory_output_returns_even_globally_excluded_names(
     commit_env,
 ):
@@ -1403,6 +1529,12 @@ def _ps_device() -> Device:
     })
 
 
+def _piped_request(program: bytes) -> dict:
+    """The legacy request a runner program piped to `python -` carries."""
+    encoded = program.split(b"\n_LEGACY_REQUEST = '", 1)[1].split(b"'", 1)[0]
+    return json.loads(base64.b64decode(encoded))
+
+
 def _recorder(stdout: bytes):
     calls: list[dict] = []
 
@@ -1427,11 +1559,11 @@ def test_work_probe_pipes_the_runner_and_fails_closed(transport_cls, device, pyt
     calls, run = _recorder(json.dumps(answer).encode())
     monkeypatch.setattr(t, "_run", run)
     assert t.work_probe("D:\\remrun\\state\\work\\git\\p.git") == answer
-    command = calls[-1]["argv"][-1]
-    assert command.startswith(f"{python} - ")
-    request = json.loads(base64.b64decode(command.split(" - ", 1)[1]))
-    assert request == {"op": "work_probe", "path": "D:\\remrun\\state\\work\\git\\p.git"}
+    assert calls[-1]["argv"][-1] == f"{python} -"
     assert calls[-1]["input"].startswith(b"#!/usr/bin/env python3")
+    assert _piped_request(calls[-1]["input"]) == {
+        "op": "work_probe", "path": "D:\\remrun\\state\\work\\git\\p.git",
+    }
     for bad in ({**answer, "free_bytes": None}, {**answer, "total_bytes": 0}, {"git": "/g"}):
         _calls, run = _recorder(json.dumps(bad).encode())
         monkeypatch.setattr(t, "_run", run)
@@ -1456,10 +1588,10 @@ def test_output_scan_pipes_the_runner_and_fails_closed(
     calls, run = _recorder(json.dumps({"paths": ["out/link"]}).encode())
     monkeypatch.setattr(t, "_run", run)
     assert t.nonregular_paths("D:\\w\\tree", ["out/"]) == ["out/link"]
-    command = calls[-1]["argv"][-1]
-    assert command.startswith(f"{python} - ")
-    request = json.loads(base64.b64decode(command.split(" - ", 1)[1]))
-    assert request == {"op": "nonregular", "root": "D:\\w\\tree", "paths": ["out/"]}
+    assert calls[-1]["argv"][-1] == f"{python} -"
+    assert _piped_request(calls[-1]["input"]) == {
+        "op": "nonregular", "root": "D:\\w\\tree", "paths": ["out/"],
+    }
     for bad in (b"{}", b'{"paths": "out/link"}', b'{"paths": [""]}', b"not json"):
         _calls, run = _recorder(bad)
         monkeypatch.setattr(t, "_run", run)
@@ -1467,13 +1599,24 @@ def test_output_scan_pipes_the_runner_and_fails_closed(
             t.nonregular_paths("/w/tree", ["out/"])
 
 
-@pytest.mark.parametrize("transport_cls,device", [
+def _run_piped_runner(argv, input_bytes=None, timeout=None, on_stdout=None):  # noqa: ANN001
+    """A target's python, here: run the piped program as the remote `python -` would,
+    with whatever the command line passes after the `-`."""
+    extra = argv[-1].partition(" -")[2].split()
+    return subprocess.run([sys.executable, "-", *extra], input=input_bytes,
+                          capture_output=True, check=False, timeout=60)
+
+
+_SSH_TARGETS = [
     (SSHPowerShellTransport, _ps_device()),
     (SSHPosixTransport, Device.from_mapping("POSIX", {
         "kind": "ssh-posix", "os": "posix", "address_candidates": ["h"],
         "project_root": "/p", "state_root": "/s", "remote_python": "python3",
     })),
-])
+]
+
+
+@pytest.mark.parametrize("transport_cls,device", _SSH_TARGETS)
 def test_manifest_hands_scratch_patterns_to_the_target_runner(
     transport_cls, device, tmp_path, monkeypatch
 ):
@@ -1487,18 +1630,40 @@ def test_manifest_hands_scratch_patterns_to_the_target_runner(
         path.write_text(rel)
     t = transport_cls(device)
     t._address = "h"
-
-    def run(argv, input_bytes=None, timeout=None, on_stdout=None):  # noqa: ANN001
-        request = argv[-1].split(" - ", 1)[1]
-        return subprocess.run([sys.executable, "-", request], input=input_bytes,
-                              capture_output=True, check=False, timeout=60)
-
-    monkeypatch.setattr(t, "_run", run)
+    monkeypatch.setattr(t, "_run", _run_piped_runner)
     files = t.manifest(str(tmp_path), [".git/**"], 1 << 20, include_paths=["out/"],
                        unhashed=[".git/**", ".cache/**", "*.log"])
     assert {rel: entry.sha256 is not None for rel, entry in files.items()} == {
         "src/a.py": True, "src/run.log": False, "out/r.txt": True,
     }
+
+
+@pytest.mark.parametrize("transport_cls,device", _SSH_TARGETS)
+def test_many_patterns_keep_the_target_command_line_short(
+    transport_cls, device, tmp_path, monkeypatch
+):
+    """Windows OpenSSH may run the remote command through cmd.exe, which refuses a
+    line over 8,191 characters. A project with many excludes must still get its
+    manifest, so the patterns travel on stdin and every pattern still applies."""
+    from remrun.transport import _WINDOWS_REMOTE_COMMAND_LINE_LIMIT
+
+    for rel in ("src/a.py", "gen/d042/x.bin", "gen/d199/y.bin"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rel)
+    t = transport_cls(device)
+    t._address = "h"
+    commands: list[str] = []
+
+    def run(argv, input_bytes=None, timeout=None, on_stdout=None):  # noqa: ANN001
+        commands.append(argv[-1])
+        return _run_piped_runner(argv, input_bytes, timeout, on_stdout)
+
+    monkeypatch.setattr(t, "_run", run)
+    patterns = [f"gen/d{index:03d}/**" for index in range(200)]
+    files = t.manifest(str(tmp_path), patterns, 1 << 20, unhashed=patterns)
+    assert set(files) == {"src/a.py"}
+    assert commands and max(map(len, commands)) <= _WINDOWS_REMOTE_COMMAND_LINE_LIMIT
 
 
 def test_windows_seeding_uses_native_paths_and_long_path_git(commit_env, monkeypatch):

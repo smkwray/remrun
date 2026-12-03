@@ -88,7 +88,8 @@ outputs       -> ordinary pullback, limited to the --output paths; a symlink or 
                  file at or under one (target or local) is held: not pulled, its local
                  path untouched, the tree is kept, exit 2
 other writes  -> under the project's excludes: scratch, discarded
-                 anywhere else: reported, never pulled, the tree is kept, exit 2
+                 anywhere else, or an output in another spelling (`RESULTS/a.csv` for
+                 --output results/): reported, never pulled, the tree is kept, exit 2
 cleanup       -> the tree is removed only after exit 0, a clean verified pullback, no
                  unexpected writes and no held outputs; otherwise it is kept, and
                  pruned later
@@ -115,7 +116,9 @@ An `--input` that is not a regular file, or has a symlink at or above it in the 
 tree or in `HEAD`, is refused the same way: the overlay is written into `HEAD`'s
 checkout, where such a link would carry the write out of the private tree. A symlink or
 special file at, above or under an `--output`, in the working tree or in `HEAD`, is
-refused too: remrun returns only regular files.
+refused too: remrun returns only regular files. So is an `--output` spelled unlike the
+same path in `HEAD`, an `--input` or another `--output` (`Results/` beside `HEAD`'s
+`results/`): a target that ignores case or Unicode form takes them for one path.
 
 Refusals of one candidate (exit 2, nothing written to it; `--auto` tries the next):
 
@@ -266,6 +269,11 @@ exclude = [
 ```
 
 These paths are ignored by remrun's active reconciliation. Syncthing or project-specific tooling may still handle them.
+
+A pattern matches a path relative to the project root, with `/` between directories,
+and is case-sensitive on every OS, controller and target alike. `*` also matches `/`;
+`dir/**` covers a directory and everything in it. A pattern containing `\` is a
+configuration error, wherever it is set.
 
 ## Push guard
 

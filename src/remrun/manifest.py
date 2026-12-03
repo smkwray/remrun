@@ -59,6 +59,12 @@ def _is_directory_link(path: Path) -> bool:
 
 
 def should_exclude(rel_posix: str, patterns: Iterable[str]) -> bool:
+    """Whether a pattern matches project path ``rel_posix`` (``/``-separated, relative).
+
+    Case-sensitive on every OS, and ``*`` crosses ``/``. The target runner carries an
+    identical copy: ``fnmatch.fnmatch`` would fold case and separators on Windows, so
+    a target there would judge paths differently from its controller.
+    """
     rel = rel_posix.strip("/")
     for pattern in patterns:
         pat = pattern.strip()
@@ -68,9 +74,27 @@ def should_exclude(rel_posix: str, patterns: Iterable[str]) -> bool:
             prefix = pat[:-3].strip("/")
             if rel == prefix or rel.startswith(prefix + "/"):
                 return True
-        if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch("/" + rel, pat):
+        if fnmatch.fnmatchcase(rel, pat) or fnmatch.fnmatchcase("/" + rel, pat):
             return True
     return False
+
+
+def covers_directory(rel_dir: str, patterns: Iterable[str]) -> bool:
+    """Whether ``patterns`` exclude every path under directory ``rel_dir``.
+
+    Only a pattern ending in ``*`` can: once it matches the directory, or the directory
+    followed by ``/``, that ``*`` takes any rest. Sound, not complete: ``cache/?*``
+    covers everything in ``cache/`` but is not recognised, so that walk goes on.
+    """
+    rel = rel_dir.strip("/")
+    return any(
+        pat.endswith("*") and (
+            should_exclude(rel, [pat])
+            or fnmatch.fnmatchcase(rel + "/", pat)
+            or fnmatch.fnmatchcase("/" + rel + "/", pat)
+        )
+        for pat in (pattern.strip() for pattern in patterns)
+    )
 
 
 def path_identity(path: str) -> str:
@@ -157,14 +181,11 @@ def build_manifest(
 
     ``unhashed`` (a commit run's transfer excludes) marks scratch, which needs no
     content identity: a file one of these patterns matches is listed without a hash,
-    and a directory everything under which matches is not entered. Forced paths are
-    still hashed, and the directories holding them still walked.
+    and a directory they cover entirely (``covers_directory``) is not entered. Forced
+    paths are still hashed, and the directories holding them still walked.
     """
     exclude_patterns = list(exclude_patterns)
     scratch = [pattern for pattern in unhashed if pattern not in exclude_patterns]
-    # `*` crosses `/` in should_exclude, so a pattern ending in `*` that matches a
-    # directory matches every path under it; any other pattern is matched per file.
-    scratch_dirs = [pattern for pattern in scratch if pattern.strip().endswith("*")]
     scope = None if within is None else tuple(path_identity(path) for path in within)
     root = root.resolve()
     # A declared bootstrap lock input is an exact, opt-in exception to the
@@ -173,10 +194,14 @@ def build_manifest(
     # it, are retained.  No exclude pattern is changed for any other path.
     # A ``dir/`` entry (a commit run's directory --output) also keeps everything
     # under it.
-    forced = frozenset(path.strip("/") for path in include_paths if path)
-    forced_dirs = tuple(path for path in include_paths if path.endswith("/"))
+    # Compared by ``path_identity``: on a target that ignores case, the command's
+    # `Results/x` is in `--output results/`, so no spelling of an output or of a
+    # directory above one is pruned or left unhashed (over-keeping elsewhere is safe).
+    forced = frozenset(path_identity(path.strip("/")) for path in include_paths if path)
+    forced_dirs = tuple(path_identity(path) for path in include_paths if path.endswith("/"))
 
     def forced_or_descendant(rel: str) -> bool:
+        rel = path_identity(rel)
         return (
             rel in forced
             or any(path.startswith(rel + "/") for path in forced)
@@ -185,6 +210,9 @@ def build_manifest(
 
     def excluded(rel: str, patterns: list[str]) -> bool:
         return bool(patterns) and should_exclude(rel, patterns) and not forced_or_descendant(rel)
+
+    def scratch_dir(rel: str) -> bool:
+        return bool(scratch) and covers_directory(rel, scratch) and not forced_or_descendant(rel)
     manifest: Manifest = {}
     if not root.exists():
         return manifest
@@ -206,7 +234,7 @@ def build_manifest(
         kept_dirs = []
         for dirname in dirnames:
             rel = f"{rel_dir}/{dirname}" if rel_dir else dirname
-            if excluded(rel, exclude_patterns) or excluded(rel, scratch_dirs):
+            if excluded(rel, exclude_patterns) or scratch_dir(rel):
                 continue
             if scope is not None and not any(
                 path.startswith(path_identity(rel) + "/")

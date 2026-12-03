@@ -84,9 +84,23 @@ def _runner_source() -> bytes:
     return _RUNNER_SOURCE.encode("utf-8")
 
 
-def _runner_request(request: dict[str, Any]) -> str:
-    """A legacy runner request as one shell-safe base64 argv."""
-    return base64.b64encode(json.dumps(request).encode("utf-8")).decode("ascii")
+_RUNNER_REQUEST_SLOT = b"\n_LEGACY_REQUEST = None\n"
+
+
+def _runner_program(request: dict[str, Any]) -> bytes:
+    """The runner source carrying one legacy request, for ``python -`` on stdin.
+
+    The request rides in the piped program, so the target's command line stays a
+    constant ``python -`` however many patterns it holds; Windows OpenSSH may run
+    that line through cmd.exe, which caps it at 8,191 characters.
+    """
+    source = _runner_source()
+    if source.count(_RUNNER_REQUEST_SLOT) != 1:
+        raise TransportError("the runner source has no single legacy request slot")
+    encoded = base64.b64encode(json.dumps(request).encode("utf-8"))
+    return source.replace(
+        _RUNNER_REQUEST_SLOT, b"\n_LEGACY_REQUEST = '" + encoded + b"'\n"
+    )
 
 
 def _work_probe_result(proc: subprocess.CompletedProcess) -> dict[str, Any]:
@@ -111,11 +125,11 @@ def _work_probe_result(proc: subprocess.CompletedProcess) -> dict[str, Any]:
 
 def _work_tree_request(
     action: str, state_root: str, work_id: str, owner: str | None, unmarked: bool
-) -> str:
-    return _runner_request({
+) -> dict[str, Any]:
+    return {
         "op": "work_tree", "action": action, "state_root": state_root,
         "work_id": work_id, "owner": owner, "unmarked": unmarked,
-    })
+    }
 
 
 def _work_tree_result(proc: subprocess.CompletedProcess) -> dict[str, Any]:
@@ -2545,8 +2559,9 @@ class LocalSimTransport(BaseTransport):
     def work_probe(self, remote_path: str) -> dict[str, Any]:
         # The same runner op the SSH backends pipe to the target's python.
         proc = subprocess.run(
-            [sys.executable, "-", _runner_request({"op": "work_probe", "path": remote_path})],
-            input=_runner_source(), capture_output=True, check=False,
+            [sys.executable, "-"],
+            input=_runner_program({"op": "work_probe", "path": remote_path}),
+            capture_output=True, check=False,
             creationflags=_NO_WINDOW,
         )
         return _work_probe_result(proc)
@@ -2554,8 +2569,8 @@ class LocalSimTransport(BaseTransport):
     def nonregular_paths(self, remote_root: str, paths: Iterable[str]) -> list[str]:
         request = {"op": "nonregular", "root": remote_root, "paths": list(paths)}
         proc = subprocess.run(
-            [sys.executable, "-", _runner_request(request)],
-            input=_runner_source(), capture_output=True, check=False,
+            [sys.executable, "-"], input=_runner_program(request),
+            capture_output=True, check=False,
             creationflags=_NO_WINDOW,
         )
         return _nonregular_result(proc)
@@ -2565,9 +2580,9 @@ class LocalSimTransport(BaseTransport):
         unmarked: bool = False,
     ) -> dict[str, Any]:
         proc = subprocess.run(
-            [sys.executable, "-", _work_tree_request(action, state_root, work_id, owner, unmarked)],
-            input=_runner_source(), capture_output=True, check=False,
-            creationflags=_NO_WINDOW,
+            [sys.executable, "-"],
+            input=_runner_program(_work_tree_request(action, state_root, work_id, owner, unmarked)),
+            capture_output=True, check=False, creationflags=_NO_WINDOW,
         )
         return _work_tree_result(proc)
 
@@ -4696,23 +4711,25 @@ class SSHPosixTransport(_SSHCommon):
                 f"remote tree deletion failed: {proc.stderr.decode('utf-8', 'replace')}"
             )
 
+    def _runner(self, request: dict[str, Any]) -> subprocess.CompletedProcess:
+        """Run one legacy runner request on the target."""
+        # The runner source and the request reach the remote python on stdin.
+        address = self._address_or_resolve()
+        script = f"{shlex.quote(self.device.remote_python)} -"
+        return self._remote(address, script, input_bytes=_runner_program(request))
+
     def manifest(
         self, remote_root, exclude_patterns, hash_below_bytes=0, *, include_paths=(),
         unhashed=(),
     ) -> Manifest:  # noqa: ANN001
-        address = self._address_or_resolve()
-        request = base64.b64encode(json.dumps({
+        proc = self._runner({
             "op": "manifest",
             "root": remote_root,
             "exclude": list(exclude_patterns),
             "hash_below_bytes": int(hash_below_bytes),
             "include_paths": list(include_paths),
             "unhashed": list(unhashed),
-        }).encode("utf-8")).decode("ascii")
-        # Pipe runner source to the remote python via stdin; pass the request as
-        # a bare (base64, shell-safe) argv to python's "-" program.
-        script = f"{shlex.quote(self.device.remote_python)} - {request}"
-        proc = self._remote(address, script, input_bytes=_runner_source())
+        })
         if proc.returncode != 0:
             raise TransportError(
                 f"remote manifest failed: {proc.stderr.decode('utf-8', 'replace')}"
@@ -4724,36 +4741,27 @@ class SSHPosixTransport(_SSHCommon):
         return manifest_from_json(data)
 
     def hash_file(self, remote_path: str) -> str:
-        address = self._address_or_resolve()
-        request = base64.b64encode(json.dumps(
-            {"op": "hash_file", "path": remote_path}).encode("utf-8")).decode("ascii")
-        script = f"{shlex.quote(self.device.remote_python)} - {request}"
-        proc = self._remote(address, script, input_bytes=_runner_source())
+        proc = self._runner({"op": "hash_file", "path": remote_path})
         if proc.returncode != 0:
             raise TransportError(f"hash {remote_path} failed: "
                                  f"{proc.stderr.decode('utf-8', 'replace')}")
         return json.loads(proc.stdout.decode("utf-8", "replace") or "{}").get("sha256", "")
 
     def work_probe(self, remote_path: str) -> dict[str, Any]:
-        address = self._address_or_resolve()
-        request = _runner_request({"op": "work_probe", "path": remote_path})
-        script = f"{shlex.quote(self.device.remote_python)} - {request}"
-        return _work_probe_result(self._remote(address, script, input_bytes=_runner_source()))
+        return _work_probe_result(self._runner({"op": "work_probe", "path": remote_path}))
 
     def nonregular_paths(self, remote_root: str, paths: Iterable[str]) -> list[str]:
-        address = self._address_or_resolve()
-        request = _runner_request({"op": "nonregular", "root": remote_root, "paths": list(paths)})
-        script = f"{shlex.quote(self.device.remote_python)} - {request}"
-        return _nonregular_result(self._remote(address, script, input_bytes=_runner_source()))
+        return _nonregular_result(self._runner(
+            {"op": "nonregular", "root": remote_root, "paths": list(paths)}
+        ))
 
     def work_tree(
         self, action: str, state_root: str, work_id: str, owner: str | None,
         unmarked: bool = False,
     ) -> dict[str, Any]:
-        address = self._address_or_resolve()
-        request = _work_tree_request(action, state_root, work_id, owner, unmarked)
-        script = f"{shlex.quote(self.device.remote_python)} - {request}"
-        return _work_tree_result(self._remote(address, script, input_bytes=_runner_source()))
+        return _work_tree_result(
+            self._runner(_work_tree_request(action, state_root, work_id, owner, unmarked))
+        )
 
 
 class SSHPowerShellTransport(_SSHCommon):
@@ -5947,23 +5955,26 @@ class SSHPowerShellTransport(_SSHCommon):
                 f"remote tree deletion failed: {proc.stderr.decode('utf-8', 'replace')}"
             )
 
+    def _runner(self, request: dict[str, Any]) -> subprocess.CompletedProcess:
+        """Run one legacy runner request on the target."""
+        # The runner source and the request reach the remote python on stdin;
+        # the bare `python -` survives whether the default shell is pwsh or cmd.
+        address = self._address_or_resolve()
+        script = f"{self.device.remote_python} -"
+        return self._remote(address, script, input_bytes=_runner_program(request))
+
     def manifest(
         self, remote_root, exclude_patterns, hash_below_bytes=0, *, include_paths=(),
         unhashed=(),
     ) -> Manifest:  # noqa: ANN001
-        address = self._address_or_resolve()
-        request = base64.b64encode(json.dumps({
+        proc = self._runner({
             "op": "manifest",
             "root": remote_root,
             "exclude": list(exclude_patterns),
             "hash_below_bytes": int(hash_below_bytes),
             "include_paths": list(include_paths),
             "unhashed": list(unhashed),
-        }).encode("utf-8")).decode("ascii")
-        # Pipe runner source to the remote python via stdin; the base64 request is
-        # a bare, shell-safe argv that survives whether the shell is pwsh or cmd.
-        script = f"{self.device.remote_python} - {request}"
-        proc = self._remote(address, script, input_bytes=_runner_source())
+        })
         if proc.returncode != 0:
             raise TransportError(
                 f"remote manifest failed: {proc.stderr.decode('utf-8', 'replace')}"
@@ -5975,28 +5986,19 @@ class SSHPowerShellTransport(_SSHCommon):
         return manifest_from_json(data)
 
     def hash_file(self, remote_path: str) -> str:
-        address = self._address_or_resolve()
-        request = base64.b64encode(json.dumps(
-            {"op": "hash_file", "path": remote_path}).encode("utf-8")).decode("ascii")
-        script = f"{self.device.remote_python} - {request}"
-        proc = self._remote(address, script, input_bytes=_runner_source())
+        proc = self._runner({"op": "hash_file", "path": remote_path})
         if proc.returncode != 0:
             raise TransportError(f"hash {remote_path} failed: "
                                  f"{proc.stderr.decode('utf-8', 'replace')}")
         return json.loads(proc.stdout.decode("utf-8", "replace") or "{}").get("sha256", "")
 
     def work_probe(self, remote_path: str) -> dict[str, Any]:
-        address = self._address_or_resolve()
-        # The base64 request is a bare argv that survives a pwsh or cmd default shell.
-        request = _runner_request({"op": "work_probe", "path": remote_path})
-        script = f"{self.device.remote_python} - {request}"
-        return _work_probe_result(self._remote(address, script, input_bytes=_runner_source()))
+        return _work_probe_result(self._runner({"op": "work_probe", "path": remote_path}))
 
     def nonregular_paths(self, remote_root: str, paths: Iterable[str]) -> list[str]:
-        address = self._address_or_resolve()
-        request = _runner_request({"op": "nonregular", "root": remote_root, "paths": list(paths)})
-        script = f"{self.device.remote_python} - {request}"
-        return _nonregular_result(self._remote(address, script, input_bytes=_runner_source()))
+        return _nonregular_result(self._runner(
+            {"op": "nonregular", "root": remote_root, "paths": list(paths)}
+        ))
 
     def work_tree(
         self, action: str, state_root: str, work_id: str, owner: str | None,
@@ -6004,10 +6006,9 @@ class SSHPowerShellTransport(_SSHCommon):
     ) -> dict[str, Any]:
         # The same runner op as on POSIX targets: a failure to inspect or delete is
         # reported, never read as the tree being gone.
-        address = self._address_or_resolve()
-        request = _work_tree_request(action, state_root, work_id, owner, unmarked)
-        script = f"{self.device.remote_python} - {request}"
-        return _work_tree_result(self._remote(address, script, input_bytes=_runner_source()))
+        return _work_tree_result(
+            self._runner(_work_tree_request(action, state_root, work_id, owner, unmarked))
+        )
 
 
 def make_transport(device: Device) -> BaseTransport:

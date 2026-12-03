@@ -584,9 +584,10 @@ def test_manifest_pipes_runner_and_parses(monkeypatch):
     m = t.manifest("/root/p", ["scratch/**"], hash_below_bytes=64)
     assert "a.txt" in m
     assert m["a.txt"].sha256 == "deadbeef"
-    # Runner source was piped via stdin.
+    # Runner source and request were piped via stdin; the command line is constant.
     assert rec.calls[-1]["input"].startswith(b"#!/usr/bin/env python3")
-    assert " - " in rec.scripts[-1]  # python3 - <b64>
+    assert b"\n_LEGACY_REQUEST = '" in rec.calls[-1]["input"]
+    assert rec.scripts[-1].endswith("python3 -")
 
 
 def test_versioned_runner_install_and_rpc_use_framed_stdin(monkeypatch):

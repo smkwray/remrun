@@ -1,11 +1,11 @@
 """The remote runner must produce a manifest identical to the local builder.
 
-This runs the *actual* runner.py as a subprocess (it is self-contained), which
-validates the remote manifest path without needing a live SSH host.
+This pipes the *actual* runner.py, carrying its request, to a `python -` subprocess
+as the SSH backends do (it is self-contained), which validates the remote manifest
+path without needing a live SSH host.
 """
 from __future__ import annotations
 
-import base64
 import json
 import os
 import subprocess
@@ -18,19 +18,20 @@ from remrun.config import global_excludes, load_config
 from remrun.manifest import build_manifest
 from remrun.remote import runner as remote_runner
 from remrun.state import manifest_to_json
+from remrun.transport import _runner_program
 
-RUNNER = Path(__file__).resolve().parents[1] / "src" / "remrun" / "remote" / "runner.py"
+def _pipe(request: dict) -> dict:
+    """Run one legacy request as a target does: the program on stdin to `python -`."""
+    proc = subprocess.run(
+        [sys.executable, "-"], input=_runner_program(request), capture_output=True,
+        check=True,
+    )
+    return json.loads(proc.stdout)
 
 
 def run_runner(root: Path, exclude, hash_below):
-    req = base64.b64encode(json.dumps(
-        {"op": "manifest", "root": str(root), "exclude": list(exclude),
-         "hash_below_bytes": hash_below}
-    ).encode()).decode()
-    proc = subprocess.run(
-        [sys.executable, str(RUNNER), req], capture_output=True, text=True, check=True
-    )
-    return json.loads(proc.stdout)
+    return _pipe({"op": "manifest", "root": str(root), "exclude": list(exclude),
+                  "hash_below_bytes": hash_below})
 
 
 def test_runner_exclude_matcher_preserves_codex_project_policy():
@@ -71,11 +72,7 @@ def test_runner_manifest_matches_local_builder(tmp_path: Path):
 
 
 def test_runner_probe():
-    req = base64.b64encode(json.dumps({"op": "probe"}).encode()).decode()
-    proc = subprocess.run(
-        [sys.executable, str(RUNNER), req], capture_output=True, text=True, check=True
-    )
-    data = json.loads(proc.stdout)
+    data = _pipe({"op": "probe"})
     assert "os" in data and "python" in data
 
 

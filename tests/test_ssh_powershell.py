@@ -1243,10 +1243,10 @@ def test_manifest_pipes_runner_and_parses(monkeypatch):
     monkeypatch.setattr(t, "_run", rec)
     m = t.manifest("C:\\proj", ["scratch/**"], hash_below_bytes=64)
     assert m["a.txt"].sha256 == "deadbeef"
-    # Manifest runs python directly (not -EncodedCommand), runner piped via stdin.
-    cmd = rec.commands[-1]
-    assert cmd.startswith("python - ")
+    # Manifest runs python directly (not -EncodedCommand); runner and request on stdin.
+    assert rec.commands[-1] == "python -"
     assert rec.calls[-1]["input"].startswith(b"#!/usr/bin/env python3")
+    assert b"\n_LEGACY_REQUEST = '" in rec.calls[-1]["input"]
 
 
 def test_versioned_runner_install_and_rpc_use_framed_stdin(monkeypatch):

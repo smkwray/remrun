@@ -420,7 +420,9 @@ exclude = [".scratch/**", "*.bak"]
 They apply to project runs (`run`, `plan`, `bench`), after `defaults.toml`
 `global_exclude` and before the project's own `[transfer] exclude`. `exclude` is the only
 key this table accepts; any other key, or a value that is not a list of non-empty pattern
-strings, is a configuration error. Named `remrun sync` trees use only `global_exclude`.
+strings, is a configuration error, as is a pattern containing `\` (patterns separate
+directories with `/` and match case-sensitively on every OS). Named `remrun sync` trees use
+only `global_exclude`.
 
 ## Project config
 

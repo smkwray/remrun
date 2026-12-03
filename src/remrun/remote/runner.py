@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import uuid
 
 RUNNER_FORMAT = "remrun-runner-v1"
@@ -39,6 +40,9 @@ RUNNER_PROTOCOLS = [1]
 AUTHORITY_SCHEMA_VERSION = 5
 DEFAULT_LEASE_SECONDS = 120
 FRAME_MAGIC = b"RRFRAME2"
+# Piped to ``python -``, this source arrives with the next line rewritten to carry one
+# legacy request (base64 JSON), so no request rides on the target's command line.
+_LEGACY_REQUEST = None
 MAX_HEADER_BYTES = 1 << 20
 NETWORK_FILESYSTEMS = {
     "9p", "afpfs", "cifs", "fuse.sshfs", "nfs", "nfs4", "smb", "smb2", "smbfs", "sshfs",
@@ -521,6 +525,9 @@ def _read_fd_stream_exact(stream, length: int) -> bytes:
 
 
 def should_exclude(rel_posix: str, patterns) -> bool:
+    """The controller's ``manifest.should_exclude``: case-sensitive on every OS
+    (``fnmatch.fnmatch`` folds case and separators on Windows), so a target judges a
+    path exactly as its controller does."""
     rel = rel_posix.strip("/")
     for pattern in patterns:
         pat = pattern.strip()
@@ -530,9 +537,29 @@ def should_exclude(rel_posix: str, patterns) -> bool:
             prefix = pat[:-3].strip("/")
             if rel == prefix or rel.startswith(prefix + "/"):
                 return True
-        if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch("/" + rel, pat):
+        if fnmatch.fnmatchcase(rel, pat) or fnmatch.fnmatchcase("/" + rel, pat):
             return True
     return False
+
+
+def covers_directory(rel_dir: str, patterns) -> bool:
+    """The controller's ``manifest.covers_directory``: every path under ``rel_dir``
+    is excluded, because a pattern ending in ``*`` matches the directory or the
+    directory followed by ``/``."""
+    rel = rel_dir.strip("/")
+    return any(
+        pat.endswith("*") and (
+            should_exclude(rel, [pat])
+            or fnmatch.fnmatchcase(rel + "/", pat)
+            or fnmatch.fnmatchcase("/" + rel + "/", pat)
+        )
+        for pat in (pattern.strip() for pattern in patterns)
+    )
+
+
+def path_identity(path: str) -> str:
+    """The controller's ``manifest.path_identity``: NFC, then case-folded."""
+    return unicodedata.normalize("NFC", path).casefold()
 
 
 def sha256_file(path: str) -> str:
@@ -569,14 +596,15 @@ def build_manifest(
         return files
     excludes = list(excludes)
     # Scratch (a commit run's transfer excludes) is listed without a hash; a directory
-    # everything under which a pattern ending in `*` matches is not entered.
+    # the scratch patterns cover entirely is not entered.
     scratch = [pattern for pattern in unhashed if pattern not in excludes]
-    scratch_dirs = [pattern for pattern in scratch if pattern.strip().endswith("*")]
-    forced = frozenset(path.strip("/") for path in include_paths if path)
     # A ``dir/`` entry keeps everything under it (a commit run's directory output).
-    forced_dirs = tuple(path for path in include_paths if path.endswith("/"))
+    # Compared by identity, so no spelling of an output or its ancestors is dropped.
+    forced = frozenset(path_identity(path.strip("/")) for path in include_paths if path)
+    forced_dirs = tuple(path_identity(path) for path in include_paths if path.endswith("/"))
 
     def forced_or_descendant(rel: str) -> bool:
+        rel = path_identity(rel)
         return (
             rel in forced
             or any(path.startswith(rel + "/") for path in forced)
@@ -585,6 +613,9 @@ def build_manifest(
 
     def excluded(rel: str, patterns) -> bool:
         return bool(patterns) and should_exclude(rel, patterns) and not forced_or_descendant(rel)
+
+    def scratch_dir(rel: str) -> bool:
+        return bool(scratch) and covers_directory(rel, scratch) and not forced_or_descendant(rel)
 
     def walk_error(error):
         raise RunnerError(f"manifest walk failed: {error}")
@@ -596,7 +627,7 @@ def build_manifest(
         kept_dirs = []
         for name in dirnames:
             rel = f"{rel_dir}/{name}" if rel_dir else name
-            if excluded(rel, excludes) or excluded(rel, scratch_dirs):
+            if excluded(rel, excludes) or scratch_dir(rel):
                 continue
             try:
                 if _is_directory_link(os.path.join(dirpath, name)):
@@ -4237,11 +4268,11 @@ def work_tree(request: dict) -> dict:
         return {"status": "refused", "reason": str(exc)}
 
 
-def legacy_main(argv) -> int:
-    if len(argv) < 2:
+def legacy_main() -> int:
+    if _LEGACY_REQUEST is None:
         sys.stderr.write("remrun-runner: missing request\n")
         return 2
-    request = json.loads(base64.b64decode(argv[1]).decode("utf-8"))
+    request = json.loads(base64.b64decode(_LEGACY_REQUEST).decode("utf-8"))
     operation = request.get("op")
     if operation == "manifest":
         files = build_manifest(
@@ -4301,7 +4332,7 @@ def main(argv) -> int:
         return resource_owner_detached_main(argv[2])
     if len(argv) == 3 and argv[1] == "resource-operation":
         return resource_operation_main(argv[2])
-    return legacy_main(argv)
+    return legacy_main()
 
 
 if __name__ == "__main__":

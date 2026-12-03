@@ -165,13 +165,25 @@ def _deployment_excludes(devices_doc: dict[str, Any]) -> list[str]:
             "devices.toml [transfer] supports only `exclude`; unsupported key(s): "
             + ", ".join(unsupported)
         )
-    patterns = transfer.get("exclude", [])
+    return exclude_patterns(transfer.get("exclude", []), "devices.toml [transfer] exclude")
+
+
+def exclude_patterns(patterns: Any, where: str) -> list[str]:
+    """``patterns`` from ``where`` as a list of non-empty pattern strings; else raise.
+
+    Patterns match ``/``-separated project paths, case-sensitively, on every OS. A
+    backslash is refused rather than matched as the literal character it would be.
+    """
     if not isinstance(patterns, list) or not all(
         isinstance(item, str) and item.strip() for item in patterns
     ):
-        raise ValueError(
-            "devices.toml [transfer] exclude must be a list of non-empty pattern strings"
-        )
+        raise ValueError(f"{where} must be a list of non-empty pattern strings")
+    for pattern in patterns:
+        if "\\" in pattern:
+            raise ValueError(
+                f"{where}: pattern {pattern!r} contains a backslash; exclude patterns "
+                "separate directories with /"
+            )
     return list(patterns)
 
 
@@ -269,7 +281,9 @@ def expand_path(path: str) -> Path:
 def global_excludes(config: RemrunConfig) -> list[str]:
     """Default active-surface excludes from defaults.toml [transfer]."""
     transfer = config.defaults.get("transfer", {})
-    return list(transfer.get("global_exclude", []))
+    return exclude_patterns(
+        transfer.get("global_exclude", []), "defaults.toml [transfer] global_exclude"
+    )
 
 
 def _enabled_device_names(config: RemrunConfig) -> list[str]:
@@ -446,7 +460,9 @@ def resolve_excludes(config: RemrunConfig, project_config: dict[str, Any]) -> li
             merged.append(pattern)
             seen.add(pattern)
     project_transfer = project_config.get("transfer", {}) if project_config else {}
-    for pattern in project_transfer.get("exclude", []):
+    for pattern in exclude_patterns(
+        project_transfer.get("exclude", []), "do/remrun/remrun.toml [transfer] exclude"
+    ):
         if pattern not in seen:
             merged.append(pattern)
             seen.add(pattern)

@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 
 from .config import (
     RemrunConfig, case_insensitive, casefold_collisions, current_os_key, device_os_key,
-    expand_path, global_excludes, load_retention,
+    exclude_patterns, expand_path, global_excludes, load_retention,
 )
 from .manifest import FileEntry, Manifest, build_manifest
 from .models import Device
@@ -331,7 +331,7 @@ def run_sync_result(config: RemrunConfig, *, arg: str, device_name: str,
         except NotImplementedError:
             pass
 
-    excludes = list(global_excludes(config)) + list(extra_excludes or [])
+    excludes = global_excludes(config) + exclude_patterns(list(extra_excludes or []), "--exclude")
     reporter.event("sync", tree=mapping.tree, device=device_name, direction=direction,
                    authority=authority, local=str(mapping.local_root), remote=remote_root)
 

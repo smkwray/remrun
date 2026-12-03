@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -451,7 +452,8 @@ def test_a_windows_tree_that_can_be_neither_inspected_nor_deleted_keeps_its_reco
 
     def windows_host_denying_access(address, script, input_bytes=None, **kwargs):  # noqa: ANN001, ANN003
         if input_bytes is not None:  # the runner, piped to the target's python
-            sent.append(json.loads(base64.b64decode(script.split()[-1])))
+            slot = re.search(rb"\n_LEGACY_REQUEST = '([^']+)'\n", input_bytes)
+            sent.append(json.loads(base64.b64decode(slot.group(1))))
             return subprocess.CompletedProcess(
                 script, 1, b"", b"PermissionError: [WinError 5] Access is denied")
         # Remove-Item -ErrorAction SilentlyContinue fails quietly, and Test-Path

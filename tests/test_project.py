@@ -227,6 +227,28 @@ def test_shipped_transfer_defaults_offer_no_large_file_warning():
     assert "large_file_warn_above_mb" not in shipped["transfer"]
 
 
+@pytest.mark.parametrize("where", ["defaults.toml", "devices.toml", "remrun.toml"])
+def test_a_backslash_in_an_exclude_pattern_is_refused(tmp_path: Path, where):
+    """Patterns match `/`-separated paths case-sensitively on controller and target
+    alike, where a backslash is a literal no Windows path holds: `cache\\*.csv` would
+    silently match nothing. Wherever it is configured, it is refused at load."""
+    from remrun.config import load_config
+
+    bad = '"cache\\\\*.csv"'  # TOML for cache\*.csv
+    extra = {where: ", " + bad}
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "defaults.toml").write_text(
+        f'[transfer]\nglobal_exclude = [".git/**"{extra.get("defaults.toml", "")}]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "config" / "devices.toml").write_text(
+        f'[transfer]\nexclude = ["x/**"{extra.get("devices.toml", "")}]\n', encoding="utf-8"
+    )
+    project = {"transfer": {"exclude": ["cache\\*.csv"] if where == "remrun.toml" else []}}
+    with pytest.raises(ValueError, match=f"{where}.*backslash"):
+        resolve_excludes(load_config(tmp_path), project)
+
+
 def test_push_limits_project_overrides_defaults_and_rejects_malformed(tmp_path: Path):
     from remrun.config import push_limits
 
