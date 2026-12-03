@@ -1208,16 +1208,20 @@ def _retirement_state(row: dict, snapshot: dict[int, ProcessRow]) -> tuple[str, 
         if (os.name != "nt" or kind != "windows_job_v2" or not isinstance(token, str)
                 or not _SAFE.fullmatch(token) or row.get("owner_key") != _win_job_name(token)):
             return "live", "the Windows Job Object keeper is running"
-        handle = _win_open_job(row["owner_key"])
-        if handle is None:
-            return "live", "the Windows Job Object keeper is running"
         try:
-            if _identity_state(row["owner_pid"], row["owner_identity"]) != "match":
-                return "cannot prove ended", "the Windows Job Object keeper generation is unavailable"
-            if _win_job_pids(handle):
-                return "live", "the verified Windows Job Object has live members"
-        finally:
-            _win_close(handle)
+            handle = _win_open_job(row["owner_key"])
+            if handle is None:
+                return "live", "the Windows Job Object keeper is running"
+            try:
+                keeper = _identity_state(row["owner_pid"], row["owner_identity"])
+                if keeper in {"missing", "mismatch"}:
+                    return "cannot prove ended", "the Windows Job Object keeper ended during the check"
+                if keeper != "match" or _win_job_pids(handle):
+                    return "live", "the Windows Job Object keeper is running"
+            finally:
+                _win_close(handle)
+        except Exception as exc:  # noqa: BLE001 - a failed probe never outweighs a live keeper
+            return "live", f"the Windows Job Object keeper is running; its job could not be read: {exc}"
         return "ended", "the verified Windows Job Object is empty and the root ended"
     if "match" in states.values():
         return "live", "a registered process generation is still present"
@@ -1272,6 +1276,14 @@ def _report_text(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _text_or_bytes(data: bytes) -> str | bytes:
+    """SQLite TEXT as str, or its raw bytes when not UTF-8: one bad row stays one row."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+
+
 def _retire_table_locked(
     conn: sqlite3.Connection, table: str, snapshot: dict[int, ProcessRow] | None, *,
     controller: str | None, dry_run: bool = False, row_id: str | None = None,
@@ -1288,9 +1300,16 @@ def _retire_table_locked(
         raise RegistryError("unsupported active-job table")
     cursor = conn.cursor()
     cursor.row_factory = sqlite3.Row
-    rows = cursor.execute(
-        f"SELECT * FROM {table} ORDER BY token LIMIT ?", (MAX_DB_ROWS_READ,)
-    ).fetchall()
+    # Undecodable text would otherwise abort the whole fetch before any row is judged;
+    # as bytes it fails the per-row type check below and is reported and kept.
+    text_factory = conn.text_factory
+    conn.text_factory = _text_or_bytes
+    try:
+        rows = cursor.execute(
+            f"SELECT * FROM {table} ORDER BY token LIMIT ?", (MAX_DB_ROWS_READ,)
+        ).fetchall()
+    finally:
+        conn.text_factory = text_factory
     if len(rows) > MAX_ACTIVE_JOBS:
         raise RegistryError(f"{table} exceeds its hard row bound")
     expected_schema = REGISTRY_SCHEMA if table == LEGACY_TABLE else OWNED_REGISTRY_SCHEMA

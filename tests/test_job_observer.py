@@ -1918,3 +1918,78 @@ def test_unsupported_and_malformed_rows_are_kept_while_the_rest_proceed(
         assert conn.execute("SELECT token FROM owned_jobs_v2 WHERE token=?", (token,)).fetchone()
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("failure", ["open", "members"])
+def test_windows_probe_error_after_a_live_keeper_keeps_the_row_live(
+    tmp_path, monkeypatch, capsys, failure
+):
+    # The keeper that holds the Job Object is running: positive evidence the job may
+    # be live. A failed read of the job afterwards must not turn that into doubt an
+    # operator could confirm away.
+    token = "generation"
+    child = observer.ProcessRow(300, 1, "windows:300:100", 100, 0, 0, 1)
+    keeper = observer.ProcessRow(302, 1, "windows:302:101", 101, 0, 0, 1)
+    observer._register(tmp_path, _metadata().payload(), child, token=token,
+                       owner_kind="windows_job_v2", owner_key=observer._win_job_name(token),
+                       owner_process=keeper, witness=keeper)
+
+    def denied(*_args):
+        raise OSError(5, "Access is denied")
+
+    monkeypatch.setattr(observer.os, "name", "nt")
+    monkeypatch.setattr(observer, "_processes", lambda: {302: keeper})
+    monkeypatch.setattr(observer, "_win_open_job", denied if failure == "open" else lambda _n: 1)
+    monkeypatch.setattr(observer, "_win_job_pids",
+                        denied if failure == "members" else lambda _h: set())
+    monkeypatch.setattr(observer, "_win_close", lambda _handle: None)
+    monkeypatch.setattr(observer, "_state_root", lambda _root: tmp_path)
+    base = ["query", "--state-root", str(tmp_path), "--controller", "CTRL"]
+    assert observer.main([*base, "--retire-ended"]) == 0
+    row, = json.loads(capsys.readouterr().out)["retirements"]
+    assert row["status"] == "live"
+    assert observer.main([*base, "--retire-row", row["row_id"], "--confirmed-ended"]) == 0
+    assert json.loads(capsys.readouterr().out)["errors"][0]["kind"] == "not_retired"
+    assert len(observer._read_records(tmp_path)[0]) == 1
+
+
+def test_undecodable_text_row_is_isolated_and_kept(tmp_path, monkeypatch, capsys):
+    # Text that is not UTF-8 used to abort reading the whole table before any row was
+    # judged, blocking the sweep and every registration on the target.
+    platform_id = {"macos": "darwin"}.get(observer._platform_name(), observer._platform_name())
+    ended = observer.ProcessRow(900002, 1, f"{platform_id}:900002:100", 100, 0, 0, 1)
+    observer._register(tmp_path, _metadata().payload(), ended, owner_kind="posix_pgid",
+                       owner_key="900002", owner_process=ended, witness=ended, token="ended")
+    conn = observer._writer(tmp_path)
+    try:
+        conn.execute(
+            "INSERT INTO owned_jobs_v2 SELECT 'badtext',schema,CAST(X'ff' AS TEXT),project,"
+            "source_controller,target,phase,command_label,command_sha256,member_count,"
+            "root_pid,root_identity,started_at_ns,owner_kind,owner_key,owner_pid,"
+            "owner_identity,witness_pid,witness_identity FROM owned_jobs_v2 WHERE token='ended'"
+        )
+    finally:
+        conn.close()
+
+    def absent(_pid, _sig):
+        raise ProcessLookupError()
+
+    monkeypatch.setattr(observer, "_processes", lambda: {})
+    monkeypatch.setattr(observer.os, "kill", absent)
+    monkeypatch.setattr(observer.os, "killpg", absent, raising=False)
+    assert observer.main(["query", "--state-root", str(tmp_path), "--controller", "CTRL",
+                          "--retire-ended"]) == 0
+    report = json.loads(capsys.readouterr().out)["retirements"]
+    assert sorted(row["status"] for row in report) == ["retired", "unsupported"]
+    monkeypatch.undo()
+    current = observer._processes()[os.getpid()]
+    observer._register(tmp_path, _metadata().payload(), current,
+                       owner_kind="controller_operation",
+                       owner_key=f"{current.pid}:{current.identity}")
+    conn = observer._writer(tmp_path)
+    try:
+        assert conn.execute(
+            "SELECT hex(job_id), typeof(job_id) FROM owned_jobs_v2 WHERE token='badtext'"
+        ).fetchone() == ("FF", "text")
+    finally:
+        conn.close()
