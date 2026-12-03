@@ -3921,6 +3921,22 @@ def work_probe(path):
 
 _WORK_TREE_ID = re.compile(r"[0-9a-f]{10}")
 _REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+# Where the platform can, every step below the state root goes through a directory
+# opened without following links, so nothing renamed or relinked after the checks can
+# redirect a measurement or a removal. Windows has no such calls: there the checks are
+# made by path, and again just before a removal.
+_PINNED = (
+    os.name != "nt" and os.open in os.supports_dir_fd and os.scandir in os.supports_fd
+    and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+)
+_DIR_FLAGS = (
+    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+
+
+class _Refused(Exception):
+    """A work tree check that refuses; nothing has been changed."""
 
 
 def _linked(info) -> bool:
@@ -3930,34 +3946,172 @@ def _linked(info) -> bool:
     )
 
 
-def _freed_bytes(root: str) -> int:
-    """Bytes that removing ``root`` frees: each file once, and none for a file that is
-    also hard-linked from outside ``root`` (git objects shared with the target's cache).
-    Links are never followed; an entry that cannot be inspected raises."""
+def _same_path(a: str, b: str) -> bool:
+    """Equal paths, whether or not Windows gave either one its long-path prefix."""
+    def plain(path: str) -> str:
+        if path.startswith("\\\\?\\UNC\\"):
+            path = "\\\\" + path[8:]
+        elif path.startswith("\\\\?\\"):
+            path = path[4:]
+        return os.path.normcase(path)
+    return plain(a) == plain(b)
+
+
+def _open_below(parent_fd: int, name: str):
+    """``name`` in ``parent_fd`` opened as a directory without following a link."""
+    try:
+        return os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR, errno.EMLINK}:
+            raise _Refused(f"{name} is a link or not a directory") from exc
+        raise
+
+
+def _pinned_tree(root: str, work_id: str):
+    """``(work_fd, tree_fd)`` for ``<root>/work/<id>``, or ``None`` when absent. The state
+    root may be a link; ``work`` and ``<id>`` are opened without following one."""
+    root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                      | getattr(os, "O_CLOEXEC", 0))
+    try:
+        work_fd = _open_below(root_fd, "work")
+    finally:
+        os.close(root_fd)
+    if work_fd is None:
+        return None
+    try:
+        tree_fd = _open_below(work_fd, work_id)
+    except BaseException:
+        os.close(work_fd)
+        raise
+    if tree_fd is None:
+        os.close(work_fd)
+        return None
+    return work_fd, tree_fd
+
+
+def _tree_by_path(root: str, work_id: str):
+    """``<root>/work/<id>`` once ``work`` and ``<id>`` are plain directories whose real
+    path lies under the real state root, or ``None`` when absent."""
+    work_root = os.path.join(root, "work")
+    path = os.path.join(work_root, work_id)
+    for item in (work_root, path):
+        try:
+            info = os.lstat(item)
+        except FileNotFoundError:
+            return None
+        if _linked(info) or not stat.S_ISDIR(info.st_mode):
+            raise _Refused(f"{item} is a link or not a directory")
+    real = os.path.join(os.path.realpath(root), "work", work_id)
+    if not _same_path(os.path.realpath(path), real):
+        raise _Refused(f"{path} resolves outside {real}")
+    return path
+
+
+def _marker(name: str, dir_fd=None):
+    """The owner marker's text, or ``None`` when the tree has none."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        if dir_fd is None:  # by path, where opening follows a link: look first
+            info = os.lstat(name)
+            if _linked(info) or not stat.S_ISREG(info.st_mode):
+                raise _Refused("its owner marker is not a regular file")
+        fd = os.open(name, flags, dir_fd=dir_fd) if dir_fd is not None else os.open(name, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.EMLINK}:
+            raise _Refused("its owner marker is a link") from exc
+        raise
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 256 or _linked(info):
+            raise _Refused("its owner marker is not a regular file")
+        return handle.read().decode("ascii", "replace")
+
+
+def _entries(directory):
+    with os.scandir(directory) as found:
+        return [(entry.name, entry.stat(follow_symlinks=False)) for entry in found]
+
+
+def _freed_bytes(top, open_dir) -> int:
+    """Bytes that removing the tree ``top`` frees: each file once, and none for a file
+    also hard-linked from outside it (git objects shared with the target's cache).
+    ``open_dir(parent, name)`` reaches a subdirectory; links are never followed, and an
+    entry that cannot be inspected raises."""
     total = 0
     shared: dict = {}
-    pending = [root]
-    while pending:
-        with os.scandir(pending.pop()) as entries:
-            for entry in entries:
-                # A real lstat: on Windows only it fills st_nlink and st_ino.
-                info = os.lstat(entry.path)
-                if _linked(info):
-                    continue
-                if stat.S_ISDIR(info.st_mode):
-                    pending.append(entry.path)
-                elif stat.S_ISREG(info.st_mode):
-                    if info.st_nlink > 1 and info.st_ino:
-                        item = shared.setdefault(
-                            (info.st_dev, info.st_ino), [info.st_size, info.st_nlink, 0]
-                        )
-                        item[2] += 1
-                    else:
-                        total += info.st_size
+
+    def walk(directory) -> None:
+        nonlocal total
+        for name, info in _entries(directory):
+            if _linked(info):
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                with open_dir(directory, name) as child:
+                    walk(child)
+            elif stat.S_ISREG(info.st_mode):
+                if os.name == "nt":  # scandir leaves st_nlink and st_ino empty there
+                    info = os.lstat(os.path.join(directory, name))
+                if info.st_nlink > 1 and info.st_ino:
+                    item = shared.setdefault((info.st_dev, info.st_ino),
+                                             [info.st_size, info.st_nlink, 0])
+                    item[2] += 1
+                else:
+                    total += info.st_size
+
+    walk(top)
     return total + sum(size for size, links, seen in shared.values() if seen >= links)
 
 
-def _remove_tree(path: str) -> None:
+class _BelowFd:
+    """A subdirectory opened without following a link, closed on exit."""
+
+    def __init__(self, parent: int, name: str) -> None:
+        self.fd = os.open(name, _DIR_FLAGS, dir_fd=parent)
+
+    def __enter__(self) -> int:
+        return self.fd
+
+    def __exit__(self, *exc) -> None:
+        os.close(self.fd)
+
+
+class _BelowPath:
+    def __init__(self, parent: str, name: str) -> None:
+        self.path = os.path.join(parent, name)
+
+    def __enter__(self) -> str:
+        return self.path
+
+    def __exit__(self, *exc) -> None:
+        return None
+
+
+def _clear(fd: int) -> None:
+    """Remove everything in the directory open at ``fd``, never following a link."""
+    for name, info in _entries(fd):
+        if stat.S_ISDIR(info.st_mode) and not _linked(info):
+            with _BelowFd(fd, name) as child:
+                _clear(child)
+            os.rmdir(name, dir_fd=fd)
+        else:
+            os.unlink(name, dir_fd=fd)
+
+
+def _remove_tree(work_fd: int, work_id: str, tree_fd: int) -> None:
+    """Empty the tree checked at ``tree_fd``, then remove its name from ``work`` only
+    while that name is still the same directory."""
+    _clear(tree_fd)
+    if not os.path.samestat(os.stat(work_id, dir_fd=work_fd, follow_symlinks=False),
+                            os.fstat(tree_fd)):
+        raise OSError(f"{work_id} was replaced while it was being removed")
+    os.rmdir(work_id, dir_fd=work_fd)
+
+
+def _remove_tree_by_path(path: str) -> None:
     """Remove ``path`` recursively; raise unless it is gone afterwards."""
     errors: list = []
 
@@ -3981,64 +4135,95 @@ def _remove_tree(path: str) -> None:
     raise OSError(f"{path} remains after removal{detail}")
 
 
+def _owned(found, owner, unmarked: bool) -> bool:
+    """Whether the tree is the record's: its marker is ``owner``. A tree without a marker
+    was seeded before markers existed (or by an older controller) and is the record's
+    only when the record expects none and ``unmarked`` allows it; ``False`` then means
+    "leave it, it is unmarked". Any other mismatch refuses."""
+    if found is not None:
+        if found != owner:
+            raise _Refused("its owner marker names another run's tree")
+        return True
+    if owner is not None:
+        raise _Refused("it has no owner marker, so this record's run did not make it")
+    return bool(unmarked)
+
+
 def work_tree(request: dict) -> dict:
     """Mark, measure or remove one commit run's private tree, ``<state_root>/work/<id>``.
 
-    ``mark`` creates the tree's directory, never adopting one that exists, and writes
-    its owner marker. ``size`` and ``remove`` act only on a plain directory: the state
-    root may itself be a link, but ``work`` and ``<id>`` must not be symlinks, junctions
-    or other reparse points, and the tree's real path must be ``<real state root>/work/
-    <id>``. A tree whose marker names another owner, or that has a marker when none is
-    expected, belongs to another run. Each of these is refused with a reason and nothing
-    is changed. A tree that is not there is ``absent``; one that cannot be inspected or
-    removed raises.
+    ``mark`` creates the tree's directory, never adopting one that exists (``refused``),
+    and writes its owner marker. ``size`` and ``remove`` act only on a plain directory:
+    the state root may itself be a link, but ``work`` and ``<id>`` must not be symlinks,
+    junctions or other reparse points and must lie under the real state root. A tree
+    whose marker names another owner is refused. A tree with no marker is reported
+    ``unmarked`` with its size unless the request's ``unmarked`` allows it and its record
+    expects no marker. A tree that is not there is ``absent``; one that cannot be
+    inspected or removed raises.
     """
     action, root, work_id = request["action"], request["state_root"], request["work_id"]
-    owner = request.get("owner")
+    owner, unmarked = request.get("owner"), bool(request.get("unmarked"))
     if not isinstance(work_id, str) or not _WORK_TREE_ID.fullmatch(work_id):
         return {"status": "refused", "reason": "not a work id remrun allocates"}
     if not isinstance(root, str) or not os.path.isabs(root):
         return {"status": "refused", "reason": f"state root {root!r} is not absolute"}
+    if action not in {"mark", "size", "remove"}:
+        return {"status": "refused", "reason": f"unknown action {action!r}"}
     work_root = os.path.join(root, "work")
     path = os.path.join(work_root, work_id)
-    marker = os.path.join(path, "owner")
-    if action == "mark":
-        if not isinstance(owner, str) or not owner:
-            return {"status": "refused", "reason": "no owner to mark the tree with"}
-        os.makedirs(work_root, exist_ok=True)
-        if _linked(os.lstat(work_root)):
-            return {"status": "refused", "reason": f"{work_root} is a link"}
-        os.mkdir(path)
-        with open(marker, "x", encoding="ascii") as handle:
-            handle.write(owner)
-        return {"status": "marked"}
-    for item in (work_root, path):
-        try:
-            info = os.lstat(item)
-        except FileNotFoundError:
-            return {"status": "absent"}
-        if _linked(info) or not stat.S_ISDIR(info.st_mode):
-            return {"status": "refused", "reason": f"{item} is a link or not a directory"}
-    real = os.path.join(os.path.realpath(root), "work", work_id)
-    if os.path.normcase(os.path.realpath(path)) != os.path.normcase(real):
-        return {"status": "refused", "reason": f"{path} resolves outside {real}"}
     try:
-        info = os.lstat(marker)
-    except FileNotFoundError:
-        found = None  # seeded before markers, or stopped before marking: nothing to compare
-    else:
-        if not stat.S_ISREG(info.st_mode) or info.st_size > 256:
-            return {"status": "refused", "reason": f"{marker} is not an owner marker"}
-        with open(marker, encoding="ascii", errors="replace") as handle:
-            found = handle.read()
-    if found is not None and found != owner:
-        return {"status": "refused", "reason": "its owner marker names another run's tree"}
-    if action == "size":
-        return {"status": "measured", "bytes": _freed_bytes(path)}
-    if action == "remove":
-        _remove_tree(path)
+        if action == "mark":
+            if not isinstance(owner, str) or not owner:
+                raise _Refused("no owner to mark the tree with")
+            os.makedirs(work_root, exist_ok=True)
+            if _linked(os.lstat(work_root)):
+                raise _Refused(f"{work_root} is a link")
+            try:
+                os.mkdir(path)
+            except FileExistsError as exc:
+                raise _Refused(f"{path} already exists") from exc
+            marker = os.path.join(path, "owner")
+            try:
+                with open(marker, "x", encoding="ascii") as handle:
+                    handle.write(owner)
+            except BaseException:
+                # Leave nothing unmarked behind: an unmarked tree is never removed.
+                for undo, item in ((os.unlink, marker), (os.rmdir, path)):
+                    try:
+                        undo(item)
+                    except OSError:
+                        pass
+                raise
+            return {"status": "marked"}
+        if _PINNED:
+            opened = _pinned_tree(root, work_id)
+            if opened is None:
+                return {"status": "absent"}
+            work_fd, tree_fd = opened
+            try:
+                owned = _owned(_marker("owner", tree_fd), owner, unmarked)
+                if action == "size" or not owned:
+                    size = _freed_bytes(tree_fd, _BelowFd)
+                    return {"status": "measured" if owned else "unmarked", "bytes": size}
+                _remove_tree(work_fd, work_id, tree_fd)
+                return {"status": "removed"}
+            finally:
+                os.close(tree_fd)
+                os.close(work_fd)
+        if _tree_by_path(root, work_id) is None:
+            return {"status": "absent"}
+        owned = _owned(_marker(os.path.join(path, "owner")), owner, unmarked)
+        if action == "size" or not owned:
+            size = _freed_bytes(path, _BelowPath)
+            return {"status": "measured" if owned else "unmarked", "bytes": size}
+        # Checked again just before: without directory handles, a component replaced
+        # after this check can still redirect the removal.
+        if _tree_by_path(root, work_id) is None:
+            return {"status": "absent"}
+        _remove_tree_by_path(path)
         return {"status": "removed"}
-    return {"status": "refused", "reason": f"unknown action {action!r}"}
+    except _Refused as exc:
+        return {"status": "refused", "reason": str(exc)}
 
 
 def legacy_main(argv) -> int:

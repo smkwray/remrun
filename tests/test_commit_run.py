@@ -833,7 +833,7 @@ def test_a_home_relative_state_root_is_resolved_before_a_removal(commit_env, mon
     }))
     removed: list[tuple[str, str, str]] = []
 
-    def work_tree(action, state_root, work_id, owner):  # noqa: ANN001
+    def work_tree(action, state_root, work_id, owner, unmarked=False):  # noqa: ANN001
         removed.append((action, state_root, work_id))
         return {"status": "removed"}
 

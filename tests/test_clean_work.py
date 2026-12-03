@@ -386,11 +386,9 @@ def test_a_tree_another_run_made_at_the_same_path_is_never_removed(fleet, capsys
     marker = fleet / "sim_a" / "work" / work_id / "owner"
     assert marker.read_text(encoding="ascii") == seeded
 
-    _edit_record(fleet, "sim_a", work_id, owner=None)  # a pre-marker record ...
-    assert _clean(capsys)[0] == EXIT_INFRA  # ... never takes a marked tree
-    marker.unlink()  # a tree seeded before markers
-    assert _clean(capsys)[0] == EXIT_OK
-    assert _trees(fleet, "sim_a") == set() and _records(fleet, "sim_a") == {}
+    _edit_record(fleet, "sim_a", work_id, owner=None)  # a pre-marker record never
+    assert _clean(capsys, "--include-unmarked")[0] == EXIT_INFRA  # takes a marked tree
+    assert work_id in _trees(fleet, "sim_a")
 
 
 def test_a_record_that_cannot_be_deleted_does_not_stop_the_sweep(fleet, capsys, monkeypatch):
@@ -515,3 +513,159 @@ def test_a_retired_targets_records_can_be_forgotten_here_only(fleet, capsys):
     assert _trees(fleet, "sim_c") == {retired}  # nothing remote is touched
     assert _clean(capsys)[0] == EXIT_OK
     assert main(["clean", "--work", "--forget-target", "sim_c"]) == EXIT_INTERNAL
+
+
+# --- second review: removal races, unmarked trees, folder aliases --------------------
+
+WID = "0123456789"
+
+
+def _remove(root: Path, owner: str | None = "o1", **extra: object) -> dict:
+    return runner.work_tree({"action": "remove", "state_root": str(root), "work_id": WID,
+                             "owner": owner, **extra})
+
+
+def _marked_tree(root: Path) -> Path:
+    assert runner.work_tree({"action": "mark", "state_root": str(root), "work_id": WID,
+                             "owner": "o1"}) == {"status": "marked"}
+    tree = root / "work" / WID / "tree"
+    tree.mkdir()
+    (tree / "f.txt").write_text("run output", encoding="utf-8")
+    return tree
+
+
+def _decoy(tmp_path: Path, *, marked: bool) -> Path:
+    """A directory outside the state root, at the same relative name."""
+    decoy = tmp_path / "outside" / WID
+    decoy.mkdir(parents=True)
+    (decoy / "precious.txt").write_text("precious", encoding="utf-8")
+    if marked:
+        (decoy / "owner").write_text("o1", encoding="ascii")
+    return decoy
+
+
+def _swap_work_for_link(root: Path, tmp_path: Path) -> None:
+    (root / "work").rename(tmp_path / "work-moved")
+    (root / "work").symlink_to(tmp_path / "outside", target_is_directory=True)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no directory handles; see the docs")
+def test_a_removal_is_not_redirected_by_an_ancestor_replaced_after_the_checks(
+    tmp_path, monkeypatch
+):
+    """The checks and the removal reach the tree through directories opened without
+    following links, so replacing `work` with a link in between changes nothing: the
+    tree that was checked is the one removed."""
+    assert runner._PINNED  # every POSIX target takes the directory-handle path
+    root = tmp_path / "st"
+    _marked_tree(root)
+    decoy = _decoy(tmp_path, marked=True)
+    real = runner._remove_tree
+
+    def swap_then_remove(*args):  # noqa: ANN002
+        _swap_work_for_link(root, tmp_path)
+        return real(*args)
+
+    monkeypatch.setattr(runner, "_remove_tree", swap_then_remove)
+    assert _remove(root) == {"status": "removed"}
+    assert (decoy / "precious.txt").read_text(encoding="utf-8") == "precious"
+    assert not (tmp_path / "work-moved" / WID).exists()
+
+
+def test_a_check_by_path_is_repeated_just_before_the_removal(tmp_path, monkeypatch):
+    """Without directory handles (Windows), a link swapped in after the first checks is
+    caught by checking again just before removing."""
+    root = tmp_path / "st"
+    _marked_tree(root)
+    decoy = _decoy(tmp_path, marked=True)
+    monkeypatch.setattr(runner, "_PINNED", False, raising=False)
+    real = getattr(runner, "_marker", None)
+
+    def swap_while_reading_the_marker(*args):  # noqa: ANN002
+        _swap_work_for_link(root, tmp_path)
+        return real(*args)
+
+    monkeypatch.setattr(runner, "_marker", swap_while_reading_the_marker, raising=False)
+    answer = _remove(root)
+    assert answer["status"] == "refused" and "link" in answer["reason"]
+    assert (decoy / "precious.txt").read_text(encoding="utf-8") == "precious"
+    assert (tmp_path / "work-moved" / WID / "tree" / "f.txt").is_file()
+
+
+def test_both_sides_of_the_resolution_check_drop_a_long_path_prefix(tmp_path, monkeypatch):
+    """Windows may return a `\\\\?\\` path for a long tree path but not for its state
+    root; the same directory must not be refused for that."""
+    root = tmp_path / "st"
+    _marked_tree(root)
+    monkeypatch.setattr(runner, "_PINNED", False, raising=False)
+    real = os.path.realpath
+
+    def long_path_realpath(path, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        resolved = real(path, *args, **kwargs)
+        return "\\\\?\\" + resolved if str(path).endswith(WID) else resolved
+
+    monkeypatch.setattr(runner.os.path, "realpath", long_path_realpath)
+    assert _remove(root) == {"status": "removed"}
+    assert not (root / "work" / WID).exists()
+
+
+def test_seeding_never_claims_a_directory_it_did_not_create(fleet, monkeypatch):
+    """A new run that draws the id of an existing, unmarked tree must neither adopt it
+    nor, when it gives up, remove it as its own."""
+    tree = fleet / "sim_a" / "work" / WID / "tree"
+    tree.mkdir(parents=True)
+    (tree / "result.csv").write_text("another controller's output", encoding="utf-8")
+    real = isolated.secrets.token_hex
+    monkeypatch.setattr(isolated.secrets, "token_hex",
+                        lambda n=None: WID if n == 5 else real(n))
+    assert main(["run", "sim_a", "--transfer", "commit", "--output", "out/", "--",
+                 sys.executable, "-c", "print(1)"]) != EXIT_OK
+    assert (tree / "result.csv").read_text(encoding="utf-8") == "another controller's output"
+    assert _records(fleet, "sim_a") == {}
+
+
+def test_an_unmarked_tree_is_kept_until_an_operator_includes_it(fleet, capsys):
+    """A tree without an owner marker cannot be told from another controller's, so no
+    sweep removes it by default; it is reported with its path and size. Its own
+    pre-marker record removes it once `--include-unmarked` says the operator checked."""
+    work_id = _kept_tree(fleet, "sim_a")
+    work = fleet / "sim_a" / "work" / work_id
+    (work / "owner").unlink()
+    _edit_record(fleet, "sim_a", work_id, owner=None)
+    size = _freed(work)
+    for args in (("--dry-run",), ()):
+        code, events = _clean(capsys, *args)
+        assert code == EXIT_OK and work.is_dir()
+        (kept,) = _named(events, "work_kept")
+        assert (kept["reason"], kept["path"], kept["bytes"]) == (
+            "legacy-unmarked", str(work), size)
+        assert _named(events, "work_prunable") == _named(events, "work_pruned") == []
+    _launch_prunes("sim_a")
+    assert work.is_dir() and work_id in _records(fleet, "sim_a")
+
+    code, events = _clean(capsys, "--include-unmarked", "--dry-run")
+    assert code == EXIT_OK and [e["bytes"] for e in _named(events, "work_prunable")] == [size]
+    code, events = _clean(capsys, "--include-unmarked")
+    assert code == EXIT_OK and not work.exists() and _records(fleet, "sim_a") == {}
+
+
+def test_records_are_matched_to_devices_by_folder_identity(fleet, capsys):
+    """On a case-insensitive volume a retired `WinBox` and a configured `winbox` keep
+    their records in one folder. The configured device's trees are still cleaned, and
+    forgetting the retired one deletes only its own records."""
+    _write_devices(fleet, {"winbox": fleet / "winbox"})
+    write_json(fleet / "state" / "commit-work" / "WinBox" / "fedcba9876.json", {
+        "version": 1, "work_id": "fedcba9876", "run_id": "r-retired", "project_id": "proj1",
+        "target": "WinBox", "path": str(fleet / "elsewhere"), "state": "retained",
+        "created_at": "2000-01-01T00:00:00Z",
+    })
+    old = _kept_tree(fleet, "winbox", expired=False)
+    young = _kept_tree(fleet, "winbox", expired=False)
+    _edit_record(fleet, "winbox", old, created_at="2000-01-01T00:00:00Z")
+    _clean(capsys)
+    assert _trees(fleet, "winbox") == {young} and old not in _records(fleet, "winbox")
+
+    assert _clean(capsys, "--forget-target", "WinBox")[0] == EXIT_OK
+    assert young in _records(fleet, "winbox")
+    assert "fedcba9876" not in _records(fleet, "WinBox")
+    assert _clean(capsys)[0] == EXIT_OK

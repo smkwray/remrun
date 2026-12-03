@@ -551,6 +551,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Instead, remove the private trees that --transfer commit runs kept "
                         "on targets, once they may be pruned")
     p.add_argument("--target", metavar="NAME", help="with --work, only this device")
+    p.add_argument("--include-unmarked", action="store_true",
+                   help="with --work, also remove trees that have no owner marker (seeded "
+                        "before markers existed); check them first")
     p.add_argument("--forget-target", metavar="NAME",
                    help="with --work, drop this controller's records of a device that is no "
                         "longer configured; nothing on any target is touched")
@@ -5889,18 +5892,19 @@ def cmd_clean(args: argparse.Namespace, reporter: Reporter) -> int:
         if args.older_than is not None or args.keep is not None:
             raise ValueError("--older-than and --keep prune the run journal, not --work")
         if args.forget_target is not None:
-            if args.target is not None:
-                raise ValueError("--forget-target and --target cannot be combined")
+            if args.target is not None or args.include_unmarked:
+                raise ValueError("--forget-target takes neither --target nor --include-unmarked")
             forget_work_target(
                 config.devices, args.forget_target, reporter.event, dry_run=args.dry_run,
             )
             return EXIT_OK
         done = clean_work_trees(
             config.devices, policy, reporter.event, target=args.target, dry_run=args.dry_run,
+            include_unmarked=args.include_unmarked,
         )
         return EXIT_OK if done else EXIT_INFRA
-    if args.target is not None or args.forget_target is not None:
-        raise ValueError("--target and --forget-target apply only with --work")
+    if args.target is not None or args.forget_target is not None or args.include_unmarked:
+        raise ValueError("--target, --forget-target and --include-unmarked apply only with --work")
     report = prune_state(
         policy,
         older_than_days=_parse_days(args.older_than),

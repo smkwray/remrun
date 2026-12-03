@@ -110,11 +110,11 @@ def _work_probe_result(proc: subprocess.CompletedProcess) -> dict[str, Any]:
 
 
 def _work_tree_request(
-    action: str, state_root: str, work_id: str, owner: str | None
+    action: str, state_root: str, work_id: str, owner: str | None, unmarked: bool
 ) -> str:
     return _runner_request({
         "op": "work_tree", "action": action, "state_root": state_root,
-        "work_id": work_id, "owner": owner,
+        "work_id": work_id, "owner": owner, "unmarked": unmarked,
     })
 
 
@@ -132,8 +132,8 @@ def _work_tree_result(proc: subprocess.CompletedProcess) -> dict[str, Any]:
     if not (
         status in {"marked", "absent", "removed"}
         or status == "refused" and isinstance(data.get("reason"), str)
-        or status == "measured" and isinstance(size, int) and not isinstance(size, bool)
-        and size >= 0
+        or status in {"measured", "unmarked"} and isinstance(size, int)
+        and not isinstance(size, bool) and size >= 0
     ):
         raise TransportError("target work tree operation returned no usable answer")
     return data
@@ -2020,12 +2020,15 @@ class BaseTransport:
         raise NotImplementedError
 
     def work_tree(
-        self, action: str, state_root: str, work_id: str, owner: str | None
+        self, action: str, state_root: str, work_id: str, owner: str | None,
+        unmarked: bool = False,
     ) -> dict[str, Any]:
         """Mark (``mark``), measure (``size``) or remove (``remove``) the commit work tree
         ``<state_root>/work/<work_id>`` on the target, checked there: the runner's
         ``work_tree`` answers ``marked``, ``measured`` (with ``bytes``), ``removed``,
-        ``absent`` or ``refused`` (with ``reason``). A failure raises ``TransportError``."""
+        ``absent``, ``unmarked`` (with ``bytes``: a tree without an owner marker, left
+        unless ``unmarked`` allows it) or ``refused`` (with ``reason``). A failure raises
+        ``TransportError``."""
         raise NotImplementedError
 
     # --- diagnostics ------------------------------------------------------
@@ -2554,10 +2557,11 @@ class LocalSimTransport(BaseTransport):
         return _nonregular_result(proc)
 
     def work_tree(
-        self, action: str, state_root: str, work_id: str, owner: str | None
+        self, action: str, state_root: str, work_id: str, owner: str | None,
+        unmarked: bool = False,
     ) -> dict[str, Any]:
         proc = subprocess.run(
-            [sys.executable, "-", _work_tree_request(action, state_root, work_id, owner)],
+            [sys.executable, "-", _work_tree_request(action, state_root, work_id, owner, unmarked)],
             input=_runner_source(), capture_output=True, check=False,
             creationflags=_NO_WINDOW,
         )
@@ -4737,10 +4741,11 @@ class SSHPosixTransport(_SSHCommon):
         return _nonregular_result(self._remote(address, script, input_bytes=_runner_source()))
 
     def work_tree(
-        self, action: str, state_root: str, work_id: str, owner: str | None
+        self, action: str, state_root: str, work_id: str, owner: str | None,
+        unmarked: bool = False,
     ) -> dict[str, Any]:
         address = self._address_or_resolve()
-        request = _work_tree_request(action, state_root, work_id, owner)
+        request = _work_tree_request(action, state_root, work_id, owner, unmarked)
         script = f"{shlex.quote(self.device.remote_python)} - {request}"
         return _work_tree_result(self._remote(address, script, input_bytes=_runner_source()))
 
@@ -5986,12 +5991,13 @@ class SSHPowerShellTransport(_SSHCommon):
         return _nonregular_result(self._remote(address, script, input_bytes=_runner_source()))
 
     def work_tree(
-        self, action: str, state_root: str, work_id: str, owner: str | None
+        self, action: str, state_root: str, work_id: str, owner: str | None,
+        unmarked: bool = False,
     ) -> dict[str, Any]:
         # The same runner op as on POSIX targets: a failure to inspect or delete is
         # reported, never read as the tree being gone.
         address = self._address_or_resolve()
-        request = _work_tree_request(action, state_root, work_id, owner)
+        request = _work_tree_request(action, state_root, work_id, owner, unmarked)
         script = f"{self.device.remote_python} - {request}"
         return _work_tree_result(self._remote(address, script, input_bytes=_runner_source()))
 
