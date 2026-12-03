@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -3875,11 +3876,9 @@ def test_observe_in_a_terminal_lets_the_command_use_it_instead_of_stopping(env):
     assert os.waitstatus_to_exitcode(status) == 3
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX launcher")
-@pytest.mark.parametrize("caller", ["libs", "", None], ids=["set", "empty", "unset"])
-def test_observed_command_gets_the_callers_pythonpath_not_the_launchers(env, caller):
-    """The launcher puts remrun's src first on PYTHONPATH. A command importing a package
-    named remrun, such as a remrun checkout's own tests, must import its own copy."""
+def _launcher_environment(env, caller: str | None) -> tuple[Path, dict]:
+    """A copy of bin/remrun rooted at this test's remrun root, and the environment of
+    a shell whose own PYTHONPATH is ``caller`` (None: unset)."""
     repo = Path(__file__).resolve().parents[1]
     launcher = env["remrun_root"] / "bin" / "remrun"
     launcher.parent.mkdir()
@@ -3888,16 +3887,31 @@ def test_observed_command_gets_the_callers_pythonpath_not_the_launchers(env, cal
     environment = {**_observe_subprocess_env(env), "REMRUN_PYTHON": sys.executable}
     environment.pop("PYTHONPATH")
     if caller is not None:
-        environment["PYTHONPATH"] = caller and str(env["proj"] / caller)
-    seen = env["proj"] / "seen.json"
-    script = (
+        environment["PYTHONPATH"] = caller
+    return launcher, environment
+
+
+def _pythonpath_probe(seen: Path) -> list[str]:
+    """A command recording the PYTHONPATH it got and whether remrun's record leaked."""
+    return [sys.executable, "-c", (
         "import json, os, pathlib\n"
-        f"pathlib.Path({str(seen)!r}).write_text(json.dumps("
-        "[os.environ.get('PYTHONPATH'), 'REMRUN_CALLER_PYTHONPATH' in os.environ]))\n"
+        f"pathlib.Path({str(seen)!r}).write_text(json.dumps([os.environ.get('PYTHONPATH'), "
+        "any(k.startswith('REMRUN_') and k.endswith('_PYTHONPATH') for k in os.environ)]))\n"
+    )]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX launcher")
+@pytest.mark.parametrize("caller", ["libs", "", None], ids=["set", "empty", "unset"])
+def test_observed_command_gets_the_callers_pythonpath_not_the_launchers(env, caller):
+    """The launcher puts remrun's src first on PYTHONPATH. A command importing a package
+    named remrun, such as a remrun checkout's own tests, must import its own copy."""
+    launcher, environment = _launcher_environment(
+        env, caller and str(env["proj"] / caller)
     )
+    seen = env["proj"] / "seen.json"
 
     result = subprocess.run(
-        ["/bin/bash", str(launcher), "observe", "--", sys.executable, "-c", script],
+        ["/bin/bash", str(launcher), "observe", "--", *_pythonpath_probe(seen)],
         cwd=env["proj"], env=environment, capture_output=True, text=True, timeout=60,
     )
 
@@ -3906,13 +3920,69 @@ def test_observed_command_gets_the_callers_pythonpath_not_the_launchers(env, cal
     assert json.loads(seen.read_text()) == [environment.get("PYTHONPATH"), False]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX launcher")
+def test_two_launches_from_one_shell_each_restore_the_shells_pythonpath(env):
+    """Nothing the launcher sets may outlive it in the calling shell: a second call
+    must see the shell's own PYTHONPATH, not the first call's injected src."""
+    launcher, environment = _launcher_environment(env, str(env["proj"] / "libs"))
+    first, second = env["proj"] / "first.json", env["proj"] / "second.json"
+    script = " && ".join(
+        shlex.join(["/bin/bash", str(launcher), "observe", "--", *_pythonpath_probe(seen)])
+        for seen in (first, second)
+    )
+
+    result = subprocess.run(
+        ["/bin/bash", "-c", script], cwd=env["proj"], env=environment,
+        capture_output=True, text=True, timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+    expected = [environment["PYTHONPATH"], False]
+    assert [json.loads(first.read_text()), json.loads(second.read_text())] == [expected] * 2
+
+
+def test_a_launcher_record_whose_pythonpath_changed_is_ignored(env, monkeypatch):
+    """A record inherited from an outer launcher describes a PYTHONPATH that has since
+    changed; restoring it would discard the change the current caller made."""
+    import remrun.job_observation as observation_module
+
+    monkeypatch.setattr(observation_module.platform, "node", lambda: "unconfigured")
+    monkeypatch.setenv("REMRUN_CALLER_PYTHONPATH", "set:/outer/caller")
+    monkeypatch.setenv("REMRUN_LAUNCHER_PYTHONPATH", "/outer/src:/outer/caller")
+    monkeypatch.setenv("PYTHONPATH", "/changed/since")
+    seen = env["proj"] / "seen.json"
+
+    assert main(["observe", "--", *_pythonpath_probe(seen)]) == EXIT_OK
+    assert json.loads(seen.read_text()) == ["/changed/since", False]
+
+
 def test_local_sim_command_gets_the_callers_pythonpath(env, monkeypatch):
     monkeypatch.setenv("REMRUN_CALLER_PYTHONPATH", "unset")
+    monkeypatch.setenv("REMRUN_LAUNCHER_PYTHONPATH", "/launcher/src:")
     monkeypatch.setenv("PYTHONPATH", "/launcher/src:")
     code = main(["run", "LOCAL_SIM", "--", "python", "-c",
                  "import os; open('seen.txt', 'w').write(repr(os.environ.get('PYTHONPATH')))"])
     assert code == EXIT_OK
     assert (env["proj"] / "seen.txt").read_text() == "None"
+
+
+def test_a_malformed_launcher_record_stops_a_local_sim_command_before_it_starts(
+    env, monkeypatch
+):
+    """The command never ran, so the run must end not-started, not as an unknown
+    completion that blocks the project until resolve-unknown."""
+    monkeypatch.setenv("REMRUN_CALLER_PYTHONPATH", "garbled")
+    monkeypatch.setenv("REMRUN_LAUNCHER_PYTHONPATH", "/launcher/src:")
+    monkeypatch.setenv("PYTHONPATH", "/launcher/src:")
+
+    code = main(["run", "LOCAL_SIM", "--", "python", "-c", "open('ran.txt', 'w')"])
+
+    assert code != EXIT_OK
+    assert not (env["remote_proj"] / "ran.txt").exists()
+    summary = json.loads(next((env["state"] / "runs").glob("*/summary.json")).read_text())
+    assert (summary["completion_state"], summary["command_started"]) == ("not_started", False)
+    assert "REMRUN_CALLER_PYTHONPATH" in summary["error"]
+    assert not list((env["state"] / "hazards").glob("**/*.json"))
 
 
 @pytest.mark.parametrize("declared", [False, None])

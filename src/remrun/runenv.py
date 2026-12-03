@@ -24,9 +24,10 @@ def _check_env_name(name: str) -> str:
     return name
 
 
-# The bin/remrun launchers record the caller's PYTHONPATH here, as "set:<value>" or
-# "unset", before they put remrun's own src first on it.
+# The bin/remrun launchers record the caller's PYTHONPATH, as "set:<value>" or "unset",
+# and the PYTHONPATH they then set with remrun's own src first.
 CALLER_PYTHONPATH = "REMRUN_CALLER_PYTHONPATH"
+LAUNCHER_PYTHONPATH = "REMRUN_LAUNCHER_PYTHONPATH"
 
 
 def local_command_env() -> dict[str, str]:
@@ -34,12 +35,15 @@ def local_command_env() -> dict[str, str]:
 
     The command sees the caller's PYTHONPATH, never the launcher's: with remrun's src
     first on it, a command importing any package named ``remrun`` (such as a remrun
-    checkout's own tests) would import the launcher's copy. Without a launcher record
-    the environment passes unchanged.
+    checkout's own tests) would import the launcher's copy. The launcher's record is
+    used only while PYTHONPATH is still the value it set; otherwise (no launcher, or a
+    record inherited from an outer launcher after PYTHONPATH changed) the environment
+    passes unchanged. The record itself never reaches the command.
     """
     env = dict(os.environ)
     saved = env.pop(CALLER_PYTHONPATH, None)
-    if saved is None:
+    injected = env.pop(LAUNCHER_PYTHONPATH, None)
+    if saved is None or injected is None or env.get("PYTHONPATH") != injected:
         return env
     if saved == "unset":
         env.pop("PYTHONPATH", None)

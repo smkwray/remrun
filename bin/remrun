@@ -23,6 +23,7 @@ else
   export REMRUN_CALLER_PYTHONPATH=unset
 fi
 export PYTHONPATH="$REMRUN_ROOT/src:${PYTHONPATH:-}"
+export REMRUN_LAUNCHER_PYTHONPATH="$PYTHONPATH"
 # The project requires Python 3.11+. Some macOS hosts expose Apple's older
 # /usr/bin/python3 before a compatible Homebrew or project-tools interpreter.
 # Validate candidates instead of accepting the first executable named python3.

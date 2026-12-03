@@ -2136,7 +2136,12 @@ class LocalSimTransport(BaseTransport):
         elif self.memory_guard is None and reservation is not None:
             raise TransportError("memory reservation supplied for an unguarded target")
         # A real target never sees this controller's launcher PYTHONPATH; nor does the sim.
-        merged_env = {**local_command_env(), **(env or {})}
+        try:
+            merged_env = {**local_command_env(), **(env or {})}
+        except ValueError as exc:
+            if reservation is not None:
+                self.release_memory_guard(reservation, reserved_only=True)
+            raise CommandNotStartedError(str(exc)) from exc
         if path_prepend:
             expanded = [str(Path(p).expanduser()) for p in path_prepend]
             existing = merged_env.get("PATH", "")
