@@ -14,6 +14,7 @@ import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
+from .._stage_owner import OWNER_PATTERN, owner_gone, owner_id
 from ..config import RemrunConfig, load_config, load_retention
 from ..job_observation import JobObservation, controller_label, job_observation_enabled
 from ..manifest import _is_directory_link, path_identity, sha256_file
@@ -1820,10 +1821,9 @@ class _OutputReturnOwnershipLost(RuntimeError):
         self.receipts = receipts  # every file already published, by job
 
 
-# Return scratch older than this is a leftover of a controller that stopped; anything
-# younger may belong to a return still copying, so it is left alone.
 _STALE_RETURN_SCRATCH_S = 24 * 3600
-_RETURN_TEMP = re.compile(r"\.remrun-return-[0-9a-f]{32}\.tmp")
+_RETURN_STAGE = re.compile(OWNER_PATTERN + r"-[0-9a-f]{32}")
+_RETURN_TEMP = re.compile(r"\.remrun-return-" + _RETURN_STAGE.pattern + r"\.tmp")
 
 
 def _return_outputs(
@@ -1890,8 +1890,8 @@ def _return_outputs(
                     continue
                 keep_ownership()
                 if staging is None:
-                    _remove_stale_scratch(staging_root, None)
-                    staging = staging_root / uuid.uuid4().hex
+                    _remove_stale_scratch(staging_root, _RETURN_STAGE)
+                    staging = staging_root / f"{owner_id()}-{uuid.uuid4().hex}"
                     staging.mkdir(parents=True)
                 path = staging / f"{index:04d}"
                 staged[index] = (path, transport.fetch_output(remote_path, path))
@@ -1940,24 +1940,25 @@ def _return_outputs(
     return delivered
 
 
-def _remove_stale_scratch(directory: Path, pattern: re.Pattern[str] | None) -> None:
-    """Delete return scratch a stopped controller left in ``directory``: entries matching
-    ``pattern`` (any entry when None) untouched for ``_STALE_RETURN_SCRATCH_S``."""
+def _remove_stale_scratch(directory: Path, pattern: re.Pattern[str]) -> None:
+    """Reclaim day-old return scratch only when its recorded writer is provably gone."""
     try:
         entries = list(directory.iterdir())
     except OSError:
         return
     cutoff = time.time() - _STALE_RETURN_SCRATCH_S
     for entry in entries:
-        if pattern is not None and pattern.fullmatch(entry.name) is None:
+        match = pattern.fullmatch(entry.name)
+        if match is None:
             continue
         try:
             info = entry.lstat()
-            if info.st_mtime >= cutoff:
+            if info.st_mtime >= cutoff or not owner_gone(match):
                 continue
-            if stat.S_ISDIR(info.st_mode):
+            if (pattern is _RETURN_STAGE and stat.S_ISDIR(info.st_mode)
+                    and not _is_directory_link(entry)):
                 shutil.rmtree(entry)
-            elif stat.S_ISREG(info.st_mode):
+            elif pattern is _RETURN_TEMP and stat.S_ISREG(info.st_mode):
                 entry.unlink()
         except OSError:
             continue
@@ -1981,7 +1982,7 @@ def _install_staged(staged: Path, dest: Path, name: str,
     is still absent. The receipt notes a scratch copy that could not be removed."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     _remove_stale_scratch(dest.parent, _RETURN_TEMP)
-    tmp = dest.parent / f".remrun-return-{uuid.uuid4().hex}.tmp"
+    tmp = dest.parent / f".remrun-return-{owner_id()}-{uuid.uuid4().hex}.tmp"
     try:
         with staged.open("rb") as source, tmp.open("xb") as target:
             shutil.copyfileobj(source, target, 1024 * 1024)

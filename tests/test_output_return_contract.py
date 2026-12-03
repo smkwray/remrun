@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import stat
+import subprocess
+import sys
 import time
 import unicodedata
 from pathlib import Path
@@ -207,24 +209,60 @@ def test_staging_stays_outside_the_return_tree_even_when_cleanup_never_runs(
     assert [path.name for path in _staging(tmp_path).glob("*/*")] == ["0000"]
 
 
-def test_the_next_return_removes_only_stale_scratch(tmp_path):
+def test_return_reclaims_only_scratch_of_a_proven_dead_writer(tmp_path):
     returned = tmp_path / "returned"
     returned.mkdir()
-    stale_temp = returned / f".remrun-return-{'a' * 32}.tmp"
-    live_temp = returned / f".remrun-return-{'b' * 32}.tmp"
-    lookalike = returned / ".remrun-return-notes.tmp"
-    stale_staging = _staging(tmp_path) / ("c" * 32)
-    stale_staging.mkdir(parents=True)
-    (stale_staging / "0000").write_text("stranded", encoding="utf-8")
-    for path in (stale_temp, live_temp, lookalike):
-        path.write_text("scratch", encoding="utf-8")
-    two_days_ago = time.time() - 2 * 24 * 3600
-    for path in (stale_temp, lookalike, stale_staging / "0000", stale_staging):
-        os.utime(path, (two_days_ago, two_days_ago))
-    row = _deliver(tmp_path, _inputs(tmp_path, "item.bin"), returned)
+    unidentified_temp = returned / f".remrun-return-{'a' * 32}.tmp"
+    unidentified_stage = _staging(tmp_path) / ("c" * 32)
+    unidentified_stage.mkdir(parents=True)
+    unidentified_temp.write_bytes(b"scratch")
+
+    # Pause an independent controller while it has both kinds of scratch open.
+    code = """
+import runpy, sys, time
+from pathlib import Path
+from remrun.fleet import executor
+suite = runpy.run_path(sys.argv[1])
+root = Path(sys.argv[2])
+copy = executor.shutil.copyfileobj
+def pause_copy(source, target, length=0):
+    if not Path(str(target.name)).name.startswith(".remrun-return-"):
+        return copy(source, target, length)
+    (root / "copying").touch()
+    time.sleep(120)
+executor.shutil.copyfileobj = pause_copy
+suite["_deliver"](root, suite["_inputs"](root, "first.bin"), root / "returned")
+"""
+    with subprocess.Popen([sys.executable, "-c", code, __file__, str(tmp_path)]) as writer:
+        try:
+            deadline = time.monotonic() + 30
+            while not (tmp_path / "copying").exists():
+                assert writer.poll() is None and time.monotonic() < deadline
+                time.sleep(0.02)
+            stage, = set(_staging(tmp_path).iterdir()) - {unidentified_stage}
+            temp, = set(returned.iterdir()) - {unidentified_temp}
+            old = time.time() - 2 * 24 * 3600
+            for path in (stage, temp, unidentified_stage, unidentified_temp):
+                os.utime(path, (old, old))
+            row = _deliver(tmp_path, _inputs(tmp_path, "second.bin"), returned)
+            assert row["delivery"]["status"] == "complete"
+            assert stage.exists() and temp.exists()
+        finally:
+            writer.kill()
+            writer.wait(timeout=30)
+    # Copy the dead writer's name with an unknown or different machine identity.
+    # Even though this PID is gone here, neither copy can be attributed to this host.
+    host, rest = stage.name.split("-", 1)
+    foreign = "a" * 16 if host != "a" * 16 else "b" * 16
+    other_stages = [stage.with_name(f"{identity}-{rest}") for identity in ("0", foreign)]
+    for path in other_stages:
+        path.mkdir()
+        os.utime(path, (old, old))
+    row = _deliver(tmp_path, _inputs(tmp_path, "third.bin"), returned)
     assert row["delivery"]["status"] == "complete"
-    assert not stale_temp.exists() and not stale_staging.exists()
-    assert live_temp.exists() and lookalike.exists()
+    assert not stage.exists() and not temp.exists()
+    assert unidentified_stage.exists() and unidentified_temp.exists()
+    assert all(path.exists() for path in other_stages)
 
 
 def test_a_reused_file_deleted_mid_return_is_not_reported_delivered(tmp_path, monkeypatch):

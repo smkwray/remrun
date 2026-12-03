@@ -333,10 +333,10 @@ meanwhile; an existing file counted as already delivered is re-checked last. Eac
 publication is atomic, but the sequence is not. If it stops partway on a clash or a lost
 queue lease, the files already published stay and the receipts list exactly those. A crash
 also leaves them, records no delivery, and can strand one `.remrun-return-<id>.tmp`; the next
-return to that directory removes such files once they are a day old, and they are safe to
-delete by hand. Each receipt records the result's `path` and the local `delivered_path` under
-the return root, plus a `cleanup_warning` when a published file's scratch name could not be
-removed. Without `--return-root`, mapped shared-output verification and external
+return to that directory removes day-old scratch only when it can prove the writer on this
+controller has exited. Scratch with an unknown or foreign owner is kept. Each receipt records
+the result's `path` and the local `delivered_path` under the return root, plus a
+`cleanup_warning` when a published file's scratch name could not be removed. Without `--return-root`, mapped shared-output verification and external
 synchronization behave exactly as before.
 
 Every configured task declares `execution.replay = "at-most-once-v1"` or

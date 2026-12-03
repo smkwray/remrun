@@ -94,6 +94,46 @@ def test_guard_left_by_a_killed_holder_is_reclaimed(tmp_path: Path):
     assert sorted(path.name for path in lock.root.iterdir()) == []
 
 
+@pytest.mark.parametrize("reused_pid", [False, True], ids=["exited", "reused"])
+def test_live_guard_reclaimer_is_protected_and_killed_reclaimer_is_recovered(tmp_path, reused_pid):
+    lock = ProjectLock("proj", "MACBOX", state_root=tmp_path)
+    _killed_inside_guard(lock)
+    code = """
+import sys, time
+from pathlib import Path
+from remrun.state import ProjectLock
+lock = ProjectLock("proj", "MACBOX", state_root=Path(sys.argv[1]))
+unlink = Path.unlink
+def pause_before_removing_guard(path, *args, **kwargs):
+    if path == lock.guard:
+        (lock.state_root / "reclaiming").touch()
+        time.sleep(120)
+    return unlink(path, *args, **kwargs)
+Path.unlink = pause_before_removing_guard
+lock.acquire()
+"""
+    with subprocess.Popen([sys.executable, "-c", code, str(tmp_path)]) as reclaimer:
+        try:
+            deadline = time.monotonic() + 30
+            while not (tmp_path / "reclaiming").exists():
+                assert reclaimer.poll() is None and time.monotonic() < deadline
+                time.sleep(0.02)
+            marker, = lock.root.glob(".guard-reclaim-*")
+            assert not lock._reclaim_dead_guard()
+            assert marker.exists() and lock.guard.exists()
+        finally:
+            reclaimer.kill()
+            reclaimer.wait(timeout=30)
+    if reused_pid:
+        # The kernel now reports the same numerical PID with a different start.
+        record = json.loads(marker.read_bytes())
+        assert record["pid"] == reclaimer.pid and record["start"]
+        record.update(pid=os.getpid(), start=state_module.started(os.getpid()) + 1)
+        marker.write_text(json.dumps(record), encoding="utf-8")
+    lock.acquire().release()
+    assert not marker.exists() and not lock.guard.exists()
+
+
 @pytest.mark.parametrize("liveness", [True, None], ids=["running", "unprovable"])
 def test_guard_of_a_holder_not_proven_dead_is_kept(tmp_path: Path, monkeypatch, liveness):
     owner = ProjectLock("proj", "MACBOX", state_root=tmp_path)

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from ._durable_runner import pid_liveness
+from ._stage_owner import started
 from .manifest import FileEntry, Manifest
 
 
@@ -552,18 +553,26 @@ class ProjectLock:
         self.adopt_dead_run = adopt_dead_run
         self.report = report
 
+    @contextmanager
+    def _staged_guard_record(self) -> Iterator[Path]:
+        token = secrets.token_hex(16)
+        staged = self.root / f".guard-{token}.tmp"
+        pid = os.getpid()
+        try:
+            staged.write_text(json.dumps({"pid": pid, "start": started(pid), "token": token,
+                                          "acquired_at": utc_now_iso()}), encoding="utf-8")
+            yield staged
+        finally:
+            staged.unlink(missing_ok=True)
+
     def _acquire_guard(self) -> None:
         """Take the lock table's guard, a file that names its holder from the moment
         it exists, so a guard left by a holder that died is reclaimed like a lock."""
         from .transport import _install_output_no_replace
 
         self.root.mkdir(parents=True, exist_ok=True)
-        token = secrets.token_hex(16)
-        staged = self.root / f".guard-{token}.tmp"
-        staged.write_text(json.dumps({"pid": os.getpid(), "token": token,
-                                      "acquired_at": utc_now_iso()}), encoding="utf-8")
         deadline = time.time() + 5.0
-        try:
+        with self._staged_guard_record() as staged:
             while True:
                 try:
                     _install_output_no_replace(staged, self.guard)
@@ -578,43 +587,60 @@ class ProjectLock:
                         f"project {self.project_id} lock table is busy at {self.guard} ({why})"
                     )
                 time.sleep(0.05)
-        finally:
-            staged.unlink(missing_ok=True)
 
     def _guard_info(self) -> dict[str, object]:
         if self.guard.is_dir():
             return {"metadata_state": "missing"}  # an older remrun's guard names no holder
         return self._read_info(self.guard)
 
-    def _reclaim_dead_guard(self) -> bool:
-        """Remove a guard whose holder provably died holding it; True once removed.
-
-        Contenders race here, and one acting on a stale view could remove the live guard
-        a faster one took next. So only whoever creates the dead guard's own marker may
-        remove it, and only after re-reading that the guard is still that one.
-        """
-        info = self._guard_info()
-        token = info.get("token")
-        if (not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token)
-                or self._holder_liveness(info)[0] is not False):
+    def _guard_holder_gone(self, info: dict[str, object]) -> bool:
+        alive, _ = self._holder_liveness(info)
+        if alive is not True:
+            return alive is False
+        start = info.get("start")
+        if type(start) is not int or start <= 0:
             return False
-        marker = self.root / f".guard-reclaim-{token}"
-        try:
-            marker.mkdir()
-        except FileExistsError:
-            return False  # another contender is removing it
-        try:
-            if self._guard_info() != info:
+        current = started(info["pid"])
+        return current is not None and current != start
+
+    def _reclaim_dead_guard(self) -> bool:
+        """Remove one dead guard or reclaim marker. Retry admission after either.
+
+        The marker is itself an atomically published holder record. A contender that
+        finds an abandoned marker claims its token before removing it, just as for
+        the guard. Rechecking the exact claimed record protects a live successor.
+        """
+        from .transport import _install_output_no_replace, _retry_windows_file_lock
+
+        path = self.guard
+        info = self._guard_info()
+        seen: set[str] = set()
+        while True:
+            token = info.get("token")
+            if (not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token)
+                    or token in seen or not self._guard_holder_gone(info)):
                 return False
-            self.guard.unlink()
-        except OSError:
-            return False  # e.g. a Windows contender has it open; try again
-        finally:
-            marker.rmdir()
-        if self.report is not None:
-            self.report("stale_lock_reclaimed", path=str(self.guard), pid=info.get("pid"),
-                        acquired_at=info.get("acquired_at"))
-        return True
+            seen.add(token)
+            marker = self.root / f".guard-reclaim-{token}"
+            try:
+                with self._staged_guard_record() as staged:
+                    _install_output_no_replace(staged, marker)
+            except FileExistsError:
+                path = marker
+                info = self._read_info(marker)
+                continue
+            try:
+                if self._read_info(path) != info:
+                    return False
+                path.unlink()
+            except OSError:
+                return False  # e.g. a Windows contender has it open; try again
+            finally:
+                _retry_windows_file_lock(marker.unlink)
+            if path == self.guard and self.report is not None:
+                self.report("stale_lock_reclaimed", path=str(path), pid=info.get("pid"),
+                            acquired_at=info.get("acquired_at"))
+            return True
 
     def _release_guard(self) -> None:
         from .transport import _retry_windows_file_lock

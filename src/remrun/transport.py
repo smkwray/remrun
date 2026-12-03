@@ -3753,9 +3753,8 @@ _READ_SMALL_FILE_PROG = (
 
 # Target-side helpers shared by the receive and archive programs. A directory is a
 # descriptor on POSIX and a path on Windows, which has no ``dir_fd``.
-_TRANSFER_LIB = r"""
-import hashlib, json, os, re, socket, stat, struct, sys, tarfile, time, uuid
-NT = os.name == 'nt'
+_TRANSFER_LIB = Path(__file__).with_name("_stage_owner.py").read_text(encoding="utf-8") + r"""
+import json, re, socket, stat, tarfile, time, uuid
 BINARY = getattr(os, 'O_BINARY', 0)
 NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
 def frame(cap):
@@ -3832,83 +3831,6 @@ def digest(f):
         h.update(block)
     return h.hexdigest()
 
-# A stage is owned by host, boot, pid and process start time, all in its name. It is
-# reclaimed only when that owner is provably gone: same machine and a later boot, or
-# no such pid, or the pid now names a process that started at another time. A stage
-# from another or an unidentified machine is never reclaimed here.
-def _read(path, size=64):
-    try:
-        with open(path, 'rb') as f:
-            return f.read(size).strip()
-    except OSError:
-        return b''
-def _machine():
-    value = _read('/etc/machine-id') or _read('/var/lib/dbus/machine-id')
-    try:
-        import ctypes
-        if not value and sys.platform == 'darwin':
-            raw = ctypes.create_string_buffer(16)
-            if ctypes.CDLL(None).gethostuuid(raw, (ctypes.c_long * 2)()) == 0:
-                value = raw.raw
-        if not value and NT:
-            import winreg
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Microsoft\Cryptography',
-                                0, winreg.KEY_READ | 0x100) as key:
-                value = str(winreg.QueryValueEx(key, 'MachineGuid')[0]).encode()
-    except Exception:
-        pass
-    return value
-def _token(value):
-    return hashlib.sha256(value).hexdigest()[:16] if value else '0'
-def started(pid):
-    # Linux counts ticks since boot (paired with the boot id); macOS and Windows
-    # report wall-clock creation, which already differs across boots.
-    try:
-        if sys.platform.startswith('linux'):
-            return int(_read('/proc/%d/stat' % pid, 4096).rsplit(b')', 1)[1].split()[19])
-        import ctypes
-        if sys.platform == 'darwin':
-            info = ctypes.create_string_buffer(136)  # struct proc_bsdinfo
-            if ctypes.CDLL('/usr/lib/libproc.dylib').proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, 136) != 136:
-                return None
-            sec, usec = struct.unpack_from('=QQ', info.raw, 120)
-            return sec * 1000000 + usec
-        if NT:
-            kernel = ctypes.windll.kernel32
-            kernel.OpenProcess.restype = ctypes.c_void_p
-            handle = kernel.OpenProcess(0x1000, False, pid)
-            if not handle:
-                return None
-            try:
-                times = [ctypes.c_uint64() for _ in range(4)]
-                ok = kernel.GetProcessTimes(ctypes.c_void_p(handle), *map(ctypes.byref, times))
-                return times[0].value if ok else None
-            finally:
-                kernel.CloseHandle(ctypes.c_void_p(handle))
-    except Exception:
-        return None
-    return None
-def alive(pid):
-    if NT:
-        import ctypes
-        kernel = ctypes.windll.kernel32
-        kernel.OpenProcess.restype = ctypes.c_void_p
-        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
-        kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-        handle = kernel.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
-        if not handle:
-            return False if kernel.GetLastError() == 87 else None  # 87: no such pid
-        try:
-            return kernel.WaitForSingleObject(handle, 0) != 0  # 0: terminated
-        finally:
-            kernel.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    return True
 def replace_file(d, name, leaf):
     # On Windows ReplaceFileW keeps the replaced file's ACLs. Its error 1177 leaves the
     # original at the backup name, which a scanner can briefly lock: restore it.
@@ -3936,10 +3858,7 @@ def replace_file(d, name, leaf):
                       f'the original remains at {backup}')
     kept = f'; a copy remains at {backup}' if os.path.lexists(backup) else ''
     raise OSError(f'{error}; replacement failed; the destination is unchanged{kept}')
-HOST = _token(_machine())
-BOOT = _token(_read('/proc/sys/kernel/random/boot_id'))
-OWNER = '%s-%s-%d-%d' % (HOST, BOOT, os.getpid(), started(os.getpid()) or 0)
-STAGE = re.compile(r'\.remrun-stage-([0-9a-f]{16}|0)-([0-9a-f]{16}|0)-([1-9][0-9]{0,9})-([0-9]{1,20})-[0-9a-f]{32}\.tmp')
+STAGE = re.compile(r'\.remrun-stage-' + OWNER_PATTERN + r'-[0-9a-f]{32}\.tmp')
 def booted():
     # This machine's boot on the wall clock, or None when unproven.
     try:
@@ -3978,19 +3897,8 @@ def abandoned(name, touched=None):
                 return not state
         boot = booted()
         return boot is not None and touched is not None and touched < boot - 60
-    match = STAGE.fullmatch(name)
-    if not match:
-        return False
-    host, boot, pid, start = match[1], match[2], int(match[3]), int(match[4])
-    if host == '0' or host != HOST or pid > 0x7fffffff:
-        return False
-    if boot != '0' and BOOT != '0' and boot != BOOT:
-        return True
-    state = alive(pid)
-    if state is not True:
-        return state is False
-    now = started(pid)
-    return start != 0 and now is not None and now != start
+    return owner_gone(STAGE.fullmatch(name))
+OWNER = owner_id()
 SCANNED = set()
 def stage(d):
     # Reclaim each directory's abandoned stages once per process, then stage in it.
