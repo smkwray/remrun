@@ -1072,8 +1072,8 @@ def finalize_commit_outputs(
         and not path_within(path, plan.outputs, fold=True)
     ]
     unexpected = [path for path in post.outside if path not in set(scratch)]
-    report("work_pulled", pulled=len(post.pulled), deleted_local=len(post.deleted_local),
-           conflicts=len(post.conflicts))
+    report("work_pulled", pulled=len(post.pulled), skipped_identical=len(post.skipped_identical),
+           deleted_local=len(post.deleted_local), conflicts=len(post.conflicts))
     if scratch:
         report("scratch_writes", count=len(scratch), note="excluded paths; discarded")
     if unexpected:

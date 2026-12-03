@@ -3995,6 +3995,7 @@ def _run_locked(
         "files_skipped_identical_pre": len(pre.skipped_identical) if pre else 0,
         "files_converged_conflicts_pre": len(pre.converged_conflicts) if pre else 0,
         "files_pulled_post": len(post.pulled) if post else 0,
+        "files_skipped_identical_post": len(post.skipped_identical) if post else 0,
         "files_deleted_local_post": len(post.deleted_local) if post else 0,
         "preflight_conflicts": 0,
         "postrun_conflicts": len(post.conflicts) if post else 0,
@@ -4040,6 +4041,7 @@ def _run_locked(
     write_json(summary_path, summary)
     reporter.event("summary", run_id=run_id, exit_code=final_exit,
                    files_pushed=summary["files_pushed"], files_pulled_post=summary["files_pulled_post"],
+                   files_skipped_identical_post=summary["files_skipped_identical_post"],
                    duration_sec=duration, summary_path=str(summary_path))
 
     # Self-limiting: apply the retention policy. Never let cleanup break a run.
@@ -5066,6 +5068,7 @@ def _finalize_durable_run(
         "terminal": False,
         "duration_sec": duration,
         "files_pulled_post": len(post.pulled) if post else 0,
+        "files_skipped_identical_post": len(post.skipped_identical) if post else 0,
         "postrun_conflicts": len(post.conflicts) if post else 0,
         "telemetry": result.telemetry,
         "memory_guard": guard_result,

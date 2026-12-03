@@ -62,7 +62,7 @@ With `--json`, emit newline-delimited JSON events to stderr:
 {"event":"command_started","run_id":"..."}
 {"event":"memory_guard","status":"ok","command_started":true}
 {"event":"command_finished","exit_code":0,"command_exit_code":0,"duration_sec":123.4}
-{"event":"summary","run_id":"...","exit_code":0,"files_pushed":1,"files_pulled_post":7}
+{"event":"summary","run_id":"...","exit_code":0,"files_pushed":1,"files_pulled_post":7,"files_skipped_identical_post":0}
 ```
 
 Remote command output uses the normal stdout and stderr streams.

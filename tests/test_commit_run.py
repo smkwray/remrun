@@ -171,7 +171,7 @@ def test_clean_commit_run_returns_only_outputs_and_removes_its_tree(commit_env, 
         "pathlib.Path('out/result.txt').write_text('saw '+a)"
     )
     status, run_id = _launch(env["state"], [
-        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--", *_py(code),
+        "run", "LOCAL_SIM", "--json", "--transfer", "commit", "--output", "out/", "--", *_py(code),
     ])
     assert status == EXIT_OK
     assert (env["project"] / "out" / "result.txt").read_text() == "saw A = 1\n"
@@ -179,7 +179,9 @@ def test_clean_commit_run_returns_only_outputs_and_removes_its_tree(commit_env, 
     summary = _summary(env["state"], run_id)
     assert summary["source"] == {"commit": head, "inputs": []}
     assert summary["work"]["state"] == "removed"
-    assert summary["files_pulled_post"] == 1
+    assert (summary["files_pulled_post"], summary["files_skipped_identical_post"]) == (1, 0)
+    (pulled,) = [event for event in _events(capsys) if event["event"] == "work_pulled"]
+    assert (pulled["pulled"], pulled["skipped_identical"]) == (1, 0)
     assert _work_dirs(env) == set() and _registry(env) == {}
     assert not (env["state"] / "manifests").exists()  # no baseline
     assert not list((env["state"] / "locks").glob("project/*/whole.lock"))

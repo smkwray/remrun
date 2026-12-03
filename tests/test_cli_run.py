@@ -4347,3 +4347,24 @@ def test_a_blank_os_path_without_default_is_configured_but_unavailable(env, caps
     assert presence["status"] == "unavailable"
     assert "linux path is blank" in presence["detail"]
     assert "## Owner presence" in presence["hint"]
+
+
+def test_summary_counts_outputs_already_delivered_identically(env, capsys):
+    """An output that another writer (Syncthing) delivered before the pullback is not
+    pulled again. The run still reports it, so no command output goes uncounted."""
+    delivered = env["proj"] / "delivered.txt"
+    job = (
+        "import pathlib,sys; "
+        "pathlib.Path('pulled.txt').write_text('pulled'); "
+        "pathlib.Path('delivered.txt').write_text('same bytes'); "
+        "pathlib.Path(sys.argv[1]).write_text('same bytes')"
+    )
+
+    assert main(["run", "LOCAL_SIM", "--json", "--", "python", "-c", job, str(delivered)]) == 0
+    (summary_path,) = (env["state"] / "runs").glob("*/summary.json")
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert (summary["files_pulled_post"], summary["files_skipped_identical_post"]) == (1, 1)
+    events = [json.loads(line) for line in capsys.readouterr().err.splitlines()
+              if line.startswith("{")]
+    (final,) = [event for event in events if event["event"] == "summary"]
+    assert (final["files_pulled_post"], final["files_skipped_identical_post"]) == (1, 1)
