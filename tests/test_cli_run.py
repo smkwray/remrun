@@ -1840,7 +1840,7 @@ def test_untransferred_run_refuses_unready_bootstrap_without_running_setup(env, 
     assert not list((env["state"] / "bootstrap").glob("*.json"))
     assert not (env["remote_proj"] / "ran.txt").exists()
     err = capsys.readouterr().err
-    assert "state=bootstrap-not-ready" in err and "ordinary run first" in err
+    assert "state=bootstrap-not-ready" in err and "run `remrun bootstrap LOCAL_SIM` first" in err
 
     set_transfer_mode(env, "safe")
     assert main(["run", "LOCAL_SIM", "--", "python", "-c", "pass"]) == EXIT_OK

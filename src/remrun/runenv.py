@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .models import Device, ProjectContext
+from .profile import profile_project_id
 
 # Env var names are interpolated *unquoted* into the remote shell / PowerShell
 # (`export NAME=...`, `$env:NAME = ...`), so a crafted name in a project/device
@@ -138,8 +139,9 @@ def _external_venv(
             )
         name = run_cfg.get("venv_name")
         if name is None:
-            project_leaf = project.project_id.replace("\\", "/").rstrip("/").split("/")[-1]
-            name = project_leaf
+            # A lane under the project's worktree folder shares the project's environment.
+            project_id = profile_project_id(project.project_id)
+            name = project_id.replace("\\", "/").rstrip("/").split("/")[-1]
         venv = _native_join(
             root, _safe_venv_name(name), windows=device.is_windows
         )

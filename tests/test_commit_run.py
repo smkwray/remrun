@@ -1225,6 +1225,169 @@ def test_commit_run_returns_many_outputs_in_bounded_batches(commit_env, monkeypa
     assert _summary(env["state"], run_id)["files_pulled_post"] == 130
 
 
+# --- declared environment bootstrap ---------------------------------------------------
+# Setup appends the directory it ran in to ``setup.log`` beside the environment, so a
+# test can tell whether, and where, setup ran.
+
+_SETUP_STEP = (
+    "import os,sys; from pathlib import Path; v=Path(sys.argv[1]); "
+    "b=v/'bin'; b.mkdir(parents=True,exist_ok=True); p=b/'python'; "
+    "p.exists() or p.symlink_to(sys.executable); "
+    "open(v.parent/'setup.log','a').write(os.getcwd()+'\\n')"
+)
+
+
+def _declare_bootstrap(root: Path, extra: str = "") -> None:
+    cfgdir = root / "do" / "remrun"
+    cfgdir.mkdir(parents=True, exist_ok=True)
+    (cfgdir / "remrun.toml").write_text(
+        '[run]\nuse_venv = true\nvenv_layout = "external"\n'
+        '[run.bootstrap]\nschema = 1\nlock_inputs = ["uv.lock"]\n'
+        f'argv = ["{{python}}", "-c", {json.dumps(_SETUP_STEP)}, "{{venv}}"]\n' + extra,
+        encoding="utf-8",
+    )
+
+
+def _bootstrap_project(env: dict, *, venv_root: Path | None = None, extra: str = "") -> Path:
+    """Give LOCAL_SIM an environment root, exclude lanes, and commit a lock input.
+
+    Returns the setup log."""
+    venvs = venv_root or env["project"].parents[1] / "venvs"
+    devices = env["defaults"].with_name("devices.toml")
+    devices.write_text(devices.read_text(encoding="utf-8").replace(
+        "[devices.LOCAL_SIM]\n",
+        f'[devices.LOCAL_SIM]\nvenv_root = "{_posix(venvs)}"\n',
+    ), encoding="utf-8")
+    env["defaults"].write_text(env["defaults"].read_text(encoding="utf-8").replace(
+        '"__pycache__/**"', '"__pycache__/**", "**/.worktrees/**"',
+    ), encoding="utf-8")
+    _declare_bootstrap(env["project"], extra)
+    (env["project"] / "uv.lock").write_text("lock-v1", encoding="utf-8")
+    _git(env["project"], "add", "uv.lock")
+    _git(env["project"], "commit", "-qm", "lock")
+    return venvs / "setup.log"
+
+
+def _setups(log: Path) -> list[Path]:
+    return [Path(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+
+def _in_private_tree(path: Path, env: dict) -> bool:
+    return path.is_relative_to((env["target_state"] / "work").resolve())
+
+
+def _commit_run(env: dict, rel: str, text: str) -> tuple[int, str | None]:
+    return _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+        *_py(_write(rel, text)),
+    ])
+
+
+def test_lane_commit_run_is_ready_through_the_projects_environment(commit_env, monkeypatch):
+    """A lane under `.worktrees/` has no checkout on any target. Its commit run must read
+    readiness from the project's environment and receipt (same lock inputs), not from a
+    lane checkout that does not exist, and must not run setup again."""
+    env = commit_env
+    log = _bootstrap_project(env)
+    assert main(["run", "LOCAL_SIM", "--", *_py("pass")]) == EXIT_OK
+    assert _setups(log) == [env["remote_project"].resolve()]
+    lane = env["project"] / ".worktrees" / "lane"
+    _git(env["project"], "clone", "-q", str(env["project"]), str(lane))
+    _declare_bootstrap(lane)
+    monkeypatch.chdir(lane)
+
+    status, run_id = _commit_run(env, "out/lane.txt", "from the lane")
+
+    assert status == EXIT_OK, _summary(env["state"], run_id)
+    assert (lane / "out" / "lane.txt").read_text(encoding="utf-8") == "from the lane"
+    assert len(_setups(log)) == 1
+    assert not (env["remote_project"] / ".worktrees").exists()
+    assert len(list((env["target_state"] / "bootstrap").glob("*.json"))) == 1
+
+
+def test_stale_environment_is_set_up_by_the_commit_run_itself(commit_env):
+    """After a lock-input change a commit run sets the environment up from its own
+    commit's lock inputs, in its private tree, then runs; the next one reuses it."""
+    env = commit_env
+    log = _bootstrap_project(env)
+    assert main(["run", "LOCAL_SIM", "--", *_py("pass")]) == EXIT_OK
+    (env["project"] / "uv.lock").write_text("lock-v2", encoding="utf-8")
+    _git(env["project"], "commit", "-qam", "new lock")
+
+    status, run_id = _commit_run(env, "out/first.txt", "1")
+
+    assert status == EXIT_OK, _summary(env["state"], run_id)
+    assert (env["project"] / "out" / "first.txt").read_text(encoding="utf-8") == "1"
+    setups = _setups(log)
+    assert len(setups) == 2 and _in_private_tree(setups[1], env)
+    summary = _summary(env["state"], run_id)
+    assert summary["bootstrap"]["status"] == "bootstrapped"
+    assert summary["work"]["state"] == "removed"
+    assert _commit_run(env, "out/second.txt", "2")[0] == EXIT_OK
+    assert len(_setups(log)) == 2
+
+
+def test_bootstrap_verb_sets_up_a_target_that_commit_runs_reuse(commit_env, capsys):
+    """`remrun bootstrap TARGET` runs setup from HEAD's lock inputs with no command and
+    no target checkout; a later commit run and a repeat of the verb find it ready."""
+    env = commit_env
+    log = _bootstrap_project(env)
+
+    assert main(["bootstrap", "LOCAL_SIM"]) == EXIT_OK
+
+    setups = _setups(log)
+    assert len(setups) == 1 and _in_private_tree(setups[0], env)
+    assert not env["remote_project"].exists()
+    assert _work_dirs(env) == set()
+    assert "status=bootstrapped" in capsys.readouterr().err
+    assert main(["bootstrap", "LOCAL_SIM"]) == EXIT_OK
+    assert "status=ready" in capsys.readouterr().err
+    assert _commit_run(env, "out/after.txt", "ok")[0] == EXIT_OK
+    assert (env["project"] / "out" / "after.txt").read_text(encoding="utf-8") == "ok"
+    assert len(_setups(log)) == 1
+
+
+def test_untransferred_readiness_names_a_missing_checkout(commit_env, monkeypatch, capsys):
+    """`--transfer none` runs in the target's checkout, so its readiness is read there;
+    when that checkout is absent the probe says so instead of a helper parse error."""
+    env = commit_env
+    _bootstrap_project(env)
+    assert main(["run", "LOCAL_SIM", "--", *_py("pass")]) == EXIT_OK  # stages the helper
+    lane = env["project"] / ".worktrees" / "lane"
+    _git(env["project"], "clone", "-q", str(env["project"]), str(lane))
+    _declare_bootstrap(lane)
+    monkeypatch.chdir(lane)
+    capsys.readouterr()
+
+    code = main(["plan", "LOCAL_SIM", "--transfer", "none", "--probe", "--json", "--",
+                 *_py("pass")])
+
+    assert code == EXIT_OK
+    readiness = json.loads(capsys.readouterr().out)["bootstrap"]
+    missing = env["remote_project"] / ".worktrees" / "lane"
+    assert readiness["status"] == "bootstrap-needed"
+    assert readiness["detail"] == f"target checkout {missing} is missing"
+
+
+def test_commit_run_checks_readiness_before_seeding(commit_env, capsys):
+    """An environment inside the target's synced checkout is refused before the run
+    writes anything to the target: no cache, no tree, no checkout."""
+    env = commit_env
+    remote_base = env["remote_project"].parent
+    _bootstrap_project(
+        env, venv_root=remote_base,
+        extra=f'[run.venv]\nLOCAL_SIM = "{_posix(env["remote_project"] / ".venv")}"\n',
+    )
+
+    status, run_id = _commit_run(env, "out/x.txt", "x")
+
+    assert status == EXIT_INTERNAL
+    assert "work_seeded" not in capsys.readouterr().err
+    assert not (env["target_state"] / "work").exists()
+    assert not env["remote_project"].exists()
+    assert "outside the target's project checkout" in _summary(env["state"], run_id)["error"]
+
+
 # --- leases ------------------------------------------------------------------------------
 
 

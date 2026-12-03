@@ -93,7 +93,10 @@ def make_run_plan(
     verify: list[str] | tuple[str, ...] = (),
     outputs: list[str] | tuple[str, ...] = (),
     inputs: list[str] | tuple[str, ...] = (),
+    setup_only: bool = False,
 ) -> RunPlan:
+    """Plan one run. ``setup_only`` is `remrun bootstrap`: a commit run with no command,
+    so it declares no outputs."""
     mode = _transfer_mode(config, transfer_mode)
     verify_paths = tuple(dict.fromkeys(_verify_path(path) for path in verify))
     output_paths = tuple(
@@ -110,7 +113,7 @@ def make_run_plan(
         )
     tree_excludes = global_excludes(config)
     if mode == "commit":
-        if not output_paths:
+        if not output_paths and not setup_only:
             raise ValueError("--transfer commit needs at least one --output PATH")
         # Everything under a declared output returns, but an output that is itself under
         # a global exclude names VCS, environment, cache, sync or remrun-private paths

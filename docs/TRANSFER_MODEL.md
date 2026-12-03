@@ -70,8 +70,9 @@ The checkout, including the directory you run from, must already exist on the ta
 remrun never creates or changes files in it. Outputs stay on the target, where a sync tool
 or a later ordinary run picks them up. The verified digests are recorded under `verify` in
 the run's `summary.json`. A project that declares `[run.bootstrap]` must already be set up
-on the target, so make one ordinary run there first. `--transfer safe` gives one run the
-ordinary behavior when `[transfer] mode = "none"` is the default.
+on the target, so run `remrun bootstrap TARGET` (or one ordinary run) there first.
+`--transfer safe` gives one run the ordinary behavior when `[transfer] mode = "none"` is
+the default.
 
 ## Mode `commit`: a clean HEAD in a private tree
 
@@ -129,7 +130,6 @@ disk-floor                -> tree + inputs + bundle would leave less than
 git-unavailable           -> git is not on the target's PATH
 git-memory-limit-missing  -> a memory-guarded target has no [git_sync]
                              remote_memory_limit_mib for the git steps
-bootstrap-not-ready       -> a declared [run.bootstrap] is not ready; setup never runs
 ```
 
 The output lease is the run's completion fence plus its outputs. It is checked again
@@ -181,9 +181,13 @@ before the removal; a process running as the same user with write access to the 
 could still redirect a removal between them.
 
 The command runs in `tree/<your relative directory>` with the target's usual virtual
-environment for the project, so a declared `[run.bootstrap]` must already be ready there;
-a commit run never runs setup. Code imported through an editable install may come from the
-target's checkout rather than the commit; put `src` first on the import path to be sure.
+environment for the project. A declared `[run.bootstrap]` is checked on the target before
+anything is written there; when it is not ready, the run sets it up in its private tree
+from its own commit's lock inputs, then runs (see
+[PROJECT_CONFIG.md](PROJECT_CONFIG.md)). A run from a clone under the project's
+`.worktrees/` folder uses the project's environment and needs no checkout on the target.
+Code imported through an editable install comes from the folder setup ran in rather than
+the commit; put `src` first on the import path to be sure.
 
 Ordinary runs ignore commit fences: a commit run never touches the target's checkout.
 On the controller, the run phases that write into a project's local tree (an ordinary

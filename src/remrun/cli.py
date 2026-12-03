@@ -120,6 +120,7 @@ from .transport import (
 KNOWN_COMMANDS = {
     "capabilities", "devices", "doctor", "plan", "run", "status", "logs", "clean", "bench", "sync",
     "git-sync", "runner", "action", "resolve-unknown", "resume", "observe", "cancel", "admit",
+    "bootstrap",
 }
 
 # Exit codes (see docs/AGENT_OUTPUT_SPEC.md).
@@ -393,6 +394,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_plan(args, reporter)
         if args.command_name == "run":
             return cmd_run(args, reporter)
+        if args.command_name == "bootstrap":
+            return cmd_bootstrap(args, reporter)
         if args.command_name == "observe":
             return cmd_observe(args, reporter)
         if args.command_name == "resume":
@@ -517,6 +520,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--admission-wait", type=_wait_seconds, metavar="SECONDS",
                    help="admission: give up after SECONDS without a grant "
                         "(default: [admission] run_wait_seconds)")
+
+    p = sub.add_parser(
+        "bootstrap",
+        help="Set up the project's declared [run.bootstrap] environment on a target "
+             "from HEAD, with no command",
+    )
+    p.add_argument("target")
+    p.add_argument("--json", action="store_true")
 
     p = sub.add_parser(
         "observe",
@@ -1141,8 +1152,10 @@ def cmd_plan(args: argparse.Namespace, reporter: Reporter) -> int:
             if plan.bootstrap is not None:
                 try:
                     bootstrap_transport = selection[0][1]
-                    bootstrap_remote_root = bootstrap_transport.remote_project_path(
-                        plan.project
+                    # A commit run brings its own tree; the others use the checkout.
+                    bootstrap_remote_root = (
+                        None if plan.transfer_mode == "commit"
+                        else bootstrap_transport.remote_project_path(plan.project)
                     )
                     bootstrap_runenv = resolve_run_env(
                         device=plan.target,
@@ -2098,6 +2111,20 @@ def _workload_observation_from_run(
     )
 
 
+def cmd_bootstrap(args: argparse.Namespace, reporter: Reporter) -> int:
+    """Set a target's declared environment up from HEAD's lock inputs, with no command.
+
+    A commit run that stops after setup: readiness is read from the target's state
+    root, and when setup is needed it runs in a private tree of HEAD under the
+    target's bootstrap lock; the tree is then removed.
+    """
+    return cmd_run(argparse.Namespace(
+        target=args.target, auto=False, cmd=[], json=args.json, transfer="commit",
+        output=[], input=[], dry_run=False, no_pullback=False, no_telemetry=False,
+        workload=None, suppress_default_workload=True, setup_only=True,
+    ), reporter)
+
+
 def cmd_run(args: argparse.Namespace, reporter: Reporter) -> int:
     fields = _declared_admission(args)
     held: dict = {}
@@ -2315,7 +2342,8 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
     config = load_config()
     policy = load_retention(config)
     telemetry_default = bool(config.defaults.get("telemetry", {}).get("enabled", True))
-    command = normalize_cmd(args.cmd)
+    setup_only = bool(getattr(args, "setup_only", False))
+    command = [] if setup_only else normalize_cmd(args.cmd)
     target_name = "auto" if args.auto else args.target
     bypass_memory_guard = bool(getattr(args, "bypass_memory_guard", False))
     if bypass_memory_guard and target_name == "auto":
@@ -2337,7 +2365,10 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
         verify=getattr(args, "verify", None) or (),
         outputs=getattr(args, "output", None) or (),
         inputs=getattr(args, "input", None) or (),
+        setup_only=setup_only,
     )
+    if setup_only and (plan.bootstrap is None or not plan.bootstrap.configured):
+        raise ValueError(f"{plan.project.project_id} declares no enabled [run.bootstrap]")
     # An untransferred or commit run never reconciles the target's checkout, so it takes
     # no project lock and fences only itself (a commit run's fence also leases its
     # outputs); it still refuses while an ordinary run's project-wide fence stands.
@@ -2814,22 +2845,26 @@ def _run_locked(
     # A commit run neither reconciles nor writes a baseline: it seeds a private tree
     # from git and pulls back only its declared outputs.
     commit = work is not None
-    # Bootstrap readiness is a property of the target's own checkout and environment.
-    checkout_root = transport.remote_project_path(plan.project) if commit else remote_root
+    # `remrun bootstrap`: a commit run with no command, which stops after setup.
+    setup_only = bool(getattr(args, "setup_only", False))
     backup_root = conflict_dir(run_id) / "backup"
 
-    if plan.bootstrap is not None and plan.bootstrap.status == "unsupported":
-        detail = plan.bootstrap.detail or "bootstrap declaration is unsupported"
-        reporter.event("bootstrap_failed", status="unsupported", detail=detail)
+    def fail_unsupported_bootstrap(readiness) -> int:  # noqa: ANN001
+        detail = readiness.detail or "bootstrap declaration is unsupported"
         write_json(summary_path, {
             "run_id": run_id, "project_id": plan.project.project_id,
             "target": plan.target.name, "command": plan.command,
             "started_at": started_at, "ended_at": utc_now_iso(),
             "phase": "bootstrap", "completion_state": "not_started",
             "command_started": False, "terminal": True, "error": detail,
-            "bootstrap": plan.bootstrap.as_dict(), "plan": plan.as_dict(),
+            "bootstrap": readiness.as_dict(), "plan": plan.as_dict(),
         })
         return EXIT_INTERNAL
+
+    if plan.bootstrap is not None and plan.bootstrap.status == "unsupported":
+        detail = plan.bootstrap.detail or "bootstrap declaration is unsupported"
+        reporter.event("bootstrap_failed", status="unsupported", detail=detail)
+        return fail_unsupported_bootstrap(plan.bootstrap)
 
     runenv = resolve_run_env(
         device=plan.target, project=plan.project, project_config=plan.project_config
@@ -2962,6 +2997,39 @@ def _run_locked(
         validation_exit = validate_user_command()
         if validation_exit is not None:
             return validation_exit
+
+    def inspect_target_bootstrap(checkout: str | None):  # noqa: ANN202
+        try:
+            readiness = inspect_bootstrap(
+                transport, device=plan.target, project=plan.project,
+                plan=plan.bootstrap, remote_root=checkout, runenv=runenv,
+            )
+        except (OSError, TransportError, ValueError) as exc:
+            readiness = replace(plan.bootstrap, status="unsupported", detail=str(exc))
+        reporter.event("bootstrap", **readiness.as_dict())
+        return readiness
+
+    def finish_setup_only(outcome: dict) -> int:
+        reporter.event("bootstrap_result", target=plan.target.name, **outcome)
+        write_json(summary_path, {
+            "run_id": run_id, "project_id": plan.project.project_id,
+            "target": plan.target.name, "command": plan.command,
+            "started_at": started_at, "ended_at": utc_now_iso(), "exit_code": EXIT_OK,
+            "phase": "bootstrap", "completion_state": "not_started",
+            "command_started": False, "terminal": True, "setup_only": True,
+            "bootstrap": outcome, "plan": plan.as_dict(),
+        })
+        return EXIT_OK
+
+    # A commit run brings its own tree, so its readiness is read from the target's state
+    # root alone, before anything is written to the target.
+    target_bootstrap = None
+    if commit and plan.bootstrap is not None:
+        target_bootstrap = inspect_target_bootstrap(None)
+        if target_bootstrap.status == "unsupported":
+            return fail_unsupported_bootstrap(target_bootstrap)
+        if setup_only and target_bootstrap.status == "ready":
+            return finish_setup_only(target_bootstrap.as_dict())
 
     # --- preflight reconcile -------------------------------------------------
     def report_preflight_progress(
@@ -3205,41 +3273,22 @@ def _run_locked(
         if not inputs_current:
             return fail_bootstrap_input_drift(detail)
 
-    # Bootstrap is deliberately after reconciliation: declared lock inputs are now
-    # present on the target, and no setup command can run against a stale project
-    # surface.  It is also before both ordinary and durable dispatch, so a failed
-    # or uncertain setup can never be mistaken for a user-command attempt.
+    # Bootstrap is deliberately after reconciliation (or seeding): declared lock inputs
+    # are now present where setup runs, and no setup command can run against a stale
+    # project surface.  It is also before both ordinary and durable dispatch, so a
+    # failed or uncertain setup can never be mistaken for a user-command attempt.
     if plan.bootstrap is not None:
-        try:
-            target_bootstrap = inspect_bootstrap(
-                transport,
-                device=plan.target,
-                project=plan.project,
-                plan=plan.bootstrap,
-                remote_root=checkout_root,
-                runenv=runenv,
-            )
-        except (OSError, TransportError, ValueError) as exc:
-            target_bootstrap = replace(plan.bootstrap, status="unsupported", detail=str(exc))
-        reporter.event("bootstrap", **target_bootstrap.as_dict())
+        if target_bootstrap is None:
+            # An ordinary or untransferred run uses the target's checkout, whose lock
+            # inputs must match.
+            target_bootstrap = inspect_target_bootstrap(remote_root)
         if target_bootstrap.status == "disabled":
             pass
         elif target_bootstrap.status == "unsupported":
-            detail = target_bootstrap.detail or "bootstrap declaration is unsupported"
-            write_json(summary_path, {
-                "run_id": run_id, "project_id": plan.project.project_id,
-                "target": plan.target.name, "command": plan.command,
-                "started_at": started_at, "ended_at": utc_now_iso(),
-                "phase": "bootstrap", "completion_state": "not_started",
-                "command_started": False, "terminal": True, "error": detail,
-                "bootstrap": target_bootstrap.as_dict(), "plan": plan.as_dict(),
-            })
-            return EXIT_INTERNAL
-        elif (untransferred or commit) and target_bootstrap.status != "ready":
-            # Setup mutates an environment other in-flight runs may import from, and an
-            # untransferred or commit run has not pushed the lock inputs it would build
-            # from. (A commit run's lock inputs are its clean HEAD's, which are the
-            # controller's working-tree bytes the environment's receipt is keyed to.)
+            return fail_unsupported_bootstrap(target_bootstrap)
+        elif untransferred and target_bootstrap.status != "ready":
+            # An untransferred run has pushed no lock inputs to its checkout, so it
+            # never runs setup there.
             _refuse_candidate(
                 reporter=reporter, plan=plan, run_id=run_id, summary_path=summary_path,
                 started_at=started_at, phase="bootstrap", verified=verified,
@@ -3249,8 +3298,8 @@ def _run_locked(
                     "reason": (
                         f"the target's declared environment is not ready "
                         f"({target_bootstrap.detail or target_bootstrap.status}); "
-                        f"--transfer {plan.transfer_mode} never runs setup, so run one "
-                        "ordinary run first"
+                        "--transfer none never runs setup: run `remrun bootstrap "
+                        f"{plan.target.name}` first"
                     ),
                 }],
             )
@@ -3320,7 +3369,7 @@ def _run_locked(
                     "plan": plan.as_dict(),
                 })
                 return EXIT_INFRA
-            if used_existing_guard:
+            if used_existing_guard and not setup_only:
                 if memory_limit_mib is not None:
                     admission = transport.reserve_memory_guard(
                         explicit_limit_mib=memory_limit_mib
@@ -3349,6 +3398,12 @@ def _run_locked(
                     memory_reservation_ref["value"] = memory_reservation
         elif target_bootstrap.status == "ready":
             bootstrap_result = None
+
+    if setup_only:
+        return finish_setup_only(
+            bootstrap_result.as_dict() if bootstrap_result is not None
+            else target_bootstrap.as_dict()
+        )
 
     if plan.bootstrap is not None and plan.bootstrap.status == "bootstrap-needed":
         inputs_current, detail = bootstrap_inputs_match(

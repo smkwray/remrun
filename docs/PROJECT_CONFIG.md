@@ -56,13 +56,14 @@ rules, below.
 
 Projects may declare an idempotent, target-local environment setup as argv arrays. The
 declaration is never inferred from a command or lockfile name. Every step is executed
-without a shell, in project-root order, under a target-local lock; `plan` reports
+without a shell, in order, under a target-local lock; `plan` reports
 `bootstrap-needed`, `ready`, or `unsupported` and never installs anything.
 Bootstrap requires `[run] use_venv = true` and an external target environment. Set
 `venv_layout = "external"` and configure each device's absolute (or `~`-relative)
 `venv_root`; a per-device `[run.venv]` override is accepted only when it is strictly
-confined beneath that root. Local/default layouts, unsafe names, relative paths, and
-escaping overrides are rejected before target mutation.
+confined beneath that root. Local/default layouts, unsafe names, relative paths,
+escaping overrides, and an environment inside the project's folder on the target are
+rejected before target mutation.
 
 ```toml
 [run]
@@ -75,21 +76,40 @@ lock_inputs = ["pyproject.toml", "uv.lock"]
 steps = [
   ["{python}", "-m", "venv", "{venv}"],
   ["{venv_python}", "-m", "pip", "install", "uv==0.11.17"],
-  ["{venv_python}", "-m", "uv", "sync", "--active", "--frozen", "--all-extras"],
+  ["{venv_python}", "-m", "uv", "sync", "--active", "--frozen", "--all-extras",
+   "--no-install-project"],
 ]
 ```
 
+Setup runs before the command, where the run's files are: an ordinary run runs it in
+the target's checkout; a `--transfer commit` run runs it in its private copy of the
+commit, from that commit's lock inputs. A `--transfer none` run never runs setup.
+`remrun bootstrap TARGET` runs setup on one target with no command, from `HEAD`'s lock
+inputs in a private copy, and reports readiness; it needs a clean `HEAD` like a commit
+run and leaves nothing behind but the environment and its receipt. Use it before a
+batch of commit runs or before `--transfer none` runs. Because setup can run in a copy
+that is removed afterwards, steps must not tie the environment to the folder they run
+in: install dependencies only (as `--no-install-project` does above), not the project
+itself in editable mode.
+
+The environment is named after the project (or `venv_name`). A clone of the project
+under its `.worktrees/`, `.claude/worktrees/` or `.delegate-worktrees/` folder uses the
+project's environment and receipt, so clones with the same lock inputs share one setup
+and need no checkout on the target. A clone with different lock inputs sets the shared
+environment up again for itself, in place, under any run still using it; give such a
+clone its own `venv_name`.
+
 `argv = [...]` is the one-step shorthand for `steps = [[...]]`. Supported placeholders
-are `{project_root}`, `{python}`, `{venv}`, `{venv_python}`, and `{state_root}`. The
-project must opt into `[run] use_venv = true` before using the virtualenv placeholders.
-`timeout_seconds` is optional and defaults to 1800 seconds (maximum 86400). Unknown
-keys or a schema other than `1` are unsupported.
-The controller fingerprints the canonical declaration, its rendered target paths, and
-the bytes of every `lock_inputs` path. Those exact paths are included in the
-preflight/postrun manifests even when a configured exclude (such as `*.lock`) would
-otherwise omit them. A matching receipt is retained under the target's configured
-state root. Readiness additionally requires the external environment directory, its
-expected interpreter, and an environment-local marker authenticated to the same
+are `{project_root}` (the folder setup runs in), `{python}`, `{venv}`, `{venv_python}`,
+and `{state_root}`. The project must opt into `[run] use_venv = true` before using the
+virtualenv placeholders. `timeout_seconds` is optional and defaults to 1800 seconds
+(maximum 86400). Unknown keys or a schema other than `1` are unsupported.
+The controller fingerprints the canonical declaration, its rendered target paths (all
+but `{project_root}`), and the bytes of every `lock_inputs` path. Those exact paths are
+included in the preflight/postrun manifests even when a configured exclude (such as
+`*.lock`) would otherwise omit them. A matching receipt is retained under the target's
+configured state root, one per environment. Readiness additionally requires the
+external environment directory, its expected interpreter, and an environment-local marker authenticated to the same
 fingerprint and paths; deleting any of these makes the next run bootstrap again. A
 failed receipt may be retried, while an uncertain transport outcome is kept fenced by
 the target receipt and lock. Bootstrap still accepts arbitrary argv arrays: Remrun

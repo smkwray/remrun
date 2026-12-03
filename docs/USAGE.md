@@ -1,6 +1,6 @@
 # Using remrun
 
-This is the command reference. Run project commands (`run`, `plan`, `bench`, `git-sync`) from inside a project under a configured project root, and put the command to run after `--`. Most commands accept `--json`; [AGENT_OUTPUT_SPEC.md](AGENT_OUTPUT_SPEC.md) describes the output.
+This is the command reference. Run project commands (`run`, `plan`, `bootstrap`, `bench`, `git-sync`) from inside a project under a configured project root, and put the command to run after `--`. Most commands accept `--json`; [AGENT_OUTPUT_SPEC.md](AGENT_OUTPUT_SPEC.md) describes the output.
 
 ## Commands
 
@@ -18,6 +18,7 @@ remrun run --durable --auto -- <cmd>    # survive the controller sleeping or goi
 remrun resume <run_id> [--no-wait]      # reattach to a durable run and finalize it
 remrun cancel <run_id>                  # stop a durable run, then finalize it
 remrun resolve-unknown <run_id> --confirmed-ended   # clear a completion fence after checking
+remrun bootstrap macbox                 # set up the declared [run.bootstrap] environment from HEAD
 
 remrun status [DEVICE] [--limit N]      # recent runs
 remrun logs [last|<run_id>]             # a run's output

@@ -327,6 +327,11 @@ def main(argv: list[str] | None = None) -> int:
         "--check", action="store_true",
         help="inspect a completed bootstrap without creating or changing files",
     )
+    parser.add_argument(
+        "--checkout",
+        help="with --check, the target checkout whose lock inputs must match; without "
+             "it only the receipt and environment are inspected",
+    )
     args = parser.parse_args(argv)
     try:
         payload = _load_payload(args.payload)
@@ -340,15 +345,24 @@ def main(argv: list[str] | None = None) -> int:
         receipt_path = Path(args.receipt_path).expanduser()
         if not state_root.is_absolute() or not _inside(lock_path, state_root) or not _inside(receipt_path, state_root):
             return _result("unsupported", "bootstrap state paths must stay under the target state root")
-        project_root = Path.cwd().resolve()
         if args.check:
-            lock_inputs_valid, lock_detail = _validate_lock_inputs(payload, project_root)
-            if not lock_inputs_valid:
-                return _result("bootstrap-needed", lock_detail)
+            # A check runs from the state root: the checkout it names may not exist.
+            if args.checkout is not None:
+                checkout = Path(args.checkout).expanduser()
+                if not checkout.is_dir():
+                    return _result(
+                        "bootstrap-needed", f"target checkout {args.checkout} is missing"
+                    )
+                lock_inputs_valid, lock_detail = _validate_lock_inputs(payload, checkout)
+                if not lock_inputs_valid:
+                    return _result("bootstrap-needed", lock_detail)
             status, detail = _inspect_existing_bootstrap(
                 payload, receipt_path=receipt_path, state_root=state_root
             )
             return _result(status, detail)
+        # Setup runs in its working directory: the target's checkout for an ordinary
+        # run, or a commit run's private tree.
+        project_root = Path.cwd().resolve()
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         receipt_path.parent.mkdir(parents=True, exist_ok=True)
     except (OSError, ValueError) as exc:
@@ -406,13 +420,17 @@ def main(argv: list[str] | None = None) -> int:
             "steps": payload["steps"],
             "environment": payload["environment"],
             "project_root": payload["project_root"],
+            "setup_root": str(project_root),
             "started_at": time.time(),
         }
         _write_json(receipt_path, {**common, "status": "running"})
         output: list[str] = []
         for index, step in enumerate(payload["steps"]):
+            # ``{project_root}`` is left symbolic in the fingerprinted steps so that
+            # readiness never depends on where setup ran; it names this directory.
+            argv = [token.replace("{project_root}", str(project_root)) for token in step]
             try:
-                proc = subprocess.run(step, cwd=str(project_root), capture_output=True, text=True, check=False)
+                proc = subprocess.run(argv, cwd=str(project_root), capture_output=True, text=True, check=False)
             except (OSError, ValueError) as exc:
                 detail = f"bootstrap step {index} could not start: {exc}"
                 _write_json(receipt_path, {**common, "status": "failed", "step": index, "detail": detail, "ended_at": time.time()})

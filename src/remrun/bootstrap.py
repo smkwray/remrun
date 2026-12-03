@@ -3,7 +3,13 @@
 Bootstrap is deliberately a small protocol rather than an ecosystem adapter.  A
 project supplies lock-input paths and one or more argv arrays.  Remrun fingerprints
 those declarations and lock bytes locally; the target helper then serializes and
-records the setup before an ordinary command is allowed to start.
+records the setup before a command is allowed to start.
+
+Readiness belongs to the environment, not to a checkout: the receipt and lock are keyed
+by the resolved environment, and a lane under a project's worktree folder shares its
+project's identity, so lanes with identical lock inputs share one environment and
+receipt.  Setup runs in the target's checkout (an ordinary run) or in a private tree of
+the commit (a commit run, ``remrun bootstrap``); the fingerprint never names either.
 """
 from __future__ import annotations
 
@@ -15,18 +21,18 @@ import ntpath
 import posixpath
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from .manifest import sha256_file
 from .models import Device, ProjectContext
+from .profile import profile_project_id
 from .runenv import RunEnv, _safe_venv_name
 from .transport import TransportError
 
 SCHEMA = "remrun.bootstrap"
 VERSION = 1
-MAX_RECEIPT_BYTES = 64 * 1024
 DEFAULT_TIMEOUT_SECONDS = 30 * 60
 MAX_TIMEOUT_SECONDS = 24 * 60 * 60
 ENVIRONMENT_MARKER_NAME = ".remrun-bootstrap-v1.json"
@@ -242,7 +248,8 @@ def _target_environment(
     norm_project = path_fn.normcase(path_fn.normpath(canonical_project)).rstrip("\\/")
     if norm_venv == norm_project or norm_venv.startswith(norm_project + separator):
         raise BootstrapConfigError(
-            "target virtualenv must be external to the remote project"
+            f"target virtualenv {venv} must be outside the target's project checkout "
+            f"{canonical_project}"
         )
     bindir = "Scripts" if device.is_windows else "bin"
     interpreter = transport.native_join(venv, bindir, "python.exe" if device.is_windows else "python")
@@ -420,7 +427,12 @@ def render_steps(
     state_root: str,
     transport,
 ) -> tuple[tuple[str, ...], ...]:  # noqa: ANN001
-    """Render only the explicitly supported argv placeholders for one target."""
+    """Render only the explicitly supported argv placeholders for one target.
+
+    ``{project_root}`` stays symbolic: the target helper fills in the directory setup
+    runs in, so the fingerprint, and with it readiness, never depends on that directory.
+    ``remote_root`` is the target checkout the environment must stay outside of.
+    """
     if plan.status != "bootstrap-needed" or plan.fingerprint is None:
         raise BootstrapConfigError("bootstrap plan is not executable")
     del project
@@ -429,7 +441,7 @@ def render_steps(
     )
     target_venv = environment["path"]
     values = {
-        "project_root": remote_root,
+        "project_root": "{project_root}",
         "python": device.remote_python or ("python" if device.is_windows else "python3"),
         "venv": target_venv,
         "venv_python": environment["interpreter"],
@@ -440,64 +452,52 @@ def render_steps(
     )
 
 
-def receipt_status(
-    raw: bytes,
+@dataclass(frozen=True)
+class _TargetSetup:
+    """One target's resolved environment, rendered steps and receipt location."""
+
+    state_root: str
+    fingerprint: str
+    receipt_path: str
+    lock_path: str
+    helper_path: str
+    bootstrap_root: str
+    payload: str
+    python: str
+
+
+def _target_setup(
+    transport,  # noqa: ANN001
     *,
-    project_id: str,
-    fingerprint: str,
-    marker_raw: bytes | None = None,
-    environment: dict[str, str] | None = None,
-    interpreter_present: bool = False,
-) -> tuple[str, str]:
-    """Validate a bounded target receipt without treating malformed bytes as ready."""
-    if len(raw) > MAX_RECEIPT_BYTES:
-        return "unsupported", "bootstrap receipt exceeds the size limit"
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return "unsupported", f"bootstrap receipt is malformed: {exc}"
-    if not isinstance(data, dict):
-        return "unsupported", "bootstrap receipt is not an object"
-    if (
-        data.get("schema") != SCHEMA
-        or data.get("version") != VERSION
-        or data.get("project_id") != project_id
-    ):
-        return "unsupported", "bootstrap receipt identity is malformed"
-    status = data.get("status")
-    if status not in {"running", "failed", "complete"}:
-        return "unsupported", "bootstrap receipt status is malformed"
-    stored_fingerprint = data.get("fingerprint")
-    if not isinstance(stored_fingerprint, str) or len(stored_fingerprint) != 64:
-        return "unsupported", "bootstrap receipt fingerprint is malformed"
-    if status == "complete" and stored_fingerprint == fingerprint:
-        if environment is None or marker_raw is None or not interpreter_present:
-            return "bootstrap-needed", "bootstrap environment is missing or incomplete"
-        try:
-            marker = json.loads(marker_raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            return "bootstrap-needed", f"bootstrap environment marker is malformed: {exc}"
-        if not isinstance(marker, dict) or marker != {
-            "schema": "remrun.bootstrap.environment",
-            "version": VERSION,
-            "project_id": project_id,
-            "fingerprint": fingerprint,
-            "environment": environment,
-        }:
-            return "bootstrap-needed", "bootstrap environment marker is stale or unauthenticated"
-        return "ready", "matching completed bootstrap receipt and environment marker"
-    return "bootstrap-needed", "bootstrap receipt is stale or incomplete"
-
-
-def _helper_payload(
+    device: Device,
+    project: ProjectContext,
     plan: BootstrapPlan,
-    *,
-    project_id: str,
-    steps: tuple[tuple[str, ...], ...],
-    fingerprint: str,
-    environment: dict[str, str],
-    remote_root: str,
-) -> str:
+    runenv: RunEnv,
+) -> _TargetSetup:
+    """Resolve where one target's setup state lives; nothing is read or written there.
+
+    A lane under a project's worktree folder takes its project's identity (as learned
+    costs do), and the receipt and lock are keyed by the environment they describe, so
+    lanes with identical lock inputs share one environment and one receipt.  The
+    environment must stay outside the project's checkout on the target, which also
+    holds every lane's.
+    """
+    state_root = transport.expand_remote(device.state_root)
+    if not state_root:
+        raise BootstrapConfigError("target state_root is empty")
+    project_id = profile_project_id(project.project_id)
+    checkout = transport.remote_project_path(replace(project, project_id=project_id))
+    environment = _target_environment(
+        device=device, runenv=runenv, remote_root=checkout, transport=transport
+    )
+    steps = render_steps(
+        plan, device=device, project=project, runenv=runenv,
+        remote_root=checkout, state_root=state_root, transport=transport,
+    )
+    fingerprint = _effective_fingerprint(plan, steps, environment)
+    path_fn = ntpath if device.is_windows else posixpath
+    token = hashlib.sha256(path_fn.normcase(environment["path"]).encode("utf-8")).hexdigest()
+    bootstrap_root = transport.native_join(state_root, "bootstrap")
     payload = {
         "schema": SCHEMA,
         "version": VERSION,
@@ -510,11 +510,30 @@ def _helper_payload(
         ],
         "steps": [list(step) for step in steps],
         "environment": environment,
-        "project_root": remote_root,
+        "project_root": checkout,
     }
-    return base64.urlsafe_b64encode(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).decode("ascii")
+    return _TargetSetup(
+        state_root=state_root,
+        fingerprint=fingerprint,
+        receipt_path=transport.native_join(bootstrap_root, f"{token}.json"),
+        lock_path=transport.native_join(bootstrap_root, f"{token}.lock"),
+        helper_path=transport.native_join(bootstrap_root, "remrun_bootstrap_v1.py"),
+        bootstrap_root=bootstrap_root,
+        payload=base64.urlsafe_b64encode(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).decode("ascii"),
+        python=device.remote_python or ("python" if device.is_windows else "python3"),
+    )
+
+
+def _helper_argv(target: _TargetSetup) -> list[str]:
+    return [
+        target.python, "-S", target.helper_path,
+        "--state-root", target.state_root,
+        "--lock-path", target.lock_path,
+        "--receipt-path", target.receipt_path,
+        "--payload", target.payload,
+    ]
 
 
 def validate_managed_command(
@@ -558,10 +577,16 @@ def inspect_bootstrap(
     device: Device,
     project: ProjectContext,
     plan: BootstrapPlan | None,
-    remote_root: str,
+    remote_root: str | None,
     runenv: RunEnv,
 ) -> BootstrapPlan | None:
-    """Read target-authoritative readiness for ``plan --probe``.
+    """Read target-authoritative readiness without changing the target.
+
+    ``remote_root`` is the target checkout a run will execute in (an ordinary or
+    untransferred run); its lock inputs must match the controller's.  ``None`` reads
+    readiness from the receipt and environment alone, for a commit run, which brings
+    its own tree.  The helper always runs from the target's state root, so a missing
+    checkout is reported as one.
 
     A controller-side ``exists`` probe cannot authenticate a managed
     environment: the environment directory may have been replaced by a
@@ -571,69 +596,27 @@ def inspect_bootstrap(
     """
     if plan is None or plan.status != "bootstrap-needed":
         return plan
-    state_root = transport.expand_remote(device.state_root)
-    if not state_root:
-        return BootstrapPlan(**{**plan.__dict__, "status": "unsupported", "detail": "target state_root is empty"})
     try:
-        environment = _target_environment(
-            device=device, runenv=runenv, remote_root=remote_root, transport=transport
-        )
-        steps = render_steps(
-            plan,
-            device=device,
-            project=project,
-            runenv=runenv,
-            remote_root=remote_root,
-            state_root=state_root,
-            transport=transport,
+        target = _target_setup(
+            transport, device=device, project=project, plan=plan, runenv=runenv
         )
     except (BootstrapConfigError, KeyError, ValueError) as exc:
-        return BootstrapPlan(
-            **{**plan.__dict__, "status": "unsupported", "detail": str(exc)}
-        )
-    fingerprint = _effective_fingerprint(plan, steps, environment)
-    token = hashlib.sha256(project.project_id.encode("utf-8")).hexdigest()
-    bootstrap_root = transport.native_join(state_root, "bootstrap")
-    receipt_path = transport.native_join(bootstrap_root, f"{token}.json")
-    lock_path = transport.native_join(bootstrap_root, f"{token}.lock")
-    helper_path = transport.native_join(bootstrap_root, "remrun_bootstrap_v1.py")
+        return replace(plan, status="unsupported", detail=str(exc))
     helper_source = Path(__file__).with_name("_bootstrap.py")
     try:
         # Inspection is genuinely read-only.  Setup owns staging the helper;
         # a probe may only use an already-present, byte-identical helper.
-        if not transport.remote_path_exists(helper_path):
-            return BootstrapPlan(
-                **{**plan.__dict__, "detail": "bootstrap readiness helper is missing"}
-            )
+        if not transport.remote_path_exists(target.helper_path):
+            return replace(plan, detail="bootstrap readiness helper is missing")
         try:
-            if transport.hash_file(helper_path) != sha256_file(helper_source):
-                return BootstrapPlan(
-                    **{**plan.__dict__, "detail": "bootstrap readiness helper is stale"}
-                )
+            if transport.hash_file(target.helper_path) != sha256_file(helper_source):
+                return replace(plan, detail="bootstrap readiness helper is stale")
         except Exception as exc:  # transport implementations expose different errors
-            return BootstrapPlan(
-                **{**plan.__dict__, "status": "unsupported", "detail": str(exc)}
-            )
-        payload = _helper_payload(
-            plan,
-            project_id=project.project_id,
-            steps=steps,
-            fingerprint=fingerprint,
-            environment=environment,
-            remote_root=remote_root,
-        )
-        helper_argv = [
-            device.remote_python or ("python" if device.is_windows else "python3"),
-            "-S", helper_path,
-            "--state-root", state_root,
-            "--lock-path", lock_path,
-            "--receipt-path", receipt_path,
-            "--payload", payload,
-            "--check",
-        ]
+            return replace(plan, status="unsupported", detail=str(exc))
+        checkout = [] if remote_root is None else ["--checkout", remote_root]
         result = transport.exec_control(
-            helper_argv,
-            cwd=remote_root,
+            [*_helper_argv(target), "--check", *checkout],
+            cwd=target.state_root,
             env=runenv.env,
             # The managed bin/Scripts directory must never choose the helper
             # interpreter itself.  Device-configured paths remain available.
@@ -642,21 +625,20 @@ def inspect_bootstrap(
         )
         data = json.loads(result.stdout)
     except (OSError, TransportError, ValueError, TypeError, json.JSONDecodeError) as exc:
-        return BootstrapPlan(
-            **{**plan.__dict__, "status": "unsupported", "detail": str(exc)}
-        )
+        return replace(plan, status="unsupported", detail=str(exc))
     if not isinstance(data, dict):
-        return BootstrapPlan(
-            **{**plan.__dict__, "status": "unsupported", "detail": "bootstrap helper returned a non-object"}
+        return replace(
+            plan, status="unsupported", detail="bootstrap helper returned a non-object"
         )
     status = data.get("status")
     detail = str(data.get("detail") or "")
     if status == "ready" and result.exit_code == 0:
-        return BootstrapPlan(**{**plan.__dict__, "status": "ready", "detail": detail})
+        return replace(plan, status="ready", detail=detail)
     if status == "bootstrap-needed":
-        return BootstrapPlan(**{**plan.__dict__, "detail": detail})
-    return BootstrapPlan(
-        **{**plan.__dict__, "status": "unsupported", "detail": detail or "bootstrap helper returned an invalid status"}
+        return replace(plan, detail=detail)
+    return replace(
+        plan, status="unsupported",
+        detail=detail or "bootstrap helper returned an invalid status",
     )
 
 
@@ -670,49 +652,23 @@ def execute_bootstrap(
     runenv: RunEnv,
     memory_reservation=None,  # noqa: ANN001
 ) -> BootstrapResult | None:
-    """Run target bootstrap under the target-local receipt/lock protocol."""
+    """Run target bootstrap under the target-local receipt/lock protocol.
+
+    The steps run in ``remote_root``: the target's checkout for an ordinary run, or a
+    commit run's private tree, which holds that commit's lock inputs.
+    """
     if plan is None or plan.status == "disabled":
         return None
     if plan.status != "bootstrap-needed" or not plan.fingerprint:
         raise BootstrapConfigError(plan.detail or "bootstrap declaration is unsupported")
-    state_root = transport.expand_remote(device.state_root)
-    if not state_root:
-        raise BootstrapConfigError("target state_root is empty")
     try:
-        environment = _target_environment(
-            device=device, runenv=runenv, remote_root=remote_root, transport=transport
-        )
-        steps = render_steps(
-            plan, device=device, project=project, runenv=runenv,
-            remote_root=remote_root, state_root=state_root, transport=transport,
+        target = _target_setup(
+            transport, device=device, project=project, plan=plan, runenv=runenv
         )
     except (KeyError, ValueError) as exc:
         raise BootstrapConfigError(str(exc)) from exc
-    token = hashlib.sha256(project.project_id.encode("utf-8")).hexdigest()
-    bootstrap_root = transport.native_join(state_root, "bootstrap")
-    receipt_path = transport.native_join(bootstrap_root, f"{token}.json")
-    lock_path = transport.native_join(bootstrap_root, f"{token}.lock")
-    helper_path = transport.native_join(bootstrap_root, "remrun_bootstrap_v1.py")
-    helper_source = Path(__file__).with_name("_bootstrap.py")
-    transport.ensure_remote_dir(bootstrap_root)
-    transport.push_file(helper_source, helper_path)
-    fingerprint = _effective_fingerprint(plan, steps, environment)
-    payload = _helper_payload(
-        plan,
-        project_id=project.project_id,
-        steps=steps,
-        fingerprint=fingerprint,
-        environment=environment,
-        remote_root=remote_root,
-    )
-    helper_argv = [
-        device.remote_python or ("python" if device.is_windows else "python3"),
-        "-S", helper_path,
-        "--state-root", state_root,
-        "--lock-path", lock_path,
-        "--receipt-path", receipt_path,
-        "--payload", payload,
-    ]
+    transport.ensure_remote_dir(target.bootstrap_root)
+    transport.push_file(Path(__file__).with_name("_bootstrap.py"), target.helper_path)
     exec_kwargs: dict[str, Any] = {
         "env": runenv.env,
         # The helper is controller-owned setup code.  Do not let a managed
@@ -724,8 +680,9 @@ def execute_bootstrap(
     if memory_reservation is not None:
         exec_kwargs["memory_reservation"] = memory_reservation
     execute = transport.exec_control if device.is_windows else transport.exec
-    result = execute(helper_argv, cwd=remote_root, **exec_kwargs)
+    result = execute(_helper_argv(target), cwd=remote_root, **exec_kwargs)
     diagnostics = {"helper_stdout": result.stdout, "helper_stderr": result.stderr}
+    fingerprint, receipt_path = target.fingerprint, target.receipt_path
     try:
         data = json.loads(result.stdout)
     except (TypeError, json.JSONDecodeError) as exc:
