@@ -150,11 +150,20 @@ remrun sync ~/Downloads/ready-batch macbox --remote '~/Downloads/ready-batch' --
 
 ## Git history (`git-sync`)
 
-`remrun git-sync DEVICE` exchanges Git commits with one peer through Git bundles over remrun's SSH transport, instead of syncing `.git/` as files. The default direction is `--both` (pull, then push). Peer branches arrive as `refs/remotes/<device>/<branch>`, and branches move only by fast-forward. A diverged branch exits `2` and is left alone. A checked-out branch with uncommitted changes is fetched but not advanced. `git-sync` moves commits only, never uncommitted edits.
+`remrun git-sync DEVICE` exchanges Git commits with one peer through Git bundles over remrun's SSH transport, instead of syncing `.git/` as files. The default direction is `--both` (pull, then push). Peer branches arrive as `refs/remotes/<device>/<branch>`, and branches move only by fast-forward. Each move leaves a reflog entry that reads `remrun git-sync from <peer>`. A diverged branch exits `2` and is left alone. A branch git could not process gets the state `error`, the run exits `3`, and the result still lists every branch already moved. `git-sync` moves commits only, never uncommitted edits.
 
 - `--branch NAME` transfers that branch and tags only; without it, all branches and tags move.
-- `--status` changes nothing and reports each branch as `up_to_date`, `ahead`, `would_fast_forward` or `diverged`, with dirty-file counts and hook checks. `--dry-run` checks both repositories without fetching.
+- `--status` changes nothing and reports each branch as `up_to_date`, `ahead`, `would_fast_forward`, `diverged`, `checked_out_elsewhere` or `local_rewind`, with dirty-file counts and hook checks. `--dry-run` checks both repositories without fetching.
 - The device's mapped path must itself be the repository root. A failed check reports the directory, command, exit code and output.
+
+The same rules apply to your branches on a pull and to the peer's on a push. A branch that is behind is fetched but not moved, with exit `0`, when:
+
+- it is checked out with uncommitted changes (`skipped_dirty_worktree`);
+- it is in use in another worktree of the repository: checked out, or being rebased or bisected there (`skipped_checked_out_elsewhere`). Update it from that worktree;
+- the fast-forward would bring back commits the branch held before it was moved back, for example by `git reset --hard` (`skipped_local_rewind`). This also holds when the peer has since built on those commits. To keep the rewind, reset the peer's branch to match; to take the peer's commits, run `git merge --ff-only refs/remotes/<peer>/<branch>`, after which syncing resumes. The check is best effort: it reads the branch's newest 100 reflog entries, so after 100 newer entries that cannot reach a dropped commit, a commit built on it can bring it back. A branch with no reflog cannot be checked, so it is fast-forwarded and its detail says so;
+- it changed or was deleted while the sync ran (`skipped_ref_moved`, `skipped_ref_deleted`); run `git-sync` again.
+
+A clean checked-out branch advances through `git merge --ff-only`, so hooks such as `post-merge` run as usual. git-sync first checks that the checkout still holds that branch at the commit it had when the sync started, and afterwards checks what moved. A branch switch in the instant between that check and git's own lock cannot be prevented from outside git; it is reported as `error` with what moved, and nothing is moved back.
 
 ### Projects with no Git history
 
@@ -162,11 +171,11 @@ A project that arrived through a file-sync tool that skips `.git/` is a full wor
 
 ### Commit hook
 
-`git-sync --install-hook` adds a `post-commit` hook that starts background pushes to the devices in `[git_sync].peers` (or to the device you name) and returns at once, so an offline peer never blocks a commit. An existing hook is backed up and restored by `--uninstall-hook`. Hook output goes to `logs/gitsync-hook/<project>.log` in the state folder. `--status` reports `hook_interpreter_ok`, and `git_sync_hook_broken` when the Python the hook names no longer exists; reinstall the hook to fix it.
+`git-sync --install-hook` adds a `post-commit` hook that starts background pushes to the devices in `[git_sync].peers` (or to the device you name) and returns at once, so an offline peer never blocks a commit. An existing hook is backed up and restored by `--uninstall-hook`. Hook output goes to `logs/gitsync-hook/<project>.log` in the state folder. The hook runs with `--quiet`, which hides routine progress but still logs errors and every branch that was skipped, diverged or failed. `--status` reports `hook_interpreter_ok`, and `git_sync_hook_broken` when the Python the hook names no longer exists; reinstall the hook to fix it.
 
 ### History hubs
 
-By default a checked-out branch with uncommitted changes is not advanced. For a machine whose working files arrive separately through a sync tool, set `advance_dirty_worktree = true` in `[git_sync]` (in `config/devices.toml` or the project config). A proven fast-forward then moves `HEAD` and the index with `git reset --mixed` and leaves every working-tree file as it is.
+By default a checked-out branch with uncommitted changes is not advanced. For a machine whose working files arrive separately through a sync tool, set `advance_dirty_worktree = true` in `[git_sync]` (in `config/devices.toml` or the project config). A proven fast-forward then moves the branch only if it still holds the commit it had when the sync started, points the index at the new commit, and leaves every working-tree file as it is. If an earlier sync moved the branch but stopped before updating the index, the next sync resets the index to the branch's commit and reports `index_refreshed`.
 
 ### Repositories outside the project root
 

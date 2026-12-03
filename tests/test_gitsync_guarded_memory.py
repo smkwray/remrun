@@ -287,7 +287,7 @@ def test_explicit_limit_covers_status_pull_push_and_every_remote_git_command(rep
     assert any(command[1:3] == ["bundle", "create"] for command in commands)
     assert any(command[1] == "fetch" for command in commands)
     assert any(command[1] == "status" for command in commands)
-    assert any(command[1] == "diff" for command in commands)
+    assert any("diff" in command for command in commands)
     assert any(command[1] in {"merge", "update-ref", "reset"} for command in commands)
 
 

@@ -27,8 +27,11 @@ class Reporter:
         self.event_version = event_version
 
     def event(self, event: str, **fields: Any) -> None:
-        if self.quiet:
-            return
+        if not self.quiet:
+            self.alert(event, **fields)
+
+    def alert(self, event: str, **fields: Any) -> None:
+        """Emit even under --quiet, which hides progress, not problems."""
         if self.json_events:
             payload = {**fields, "event": event}
             if self.event_schema is not None:

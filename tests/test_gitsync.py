@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -49,6 +50,22 @@ def commit(repo: Path, name: str, text: str) -> str:
     git(repo, "add", name)
     git(repo, "commit", "-m", f"add {name}")
     return git(repo, "rev-parse", "HEAD")
+
+
+def commit_on(repo: Path, branch: str, name: str, text: str) -> str:
+    git(repo, "checkout", "-q", branch)
+    head = commit(repo, name, text)
+    git(repo, "checkout", "-q", "main")
+    return head
+
+
+def reflog_subject(repo: Path, branch: str) -> str:
+    """The message of the branch's newest reflog entry."""
+    return git(repo, "reflog", "-1", "--format=%gs", f"refs/heads/{branch}", "--")
+
+
+# The namespace a push from this controller uses in the peer repository.
+LOCAL_NS = _ref_namespace(socket.gethostname() or "LOCAL")
 
 
 @pytest.fixture()
@@ -488,6 +505,7 @@ def test_synced_controller_advances_dirty_pull_without_touching_worktree(repos):
     assert not (local / "remote.txt").exists()
     assert "local worktree remains dirty" in result.pulled[0].detail
     assert "do not treat it as a clean checkout" in result.pulled[0].detail
+    assert "remrun git-sync from LOCAL_SIM" in reflog_subject(local, "main")
 
 
 def test_untracked_litter_does_not_block_fast_forward(repos):
@@ -534,6 +552,7 @@ def test_history_hub_advances_dirty_remote_without_touching_worktree(repos):
     assert not (remote / "local.txt").exists()  # Syncthing may deliver it later
     assert "remote worktree remains dirty" in result.pushed[0].detail
     assert "do not treat it as a clean checkout" in result.pushed[0].detail
+    assert f"remrun git-sync from {LOCAL_NS}" in reflog_subject(remote, "main")
 
 
 def test_dry_run_does_not_fetch_or_fast_forward(repos):
@@ -1038,3 +1057,600 @@ def test_branch_scoped_bootstrap_uses_named_branch_when_peer_head_is_invalid(
     assert result.bootstrap.head == side_head
     assert git(local, "rev-parse", "HEAD") == side_head
     assert git(local, "tag", "--list", "peer-tag") == "peer-tag"
+
+
+def test_pull_does_not_move_a_rewound_lane_back_onto_the_commit_it_pushed(repos, tmp_path):
+    """The field incident: a lane in a linked worktree commits C, the commit hook pushes
+    C to the hub, the lane runs `git reset --hard HEAD~1`, and the next git-sync must not
+    put the lane back on C behind that worktree's index and files."""
+    cfg, local, remote = repos
+    base = git(local, "rev-parse", "HEAD")
+    git(local, "branch", "lane")
+    git(remote, "branch", "lane")
+    lane_wt = tmp_path / "lane-wt"
+    git(local, "worktree", "add", "-q", str(lane_wt), "lane")
+    git(lane_wt, "config", "user.email", "remrun-test@example.invalid")
+    git(lane_wt, "config", "user.name", "remrun Test")
+    pushed = commit(lane_wt, "temp.txt", "temporary")
+    assert sync(cfg, direction="push") == EXIT_OK  # what the post-commit hook runs
+    assert git(remote, "rev-parse", "lane") == pushed
+    git(lane_wt, "reset", "-q", "--hard", "HEAD~1")
+
+    result = run_git_sync_result(cfg, device_name="LOCAL_SIM", reporter=Reporter())
+
+    assert result.exit_code == EXIT_OK
+    assert git(local, "rev-parse", "lane") == base
+    assert git(lane_wt, "status", "--porcelain") == ""
+    assert not (lane_wt / "temp.txt").exists()
+    lane = next(a for a in result.pulled if a.branch == "lane")
+    assert lane.state == "skipped_checked_out_elsewhere"
+    assert "'lane-wt'" in lane.detail
+    assert str(tmp_path) not in lane.detail
+    assert lane.state in {a["state"] for a in result.as_dict()["skipped"]}
+
+
+def test_deliberately_rewound_branch_is_not_fast_forwarded_again(repos, capsys):
+    """A branch that held the peer tip and was moved back off it is a decision the user
+    made; fast-forwarding it again would silently resurrect the discarded commit."""
+    cfg, local, remote = repos
+    base = git(local, "rev-parse", "HEAD")
+    git(local, "branch", "side")
+    git(remote, "branch", "side")
+    commit(local, "temp.txt", "temporary")
+    commit_on(local, "side", "side-temp.txt", "temporary")
+    assert sync(cfg, direction="push") == EXIT_OK
+    git(local, "reset", "-q", "--hard", "HEAD~1")   # the checked-out branch
+    git(local, "branch", "-f", "side", base)        # a branch that is not checked out
+
+    result = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="pull", reporter=Reporter())
+
+    assert result.exit_code == EXIT_OK
+    assert git(local, "rev-parse", "main") == base
+    assert git(local, "rev-parse", "side") == base
+    assert not (local / "temp.txt").exists()
+    assert {a.branch: a.state for a in result.pulled} == {
+        "main": "skipped_local_rewind", "side": "skipped_local_rewind",
+    }
+    detail = result.pulled[0].detail
+    assert "git merge --ff-only refs/remotes/LOCAL_SIM/main" in detail
+    assert "reset the peer's branch" in detail
+    assert {a["branch"] for a in result.as_dict()["skipped"]} == {"main", "side"}
+
+    capsys.readouterr()
+    assert run_git_sync_status(
+        cfg, device_name="LOCAL_SIM", reporter=Reporter(), as_json=True) == EXIT_OK
+    status = json.loads(capsys.readouterr().out)
+    assert {b["branch"]: b["state"] for b in status["branches"]} == {
+        "main": "local_rewind", "side": "local_rewind",
+    }
+
+
+def test_rewind_holds_when_the_peer_builds_on_the_dropped_commit_until_the_user_merges(repos):
+    """Installing the peer's next commit D would bring the dropped commit C back with
+    it. Only the user's own `git merge --ff-only` accepts C again, and after that
+    ordinary syncing resumes."""
+    cfg, local, remote = repos
+    base = git(local, "rev-parse", "HEAD")
+    commit(local, "temp.txt", "temporary")
+    assert sync(cfg, direction="push") == EXIT_OK
+    git(local, "reset", "-q", "--hard", "HEAD~1")
+    peer_next = commit(remote, "next.txt", "built on the dropped commit")
+
+    result = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="pull", reporter=Reporter())
+
+    assert [(a.branch, a.state) for a in result.pulled] == [("main", "skipped_local_rewind")]
+    assert git(local, "rev-parse", "main") == base
+    assert not (local / "temp.txt").exists()
+
+    git(local, "merge", "-q", "--ff-only", "refs/remotes/LOCAL_SIM/main")  # the user accepts
+    assert git(local, "rev-parse", "main") == peer_next
+    later = commit(remote, "later.txt", "after acceptance")
+
+    result = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="pull", reporter=Reporter())
+
+    assert [(a.branch, a.state) for a in result.pulled] == [("main", "fast_forwarded")]
+    assert git(local, "rev-parse", "main") == later
+
+
+def test_rewind_is_caught_after_the_dropped_commits_own_reflog_entry_expired(repos):
+    """The branch held C and then C2 on top of it before moving back. With C's own
+    entry gone, C2's entry still shows the branch contained C."""
+    cfg, local, remote = repos
+    base = git(local, "rev-parse", "HEAD")
+    dropped = commit(local, "temp.txt", "temporary")
+    assert sync(cfg, direction="push") == EXIT_OK
+    commit(local, "more.txt", "local only")
+    git(local, "reset", "-q", "--hard", base)
+    git(local, "reflog", "delete", "refs/heads/main@{2}")
+    assert dropped not in git(local, "reflog", "--format=%H", "refs/heads/main", "--").split()
+
+    result = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="pull", reporter=Reporter())
+
+    assert [(a.branch, a.state) for a in result.pulled] == [("main", "skipped_local_rewind")]
+    assert git(local, "rev-parse", "main") == base
+
+
+@pytest.mark.parametrize("side", ["local", "remote"])
+def test_branch_checked_out_in_another_worktree_is_never_moved(repos, tmp_path, side):
+    """Moving a ref under a linked worktree leaves that worktree's index and files on the
+    old commit, so its next commit would silently revert the peer's changes."""
+    cfg, local, remote = repos
+    base = git(local, "rev-parse", "HEAD")
+    git(local, "branch", "lane")
+    git(remote, "branch", "lane")
+    if side == "local":
+        holder, source, direction = local, remote, "pull"
+    else:
+        holder, source, direction = remote, local, "push"
+    lane_wt = tmp_path / f"{side}-lane-wt"
+    git(holder, "worktree", "add", "-q", str(lane_wt), "lane")
+    commit_on(source, "lane", "lane.txt", "peer work")
+
+    result = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction=direction, reporter=Reporter())
+
+    assert result.exit_code == EXIT_OK
+    assert git(holder, "rev-parse", "lane") == base
+    assert git(lane_wt, "status", "--porcelain") == ""
+    actions = result.pulled if side == "local" else result.pushed
+    lane = next(a for a in actions if a.branch == "lane")
+    assert lane.state == "skipped_checked_out_elsewhere"
+    assert f"'{side}-lane-wt'" in lane.detail
+    assert str(tmp_path) not in lane.detail
+    if side == "local":
+        status = git_sync_status_result(cfg, device_name="LOCAL_SIM", reporter=Reporter())
+        assert {a.branch: a.state for a in status.branches}["lane"] == "checked_out_elsewhere"
+
+
+def test_behind_branches_still_fast_forward_and_their_reflog_names_remrun(repos):
+    """The rewind guard must not block ordinary work: a branch whose reflog holds only
+    older commits still advances, and every move says it was remrun and from where."""
+    cfg, local, remote = repos
+    git(local, "branch", "side")
+    git(remote, "branch", "side")
+    pushed = commit(local, "local.txt", "local")
+    assert sync(cfg, direction="push") == EXIT_OK
+    assert git(remote, "rev-parse", "main") == pushed
+    assert f"remrun git-sync from {LOCAL_NS}" in reflog_subject(remote, "main")
+    main_head = commit(remote, "remote.txt", "remote")
+    side_head = commit_on(remote, "side", "side.txt", "side")
+
+    result = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="pull", reporter=Reporter())
+
+    assert {a.branch: a.state for a in result.pulled} == {
+        "main": "fast_forwarded", "side": "fast_forwarded",
+    }
+    assert git(local, "rev-parse", "main") == main_head
+    assert git(local, "rev-parse", "side") == side_head
+    assert "remrun git-sync from LOCAL_SIM" in reflog_subject(local, "main")
+    assert "remrun git-sync from LOCAL_SIM" in reflog_subject(local, "side")
+
+
+def test_branch_without_reflog_fast_forwards_and_says_the_rewind_check_was_skipped(repos):
+    cfg, local, remote = repos
+    git(local, "config", "core.logAllRefUpdates", "false")
+    git(local, "branch", "side")
+    git(remote, "branch", "side")
+    side_head = commit_on(remote, "side", "side.txt", "side")
+
+    result = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="pull", reporter=Reporter())
+
+    side = next(a for a in result.pulled if a.branch == "side")
+    assert side.state == "fast_forwarded"
+    assert git(local, "rev-parse", "side") == side_head
+    assert "no reflog" in side.detail
+
+
+@pytest.mark.parametrize("seam", ["transfer", "apply"])
+def test_branch_moved_during_the_sync_is_reported_and_others_still_sync(
+    repos, monkeypatch, seam
+):
+    """A branch the user moves while git-sync runs keeps the user's value. The skip is
+    reported, and it neither aborts nor holds back the other branches."""
+    cfg, local, remote = repos
+    base = git(local, "rev-parse", "HEAD")
+    for repo in (local, remote):
+        git(repo, "branch", "alpha")
+        git(repo, "branch", "zeta")
+    main_head = commit(remote, "main.txt", "main")
+    commit_on(remote, "alpha", "alpha.txt", "alpha")
+    zeta_head = commit_on(remote, "zeta", "zeta.txt", "zeta")
+    concurrent = git(local, "commit-tree", "-p", base, "-m", "concurrent", f"{base}^{{tree}}")
+
+    def move_alpha() -> None:
+        git(local, "update-ref", "refs/heads/alpha", concurrent)
+
+    if seam == "transfer":
+        real_pull = LocalSimTransport.pull_file
+
+        def pull_then_move(self, remote_path, local_path):
+            real_pull(self, remote_path, local_path)
+            move_alpha()
+
+        monkeypatch.setattr(LocalSimTransport, "pull_file", pull_then_move)
+    else:
+        real_git = gitsync_module._local_git
+
+        def move_before_update(repo, args, *rest, **kwargs):
+            if args[0] == "update-ref" and "refs/heads/alpha" in args:
+                move_alpha()
+            return real_git(repo, args, *rest, **kwargs)
+
+        monkeypatch.setattr(gitsync_module, "_local_git", move_before_update)
+
+    result = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="pull", reporter=Reporter())
+
+    assert result.exit_code == EXIT_OK
+    assert git(local, "rev-parse", "alpha") == concurrent
+    assert git(local, "rev-parse", "main") == main_head
+    assert git(local, "rev-parse", "zeta") == zeta_head
+    states = {a.branch: a.state for a in result.pulled}
+    assert states == {
+        "alpha": "skipped_ref_moved", "main": "fast_forwarded", "zeta": "fast_forwarded",
+    }
+    alpha = next(a for a in result.pulled if a.branch == "alpha")
+    assert alpha.old == base
+    assert concurrent in alpha.detail
+
+
+def test_hub_branch_moved_just_before_the_write_is_not_overwritten(repos, monkeypatch):
+    """On a dirty hub, a branch someone moves after git-sync's last check keeps its
+    new value: the write is a compare-and-swap, not `reset --mixed` to the incoming tip."""
+    cfg, local, remote = repos
+    cfg = replace(cfg, git_sync={"advance_dirty_worktree": True})
+    base = git(remote, "rev-parse", "HEAD")
+    commit(local, "local.txt", "from local")
+    (remote / "base.txt").write_text("hub edit", encoding="utf-8")
+    hub_work = git(remote, "commit-tree", "-p", base, "-m", "hub work", f"{base}^{{tree}}")
+    real_git = gitsync_module._remote_git
+    moved = []
+
+    def move_before_write(transport, root, args, *rest, **kwargs):
+        writes = args[0] in {"merge", "reset"} or (
+            args[0] == "update-ref" and "refs/heads/main" in args)
+        if writes and not moved:
+            moved.append(True)
+            git(remote, "update-ref", "refs/heads/main", hub_work)
+        return real_git(transport, root, args, *rest, **kwargs)
+
+    monkeypatch.setattr(gitsync_module, "_remote_git", move_before_write)
+
+    result = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="push", reporter=Reporter())
+
+    assert moved
+    assert git(remote, "rev-parse", "main") == hub_work
+    assert [(a.branch, a.state) for a in result.pushed] == [("main", "skipped_ref_moved")]
+    assert git(remote, "ls-files", "local.txt") == ""
+    assert (remote / "base.txt").read_text(encoding="utf-8") == "hub edit"
+
+
+@pytest.mark.parametrize("seam", ["before_recheck", "inside_merge"])
+def test_switching_branches_during_a_pull_is_never_reported_as_a_clean_move(
+    repos, monkeypatch, seam
+):
+    """git merge takes no expected old value. A switch before git-sync's last re-check
+    leaves everything alone; a switch in the instant after it, which only git itself
+    could close, lets git merge advance the new checkout. That case is reported as
+    `error` with what moved, and nothing is moved back behind the user's back."""
+    cfg, local, remote = repos
+    base = git(local, "rev-parse", "HEAD")
+    git(local, "branch", "spare")
+    remote_head = commit(remote, "remote.txt", "from remote")
+    real_git = gitsync_module._local_git
+    switched = []
+    trigger = (lambda args: args[:2] == ["reflog", "show"]) if seam == "before_recheck" \
+        else (lambda args: args[0] == "merge")
+
+    def switch_at_seam(repo, args, *rest, **kwargs):
+        if trigger(args) and not switched:
+            switched.append(True)
+            git(local, "checkout", "-q", "spare")
+        return real_git(repo, args, *rest, **kwargs)
+
+    monkeypatch.setattr(gitsync_module, "_local_git", switch_at_seam)
+
+    result = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="pull", reporter=Reporter())
+
+    assert switched
+    assert git(local, "symbolic-ref", "--short", "HEAD") == "spare"
+    assert git(local, "rev-parse", "main") == base
+    main = next(a for a in result.pulled if a.branch == "main")
+    if seam == "before_recheck":
+        assert main.state == "skipped_ref_moved"
+        assert git(local, "rev-parse", "spare") == base
+        assert not (local / "remote.txt").exists()
+    else:
+        assert main.state == "error"
+        assert git(local, "rev-parse", "spare") == remote_head  # git merge moved it
+        assert "spare" in main.detail and remote_head in main.detail
+        assert "nothing was moved back" in main.detail
+        assert result.exit_code == gitsync_module.EXIT_TRANSFER
+
+
+def test_branch_being_rebased_in_another_worktree_is_never_moved(repos, tmp_path):
+    """A rebase detaches that worktree's HEAD, so `git worktree list` no longer names
+    the branch, but git still refuses to move it until the rebase ends."""
+    cfg, local, remote = repos
+    git(local, "branch", "lane")
+    lane_wt = tmp_path / "rebase-wt"
+    git(local, "worktree", "add", "-q", str(lane_wt), "lane")
+    lane_tip = commit(lane_wt, "base.txt", "lane edit")
+    git(remote, "fetch", "-q", str(local), "lane:lane")
+    commit_on(remote, "lane", "peer.txt", "peer work")
+    commit(local, "base.txt", "conflicting main edit")
+    rebase = subprocess.run(["git", "rebase", "main"], cwd=str(lane_wt),
+                            capture_output=True, text=True, check=False)
+    assert rebase.returncode != 0  # stopped on the conflict, HEAD detached
+    assert "branch refs/heads/lane" not in git(local, "worktree", "list", "--porcelain")
+
+    result = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="pull", reporter=Reporter())
+
+    assert git(local, "rev-parse", "lane") == lane_tip
+    lane = next(a for a in result.pulled if a.branch == "lane")
+    assert lane.state == "skipped_checked_out_elsewhere"
+    assert "'rebase-wt'" in lane.detail
+    assert str(tmp_path) not in lane.detail
+
+
+def test_current_checkout_listed_under_an_alias_path_still_fast_forwards(
+    tmp_path, monkeypatch
+):
+    """git lists a linked worktree under the path it was registered with, which can be
+    an alias of where it is (another letter case on a case-insensitive disk, or a
+    symlinked folder). This checkout's branch is the one its HEAD names, so it still
+    advances. A hub can be such a worktree; locally remrun needs an explicit opt-in."""
+    monkeypatch.setenv("REMRUN_ALLOW_WORKTREE", "1")
+    store = tmp_path / "store"
+    local_base = tmp_path / "local" / "proj"
+    remote_base = tmp_path / "remote"
+    local = local_base / "demo"
+    remote = remote_base / "demo"
+    monkeypatch.setenv("REMRUN_STATE_ROOT", str(tmp_path / "state"))
+    local_base.mkdir(parents=True)
+    remote_base.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(store)], check=True)
+    for repo in (store,):
+        git(repo, "config", "user.email", "remrun-test@example.invalid")
+        git(repo, "config", "user.name", "remrun Test")
+    commit(store, "base.txt", "base")
+    git(store, "worktree", "add", "-q", "-b", "work", str(local))
+    subprocess.run(["git", "clone", "-q", str(store), str(remote)], check=True)
+    git(remote, "config", "user.email", "remrun-test@example.invalid")
+    git(remote, "config", "user.name", "remrun Test")
+    git(remote, "branch", "work")
+    alias = tmp_path / "alias"
+    alias.symlink_to(local_base, target_is_directory=True)
+    gitdir = store / ".git" / "worktrees" / "demo" / "gitdir"
+    gitdir.write_text(posix(alias / "demo" / ".git") + "\n", encoding="utf-8")
+    assert posix(alias / "demo") in git(local, "worktree", "list", "--porcelain")
+    peer_head = commit_on(remote, "work", "work.txt", "peer work")
+    device = Device.from_mapping("LOCAL_SIM", {
+        "kind": "local-sim", "os": "posix",
+        "project_root": posix(remote_base), "cache_root": posix(tmp_path / "cache"),
+    })
+    cfg = RemrunConfig(
+        repo_root=tmp_path / "remrun", defaults={}, devices={"LOCAL_SIM": device},
+        project_roots={"default": posix(local_base), "windows": posix(local_base),
+                       "macos": posix(local_base)},
+    )
+    monkeypatch.chdir(local)
+
+    result = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="pull", reporter=Reporter())
+
+    assert {a.branch: a.state for a in result.pulled}["work"] == "fast_forwarded"
+    assert git(local, "rev-parse", "HEAD") == peer_head
+    assert (local / "work.txt").read_text(encoding="utf-8") == "peer work"
+
+
+def test_branch_deleted_during_the_transfer_is_reported_and_others_still_sync(
+    repos, monkeypatch
+):
+    cfg, local, remote = repos
+    for repo in (local, remote):
+        git(repo, "branch", "alpha")
+        git(repo, "branch", "zeta")
+    main_head = commit(remote, "main.txt", "main")
+    commit_on(remote, "alpha", "alpha.txt", "alpha")
+    zeta_head = commit_on(remote, "zeta", "zeta.txt", "zeta")
+    real_pull = LocalSimTransport.pull_file
+
+    def pull_then_delete(self, remote_path, local_path):
+        real_pull(self, remote_path, local_path)
+        git(local, "branch", "-q", "-D", "alpha")
+
+    monkeypatch.setattr(LocalSimTransport, "pull_file", pull_then_delete)
+
+    result = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="pull", reporter=Reporter())
+
+    assert result.exit_code == EXIT_OK
+    assert {a.branch: a.state for a in result.pulled} == {
+        "alpha": "skipped_ref_deleted", "main": "fast_forwarded", "zeta": "fast_forwarded",
+    }
+    assert git(local, "rev-parse", "main") == main_head
+    assert git(local, "rev-parse", "zeta") == zeta_head
+
+
+def test_branch_name_with_a_unicode_line_separator_syncs(repos):
+    """Git accepts U+2028 in a branch name; it must not split the name in two."""
+    cfg, local, remote = repos
+    name = "topic x"
+    git(local, "branch", name)
+    git(remote, "branch", name)
+    peer_head = commit_on(remote, name, "topic.txt", "topic")
+
+    result = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="pull", reporter=Reporter())
+
+    assert result.exit_code == EXIT_OK
+    assert (name, "fast_forwarded") in [(a.branch, a.state) for a in result.pulled]
+    assert git(local, "rev-parse", f"refs/heads/{name}") == peer_head
+
+
+def test_branch_error_keeps_earlier_moves_and_quiet_output_still_shows_it(
+    repos, monkeypatch, capsys
+):
+    """A git failure on one branch must not hide the moves already made, and the
+    post-commit hook runs --quiet, so its log only ever sees what --quiet still prints."""
+    cfg, local, remote = repos
+    for repo in (local, remote):
+        git(repo, "branch", "alpha")
+        git(repo, "branch", "zeta")
+    alpha_head = commit_on(remote, "alpha", "alpha.txt", "alpha")
+    zeta_head = commit_on(remote, "zeta", "zeta.txt", "zeta")
+    real_git = gitsync_module._local_git
+
+    def fail_zeta_graph(repo, args, *rest, **kwargs):
+        if args[0] == "merge-base" and (zeta_head in args or any("zeta" in a for a in args)):
+            return subprocess.CompletedProcess(["git", *args], 128, "", "simulated graph error")
+        return real_git(repo, args, *rest, **kwargs)
+
+    monkeypatch.setattr(gitsync_module, "_local_git", fail_zeta_graph)
+    capsys.readouterr()
+
+    rc = run_git_sync(cfg, device_name="LOCAL_SIM", direction="pull",
+                      reporter=Reporter(quiet=True), as_json=True)
+
+    out, err = capsys.readouterr()
+    assert rc == gitsync_module.EXIT_TRANSFER
+    report = json.loads(out)
+    assert {a["branch"]: a["state"] for a in report["pulled"]} == {
+        "alpha": "fast_forwarded", "main": "up_to_date", "zeta": "error",
+    }
+    assert "simulated graph error" in report["errors"][0]["detail"]
+    assert git(local, "rev-parse", "alpha") == alpha_head
+    assert "state=error" in err and "simulated graph error" in err
+    assert "exit_code=3" in err
+    assert "state=fast_forwarded" not in err  # routine progress stays quiet
+
+    assert run_git_sync(cfg, device_name="NO_SUCH_PEER", reporter=Reporter(quiet=True)) != 0
+    assert "git_sync_error" in capsys.readouterr().err
+
+
+def test_clean_pull_keeps_git_merge_semantics(repos):
+    """The checked-out branch advances through git merge, so post-merge hooks run and
+    ORIG_HEAD records where it was, as for any fast-forward the user makes."""
+    cfg, local, remote = repos
+    base = git(local, "rev-parse", "HEAD")
+    marker = local.parent / "post-merge-ran"
+    hook = local / ".git" / "hooks" / "post-merge"
+    hook.write_text(f"#!/bin/sh\necho ran > {shlex.quote(posix(marker))}\n", encoding="utf-8")
+    hook.chmod(0o755)
+    remote_head = commit(remote, "remote.txt", "from remote")
+
+    result = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="pull", reporter=Reporter())
+
+    assert [(a.branch, a.state) for a in result.pulled] == [("main", "fast_forwarded")]
+    assert git(local, "rev-parse", "HEAD") == remote_head
+    assert marker.exists()
+    assert git(local, "rev-parse", "ORIG_HEAD") == base
+    assert "remrun git-sync from LOCAL_SIM" in reflog_subject(local, "main")
+
+
+def test_branch_being_bisected_in_another_worktree_is_never_moved(repos, tmp_path):
+    cfg, local, remote = repos
+    base = git(local, "rev-parse", "HEAD")
+    commit(local, "two.txt", "2")
+    commit(local, "three.txt", "3")
+    git(local, "branch", "bis")
+    git(remote, "fetch", "-q", str(local), "bis:bis")
+    bis_tip = git(local, "rev-parse", "bis")
+    commit_on(remote, "bis", "peer.txt", "peer work")
+    bisect_wt = tmp_path / "bisect-wt"
+    git(local, "worktree", "add", "-q", str(bisect_wt), "bis")
+    git(bisect_wt, "bisect", "start", "bis", base)  # checks out a midpoint, detached
+    assert "branch refs/heads/bis" not in git(local, "worktree", "list", "--porcelain")
+
+    result = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="pull", reporter=Reporter())
+
+    assert git(local, "rev-parse", "bis") == bis_tip
+    bis = next(a for a in result.pulled if a.branch == "bis")
+    assert bis.state == "skipped_checked_out_elsewhere"
+    assert "'bisect-wt'" in bis.detail
+
+
+def test_status_leaves_git_metadata_byte_identical(repos, tmp_path):
+    """--status promises to change nothing: no index refresh, no ref transaction, no
+    lockfile, even with a stale index, a rebase in progress and a branch to examine."""
+    cfg, local, remote = repos
+    git(local, "branch", "side")
+    git(remote, "branch", "side")
+    commit_on(remote, "side", "side.txt", "peer side")
+    git(local, "branch", "lane")
+    lane_wt = tmp_path / "rebase-wt"
+    git(local, "worktree", "add", "-q", str(lane_wt), "lane")
+    commit(lane_wt, "base.txt", "lane edit")
+    commit(local, "base.txt", "conflicting main edit")
+    assert subprocess.run(["git", "rebase", "main"], cwd=str(lane_wt), capture_output=True,
+                          check=False).returncode != 0
+    stamp = (local / "base.txt").stat().st_mtime + 60
+    os.utime(local / "base.txt", (stamp, stamp))  # same bytes, stale index entry
+    marker = tmp_path / "ref-transaction-ran"
+    hook = local / ".git" / "hooks" / "reference-transaction"
+    hook.write_text(f"#!/bin/sh\necho \"$1\" >> {shlex.quote(posix(marker))}\n",
+                    encoding="utf-8")
+    hook.chmod(0o755)
+
+    def snapshot() -> dict[str, bytes]:
+        root = local / ".git"
+        return {p.relative_to(root).as_posix(): p.read_bytes()
+                for p in sorted(root.rglob("*")) if p.is_file()}
+
+    before = snapshot()
+    status = git_sync_status_result(cfg, device_name="LOCAL_SIM", reporter=Reporter())
+
+    states = {a.branch: a.state for a in status.branches}
+    assert states["side"] == "would_fast_forward"  # so the worktree checks ran
+    assert snapshot() == before
+    assert not marker.exists()
+
+
+def test_hub_index_refresh_failure_is_reported_and_repaired_on_retry(repos, monkeypatch):
+    """A hub sync that moves the branch and then fails to refresh the index must say so,
+    and the next sync must repair the index instead of calling the branch up to date."""
+    cfg, local, remote = repos
+    cfg = replace(cfg, git_sync={"advance_dirty_worktree": True})
+    local_head = commit(local, "local.txt", "from local")
+    (remote / "base.txt").write_text("hub edit", encoding="utf-8")
+    real_git = gitsync_module._remote_git
+    failed = []
+
+    def fail_index_refresh(transport, root, args, *rest, **kwargs):
+        if args[0] in {"read-tree", "reset"} and not failed:
+            failed.append(True)
+            return ExecResult(128, "", "simulated index failure")
+        return real_git(transport, root, args, *rest, **kwargs)
+
+    monkeypatch.setattr(gitsync_module, "_remote_git", fail_index_refresh)
+    first = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="push", reporter=Reporter())
+
+    assert failed
+    assert [(a.branch, a.state) for a in first.pushed] == [("main", "error")]
+    assert "simulated index failure" in first.pushed[0].detail
+    assert first.exit_code == gitsync_module.EXIT_TRANSFER
+    assert git(remote, "rev-parse", "main") == local_head
+    assert subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=str(remote),
+                          check=False).returncode == 1  # index still on the old tree
+
+    retry = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="push", reporter=Reporter())
+
+    assert [(a.branch, a.state) for a in retry.pushed] == [("main", "index_refreshed")]
+    assert subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=str(remote),
+                          check=False).returncode == 0
+    assert (remote / "base.txt").read_text(encoding="utf-8") == "hub edit"
+    assert not (remote / "local.txt").exists()

@@ -10,9 +10,10 @@ import subprocess
 import tempfile
 import sys
 import uuid
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .config import RemrunConfig, load_project_config
 from .job_observation import (
@@ -179,11 +180,14 @@ class GitSyncResult:
     pushed: list[BranchAction] = field(default_factory=list)
     diverged: list[BranchAction] = field(default_factory=list)
     skipped: list[BranchAction] = field(default_factory=list)
+    errors: list[BranchAction] = field(default_factory=list)
     dry_run: bool = False
     bootstrap: GitSyncBootstrap | None = None
 
     @property
     def exit_code(self) -> int:
+        if self.errors:
+            return EXIT_TRANSFER
         return EXIT_DIVERGED if self.diverged else EXIT_OK
 
     def as_dict(self) -> dict:
@@ -199,6 +203,7 @@ class GitSyncResult:
             "pushed": pack(self.pushed),
             "diverged": pack(self.diverged),
             "skipped": pack(self.skipped),
+            "errors": pack(self.errors),
             "dry_run": self.dry_run,
             "bootstrap": self.bootstrap.as_dict() if self.bootstrap else None,
             "exit_code": self.exit_code,
@@ -273,10 +278,10 @@ def run_git_sync(
                 reporter=reporter,
             )
         except GitSyncError as exc:
-            reporter.event("git_sync_error", message=str(exc), exit_code=exc.exit_code)
+            reporter.alert("git_sync_error", message=str(exc), exit_code=exc.exit_code)
             return exc.exit_code
         except TransportError as exc:
-            reporter.event("git_sync_error", message=str(exc), exit_code=EXIT_TRANSFER)
+            reporter.alert("git_sync_error", message=str(exc), exit_code=EXIT_TRANSFER)
             return EXIT_TRANSFER
 
         if as_json:
@@ -478,13 +483,16 @@ def run_git_sync_result(
             advance_dirty_worktree=advance_dirty)
         result.pushed.extend(peer_actions)
 
-    result.diverged.extend([a for a in result.pulled + result.pushed if a.state == "diverged"])
-    result.skipped.extend([a for a in result.pulled + result.pushed if a.state.startswith("skipped")])
-    reporter.event("git_sync_summary", exit_code=result.exit_code,
-                   fast_forwarded=len([a for a in result.pulled + result.pushed
-                                        if a.state.startswith("fast_forwarded")]),
-                   diverged=len(result.diverged),
-                   skipped=len(result.skipped))
+    actions = result.pulled + result.pushed
+    result.diverged.extend([a for a in actions if a.state == "diverged"])
+    result.skipped.extend([a for a in actions if a.state.startswith("skipped")])
+    result.errors.extend([a for a in actions if a.state == "error"])
+    emit = reporter.event if result.exit_code == EXIT_OK else reporter.alert
+    emit("git_sync_summary", exit_code=result.exit_code,
+         fast_forwarded=len([a for a in actions if a.state.startswith("fast_forwarded")]),
+         diverged=len(result.diverged),
+         skipped=len(result.skipped),
+         errors=len(result.errors))
     return result
 
 
@@ -544,7 +552,10 @@ def git_sync_status_result(
         with tempfile.TemporaryDirectory(prefix="remrun-gitsync-status-") as td:
             tmp_repo = Path(td) / "local.git"
             if local_history_present:
-                _local_git_ok(Path.cwd(), ["clone", "--bare", str(local_root), str(tmp_repo)])
+                # --shared borrows the local object store, so the rewind check can
+                # reach commits the branches no longer point at.
+                _local_git_ok(Path.cwd(), ["clone", "--bare", "--shared",
+                                           str(local_root), str(tmp_repo)])
             else:
                 _local_git_ok(Path.cwd(), ["init", "--bare", str(tmp_repo)])
             local_bundle = Path(td) / "peer.bundle"
@@ -563,17 +574,17 @@ def git_sync_status_result(
                 ["fetch", "--tags", str(local_bundle), _fetch_refspec(peer_ns, branch)],
             )
             branches = (
-                _status_branches(tmp_repo, peer_ns, branch)
+                _status_branches(tmp_repo, local_root, peer_ns, branch)
                 if local_history_present
                 else _bootstrap_status_branches(tmp_repo, peer_ns, branch)
             )
 
     local_summary = (
-        _dirty_summary_local(local_root)
+        _dirty_summary(_local_repo(local_root))
         if local_history_present
         else WorktreeDirtySummary()
     )
-    remote_summary = _dirty_summary_remote(operation_transport, remote_root)
+    remote_summary = _dirty_summary(_remote_repo(operation_transport, remote_root))
     local_dirty = local_summary.dirty
     remote_dirty = remote_summary.dirty
     hook_installed = False
@@ -901,17 +912,40 @@ def _warn_line_endings(repo: Path, config: RemrunConfig, reporter: Reporter) -> 
                                "Windows autocrlf can dirty tracked files on peers")
 
 
-def _status_branches(repo: Path, peer_ns: str, branch: str | None) -> list[BranchAction]:
+def _status_branches(
+    repo: Path, local_root: Path, peer_ns: str, branch: str | None,
+) -> list[BranchAction]:
+    """Classify ``repo`` (a scratch clone holding the peer refs) for ``--status``.
+
+    Worktree and reflog checks read the real repository at ``local_root``, since the
+    scratch clone has neither.
+    """
+    scratch = _local_repo(repo)
+    live = _local_repo(local_root)
+    prefix = f"refs/remotes/{peer_ns}/"
+    peer_tips = _parse_tips(scratch.ok(["for-each-ref", _TIP_FORMAT, prefix]), prefix)
+    current = _current_branch(live)
+    checked_out: dict[str, str] | None = None
     actions: list[BranchAction] = []
-    for name in _branches_local(repo, branch):
-        local_ref = f"refs/heads/{name}"
-        peer_ref = f"refs/remotes/{peer_ns}/{name}"
-        if not _local_ref_exists(repo, peer_ref):
+    for name, old in _branches_local(repo, branch).items():
+        peer_ref = prefix + name
+        if name not in peer_tips:
             actions.append(BranchAction(name, "missing_peer_ref", detail=peer_ref))
             continue
-        action = _classify_local(repo, name, local_ref, peer_ref)
-        state = {"behind": "would_fast_forward"}.get(action.state, action.state)
-        actions.append(BranchAction(name, state, action.old, action.new, action.detail))
+        new = peer_tips[name]
+        action = _classify(scratch, name, old, new, peer_ref)
+        if action.state == "behind":
+            if checked_out is None:
+                checked_out = _worktree_branches(live)
+            skip = _in_use_elsewhere(name, old, new, current, checked_out)
+            note = ""
+            if skip is None:
+                skip, note = _rewind_guard(live, scratch, name, old, new, peer_ref)
+            action = (
+                replace(skip, state=skip.state.removeprefix("skipped_")) if skip
+                else replace(action, state="would_fast_forward", detail=note)
+            )
+        actions.append(action)
     return actions
 
 
@@ -926,9 +960,7 @@ def _bootstrap_status_branches(
         ["for-each-ref", "--format=%(refname) %(objectname)", prefix],
     )
     actions: list[BranchAction] = []
-    for line in result.stdout.splitlines():
-        ref, head = line.split(" ", 1)
-        name = ref.removeprefix(prefix)
+    for name, head in _parse_tips(result.stdout, prefix).items():
         if branch and name != branch:
             continue
         actions.append(BranchAction(
@@ -1086,6 +1118,7 @@ def _pull_from_peer(
         )
         _emit_actions(reporter, "git_sync_pull", actions)
         return actions
+    before = _branches_local(local_root, branch)
     with tempfile.TemporaryDirectory(prefix="remrun-gitsync-") as td:
         local_bundle = Path(td) / "peer.bundle"
         remote_tmp = transport.remote_temp_dir("remrun-gitsync")
@@ -1102,8 +1135,8 @@ def _pull_from_peer(
             local_root,
             ["fetch", "--tags", str(local_bundle), _fetch_refspec(peer_ns, branch)],
         )
-    actions = _fast_forward_local(
-        local_root, peer_ns, branch,
+    actions = _fast_forward(
+        _local_repo(local_root), peer_ns, before, where="local",
         advance_dirty_worktree=advance_dirty_worktree)
     _emit_actions(reporter, "git_sync_pull", actions)
     return actions
@@ -1126,6 +1159,7 @@ def _push_to_peer(
         )
         _emit_actions(reporter, "git_sync_push", actions)
         return actions
+    before = _branches_remote(transport, remote_root, branch)
     with tempfile.TemporaryDirectory(prefix="remrun-gitsync-") as td:
         local_bundle = Path(td) / "local.bundle"
         _local_git_ok(
@@ -1140,8 +1174,8 @@ def _push_to_peer(
                 transport, remote_root,
                 ["fetch", "--tags", remote_bundle, _fetch_refspec(local_ns, branch)],
             )
-            actions = _fast_forward_remote(
-                transport, remote_root, local_ns, branch,
+            actions = _fast_forward(
+                _remote_repo(transport, remote_root), local_ns, before, where="remote",
                 advance_dirty_worktree=advance_dirty_worktree)
         finally:
             transport.remove_remote_tree(remote_tmp)
@@ -1149,10 +1183,16 @@ def _push_to_peer(
     return actions
 
 
+# Branch states that need no attention. Every other state is shown even under --quiet,
+# so the post-commit hook's log keeps it.
+_ROUTINE_STATES = {"up_to_date", "ahead", "fast_forwarded", "fast_forwarded_worktree_preserved"}
+
+
 def _emit_actions(reporter: Reporter, event: str, actions: list[BranchAction]) -> None:
     for action in actions:
-        reporter.event(event, branch=action.branch, state=action.state,
-                       old=action.old, new=action.new, detail=action.detail)
+        emit = reporter.event if action.state in _ROUTINE_STATES else reporter.alert
+        emit(event, branch=action.branch, state=action.state,
+             old=action.old, new=action.new, detail=action.detail)
 
 
 def _is_git_repo(repo: Path) -> bool:
@@ -1223,7 +1263,7 @@ def _bootstrap_from_peer(
         peer_head = _remote_git_ok(
             metadata_transport, remote_root, ["rev-parse", "HEAD"]
         ).stdout.strip()
-        peer_branch = _current_branch_remote(metadata_transport, remote_root) or "main"
+        peer_branch = _current_branch(_remote_repo(metadata_transport, remote_root)) or "main"
     peer_ns = _ref_namespace(device_name)
 
     reporter.event(
@@ -1300,18 +1340,11 @@ def _bootstrap_from_peer(
         # Recreate a local head for every fetched peer branch (a clone-like layout) so
         # `git branch`/`git log` work, then point HEAD at the peer's checked-out
         # branch without disturbing the working tree.
-        for peer_ref in _local_git_ok(
-                local_root,
-                ["for-each-ref", "--format=%(refname:short)",
-                 f"refs/remotes/{peer_ns}"]).stdout.splitlines():
-            peer_ref = peer_ref.strip()
-            if not peer_ref:
-                continue
-            name = peer_ref[len(peer_ns) + 1:] if peer_ref.startswith(peer_ns + "/") else peer_ref
-            if name == "HEAD":
-                continue
-            sha = _local_git_ok(local_root, ["rev-parse", peer_ref]).stdout.strip()
-            _local_git_ok(local_root, ["update-ref", f"refs/heads/{name}", sha])
+        prefix = f"refs/remotes/{peer_ns}/"
+        fetched = _local_git_ok(local_root, ["for-each-ref", _TIP_FORMAT, prefix]).stdout
+        for name, sha in _parse_tips(fetched, prefix).items():
+            if name != "HEAD":
+                _local_git_ok(local_root, ["update-ref", f"refs/heads/{name}", sha])
 
         _local_git_ok(local_root, ["update-ref", f"refs/heads/{peer_branch}", peer_head])
         _local_git_ok(local_root, ["symbolic-ref", "HEAD", f"refs/heads/{peer_branch}"])
@@ -1367,9 +1400,7 @@ def _bootstrap_from_peer(
 def _worktree_counts(repo: Path) -> tuple[int, int]:
     res = _local_git_ok(repo, ["status", "--porcelain", "--untracked-files=all"])
     modified = untracked = 0
-    for line in res.stdout.splitlines():
-        if not line:
-            continue
+    for line in _records(res.stdout):
         if line.startswith("??"):
             untracked += 1
         else:
@@ -1409,9 +1440,11 @@ def _ensure_remote_git_repo(transport: BaseTransport, remote_root: str) -> None:
     )
 
 
-def _local_git(repo: Path, args: list[str]) -> subprocess.CompletedProcess:
+def _local_git(
+    repo: Path, args: list[str], env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=str(repo), text=True, capture_output=True,
-                          check=False)
+                          check=False, env={**os.environ, **env} if env else None)
 
 
 def _local_git_ok(repo: Path, args: list[str]) -> subprocess.CompletedProcess:
@@ -1422,8 +1455,11 @@ def _local_git_ok(repo: Path, args: list[str]) -> subprocess.CompletedProcess:
     return res
 
 
-def _remote_git(transport: BaseTransport, remote_root: str, args: list[str]):
-    result = transport.exec(["git", *args], cwd=remote_root)
+def _remote_git(
+    transport: BaseTransport, remote_root: str, args: list[str],
+    env: dict[str, str] | None = None,
+):
+    result = transport.exec(["git", *args], cwd=remote_root, env=env)
     guard = result.memory_guard
     if isinstance(guard, dict) and guard.get("status") != "ok":
         status = str(guard.get("status") or "unknown")
@@ -1451,177 +1487,398 @@ def _remote_git_ok(transport: BaseTransport, remote_root: str, args: list[str]):
     return res
 
 
-def _branches_local(repo: Path, branch: str | None) -> list[str]:
+_TIP_FORMAT = "--format=%(refname) %(objectname)"
+# How many of a branch's newest reflog entries the rewind check reads.
+_REFLOG_LIMIT = 100
+
+
+def _records(text: str) -> list[str]:
+    """Split git output into records at newlines only.
+
+    ``str.splitlines`` also breaks at characters such as U+2028, which a valid branch
+    name may contain. A carriage return a Windows shell adds is dropped.
+    """
+    return [line for line in (raw.removesuffix("\r") for raw in text.split("\n")) if line]
+
+
+def _parse_tips(text: str, prefix: str) -> dict[str, str]:
+    """Map ``for-each-ref`` lines under ``prefix`` to {branch name: OID}."""
+    tips: dict[str, str] = {}
+    for line in _records(text):
+        ref, _, oid = line.partition(" ")
+        if not ref.startswith(prefix) or not oid:
+            raise GitSyncError(f"unexpected git for-each-ref output: {line!r}", EXIT_TRANSFER)
+        tips[ref[len(prefix):]] = oid
+    return tips
+
+
+def _branches_local(repo: Path, branch: str | None) -> dict[str, str]:
+    """Each branch's OID; read before a transfer, it is the compare-and-swap base."""
     if branch is not None:
-        if _local_ref_exists(repo, f"refs/heads/{branch}"):
-            return [branch]
-        return []
-    res = _local_git_ok(repo, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
-    return [b for b in res.stdout.splitlines() if b]
+        ref = f"refs/heads/{branch}"
+        if not _local_ref_exists(repo, ref):
+            return {}
+        return {branch: _local_git_ok(repo, ["rev-parse", "--verify", ref]).stdout.strip()}
+    res = _local_git_ok(repo, ["for-each-ref", _TIP_FORMAT, "refs/heads"])
+    return _parse_tips(res.stdout, "refs/heads/")
 
 
-def _branches_remote(transport: BaseTransport, remote_root: str, branch: str | None) -> list[str]:
+def _branches_remote(
+    transport: BaseTransport, remote_root: str, branch: str | None,
+) -> dict[str, str]:
+    """Each peer branch's OID; read before a transfer, it is the compare-and-swap base."""
     if branch is not None:
-        if _remote_ref_exists(transport, remote_root, f"refs/heads/{branch}"):
-            return [branch]
-        return []
-    res = _remote_git_ok(transport, remote_root,
-                         ["for-each-ref", "--format=%(refname:short)", "refs/heads"])
-    return [b for b in res.stdout.splitlines() if b]
+        ref = f"refs/heads/{branch}"
+        if not _remote_ref_exists(transport, remote_root, ref):
+            return {}
+        res = _remote_git_ok(transport, remote_root, ["rev-parse", "--verify", ref])
+        return {branch: res.stdout.strip()}
+    res = _remote_git_ok(transport, remote_root, ["for-each-ref", _TIP_FORMAT, "refs/heads"])
+    return _parse_tips(res.stdout, "refs/heads/")
 
 
-def _fast_forward_local(
-    repo: Path,
+@dataclass(frozen=True)
+class _Repo:
+    """The repository git-sync moves branches in: this controller's or the peer's.
+
+    A pull moves this controller's branches and a push moves the peer's; both run the
+    same fast-forward rules and differ only in how Git is invoked.
+    """
+
+    run: Callable[..., tuple[int, str, str]]  # (args, env=None) -> (exit, stdout, stderr)
+    label: str  # "git" or "remote git", for error messages
+
+    def ok(self, args: list[str], env: dict[str, str] | None = None) -> str:
+        code, out, err = self.run(args, env)
+        if code != 0:
+            raise GitSyncError(
+                f"{self.label} {' '.join(args)} failed: {(err or out).strip()}", EXIT_TRANSFER)
+        return out
+
+
+def _local_repo(repo: Path) -> _Repo:
+    def run(args: list[str], env: dict[str, str] | None = None) -> tuple[int, str, str]:
+        res = _local_git(repo, args, env=env)
+        return res.returncode, res.stdout, res.stderr
+
+    return _Repo(run, "git")
+
+
+def _remote_repo(transport: BaseTransport, remote_root: str) -> _Repo:
+    def run(args: list[str], env: dict[str, str] | None = None) -> tuple[int, str, str]:
+        res = _remote_git(transport, remote_root, args, env=env)
+        return res.exit_code, res.stdout, res.stderr
+
+    return _Repo(run, "remote git")
+
+
+def _fast_forward(
+    repo: _Repo,
     peer_ns: str,
-    branch: str | None,
+    before: dict[str, str],
     *,
+    where: str,
     advance_dirty_worktree: bool = False,
 ) -> list[BranchAction]:
-    current = _current_branch_local(repo)
-    dirty_summary = _dirty_summary_local(repo)
-    dirty = dirty_summary.dirty
+    """Fast-forward each branch in ``before`` to the peer tip just fetched into ``repo``.
+
+    ``before`` holds each branch's OID read before the transfer started, and every ref
+    write is a compare-and-swap against it, so a branch that changed since is reported
+    and left alone. A branch that fails gets the ``error`` state and the others still
+    sync. ``where`` ("local" or "remote") names the repository in details.
+    """
+    prefix = f"refs/remotes/{peer_ns}/"
+    peer_tips = _parse_tips(repo.ok(["for-each-ref", _TIP_FORMAT, prefix]), prefix)
+    current = _current_branch(repo)
+    dirty = _dirty_summary(repo)
+    checked_out: dict[str, str] | None = None
     actions: list[BranchAction] = []
-    for name in _branches_local(repo, branch):
-        local_ref = f"refs/heads/{name}"
-        peer_ref = f"refs/remotes/{peer_ns}/{name}"
-        if not _local_ref_exists(repo, peer_ref):
+    for name, old in before.items():
+        peer_ref = prefix + name
+        if name not in peer_tips:
             actions.append(BranchAction(name, "skipped_missing_peer_ref", detail=peer_ref))
             continue
-        action = _classify_local(repo, name, local_ref, peer_ref)
-        if action.state != "behind":
-            actions.append(action)
-            continue
-        if name == current:
-            if dirty:
-                if advance_dirty_worktree:
-                    # Synced-worktree mode: move HEAD+index to the proved fast-forward
-                    # target while preserving every worktree byte. Any edits or bytes
-                    # not yet delivered by Syncthing remain visible as dirty.
-                    _local_git_ok(repo, ["reset", "--mixed", "-q", peer_ref])
-                    actions.append(BranchAction(
-                        name, "fast_forwarded_worktree_preserved", action.old, action.new,
-                        "history advanced; index refreshed; worktree bytes untouched; "
-                        f"local worktree remains dirty: {dirty_summary.describe()}; "
-                        "do not treat it as a clean checkout"))
-                    continue
-                actions.append(BranchAction(name, "skipped_dirty_worktree",
-                                            action.old, action.new,
-                                            "fetch completed; merge manually after cleaning tree"))
-                continue
-            _local_git_ok(repo, ["merge", "--ff-only", peer_ref])
-        else:
-            _local_git_ok(repo, ["update-ref", local_ref, action.new or "", action.old or ""])
-        actions.append(BranchAction(name, "fast_forwarded", action.old, action.new))
+        new = peer_tips[name]
+        try:
+            action = _classify(repo, name, old, new, peer_ref)
+            if action.state == "up_to_date" and name == current and advance_dirty_worktree:
+                action = _repair_index(repo, name, old) or action
+            elif action.state == "behind":
+                if checked_out is None:
+                    checked_out = _worktree_branches(repo)
+                action = _advance(
+                    repo, name, old, new, peer_ns, current=current, dirty=dirty,
+                    checked_out=checked_out, where=where,
+                    advance_dirty_worktree=advance_dirty_worktree)
+        except GitSyncError as exc:
+            try:
+                changed = _ref_changed(repo, name, old, new)
+            except GitSyncError:
+                changed = None
+            action = changed or BranchAction(name, "error", old, new, str(exc))
+        actions.append(action)
     return actions
 
 
-def _fast_forward_remote(
-    transport: BaseTransport,
-    remote_root: str,
+def _advance(
+    repo: _Repo,
+    name: str,
+    old: str,
+    new: str,
     peer_ns: str,
-    branch: str | None,
     *,
-    advance_dirty_worktree: bool = False,
-) -> list[BranchAction]:
-    current = _current_branch_remote(transport, remote_root)
-    dirty_summary = _dirty_summary_remote(transport, remote_root)
-    dirty = dirty_summary.dirty
-    actions: list[BranchAction] = []
-    for name in _branches_remote(transport, remote_root, branch):
-        local_ref = f"refs/heads/{name}"
-        peer_ref = f"refs/remotes/{peer_ns}/{name}"
-        if not _remote_ref_exists(transport, remote_root, peer_ref):
-            actions.append(BranchAction(name, "skipped_missing_peer_ref", detail=peer_ref))
-            continue
-        action = _classify_remote(transport, remote_root, name, local_ref, peer_ref)
-        if action.state != "behind":
-            actions.append(action)
-            continue
-        if name == current:
-            if dirty:
-                if advance_dirty_worktree:
-                    # Hub mode: move HEAD+index to the already-proved fast-forward target
-                    # while preserving every worktree byte. This is intentionally `--mixed`,
-                    # never checkout/reset-hard/clean. Syncthing-delivered bytes can converge
-                    # later; any genuine edit stays visible as dirty rather than being lost.
-                    _remote_git_ok(transport, remote_root,
-                                   ["reset", "--mixed", "-q", peer_ref])
-                    actions.append(BranchAction(
-                        name, "fast_forwarded_worktree_preserved", action.old, action.new,
-                        "history advanced; index refreshed; worktree bytes untouched; "
-                        f"remote worktree remains dirty: {dirty_summary.describe()}; "
-                        "do not treat it as a clean checkout"))
-                    continue
-                actions.append(BranchAction(name, "skipped_dirty_worktree",
-                                            action.old, action.new,
-                                            "fetch completed; merge manually after cleaning tree"))
-                continue
-            _remote_git_ok(transport, remote_root, ["merge", "--ff-only", peer_ref])
-        else:
-            _remote_git_ok(transport, remote_root,
-                           ["update-ref", local_ref, action.new or "", action.old or ""])
-        actions.append(BranchAction(name, "fast_forwarded", action.old, action.new))
-    return actions
-
-
-def _classify_local(repo: Path, branch: str, local_ref: str, peer_ref: str) -> BranchAction:
-    old = _local_git_ok(repo, ["rev-parse", local_ref]).stdout.strip()
-    new = _local_git_ok(repo, ["rev-parse", peer_ref]).stdout.strip()
-    if old == new:
-        return BranchAction(branch, "up_to_date", old, new)
-    if _local_git(repo, ["merge-base", "--is-ancestor", local_ref, peer_ref]).returncode == 0:
-        return BranchAction(branch, "behind", old, new)
-    if _local_git(repo, ["merge-base", "--is-ancestor", peer_ref, local_ref]).returncode == 0:
-        return BranchAction(branch, "ahead", old, new)
-    return BranchAction(branch, "diverged", old, new, f"merge from {peer_ref} manually")
-
-
-def _classify_remote(
-    transport: BaseTransport,
-    remote_root: str,
-    branch: str,
-    local_ref: str,
-    peer_ref: str,
+    current: str | None,
+    dirty: WorktreeDirtySummary,
+    checked_out: dict[str, str],
+    where: str,
+    advance_dirty_worktree: bool,
 ) -> BranchAction:
-    old = _remote_git_ok(transport, remote_root, ["rev-parse", local_ref]).stdout.strip()
-    new = _remote_git_ok(transport, remote_root, ["rev-parse", peer_ref]).stdout.strip()
+    """Move one branch that is behind its peer, or report why it stays.
+
+    Raises only before any ref is written; once a ref may have moved, a failure is
+    returned as the ``error`` state.
+    """
+    peer_ref = f"refs/remotes/{peer_ns}/{name}"
+    in_use = _in_use_elsewhere(name, old, new, current, checked_out)
+    if in_use is not None:
+        return in_use
+    rewound, note = _rewind_guard(repo, repo, name, old, new, peer_ref)
+    if rewound is not None:
+        return rewound
+    is_current = name == current
+    if is_current and dirty.dirty and not advance_dirty_worktree:
+        return BranchAction(name, "skipped_dirty_worktree", old, new,
+                            "fetch completed; merge manually after cleaning tree")
+    reflog_action = f"remrun git-sync from {peer_ns}"
+    if is_current and not dirty.dirty:
+        return _merge_checked_out(repo, name, old, new, reflog_action, note)
+    ref = f"refs/heads/{name}"
+    code, out, err = repo.run(
+        ["update-ref", "-m", f"{reflog_action}: fast-forward", ref, new, old])
+    if code != 0:
+        changed = _ref_changed(repo, name, old, new)
+        if changed is not None:
+            return changed
+        raise GitSyncError(
+            f"{repo.label} update-ref {ref} failed: {(err or out).strip()}", EXIT_TRANSFER)
+    if not is_current:
+        return BranchAction(name, "fast_forwarded", old, new, note)
+    if _current_branch(repo) != name:
+        return BranchAction(name, "fast_forwarded", old, new, _join(
+            "this checkout switched to another branch during the sync, so only the "
+            "branch moved; the index was left alone", note))
+    # Synced-worktree/hub mode: the branch has moved; point the index at its tree and
+    # leave every worktree byte alone. Never checkout/reset-hard/clean. Bytes a sync
+    # tool delivers later converge; any genuine edit stays visible as dirty.
+    code, out, err = repo.run(["read-tree", "--reset", new])
+    if code != 0:
+        return BranchAction(name, "error", old, new,
+                            f"branch moved to {new}, but refreshing the index failed: "
+                            f"{(err or out).strip()}; the next git-sync refreshes it")
+    return BranchAction(name, "fast_forwarded_worktree_preserved", old, new, _join(
+        "history advanced; index refreshed; worktree bytes untouched; "
+        f"{where} worktree remains dirty: {dirty.describe()}; "
+        "do not treat it as a clean checkout", note))
+
+
+def _merge_checked_out(
+    repo: _Repo, name: str, old: str, new: str, reflog_action: str, note: str,
+) -> BranchAction:
+    """Fast-forward the checked-out branch with git's own ``merge --ff-only``.
+
+    git merge takes no expected old value, so HEAD and the branch are re-checked just
+    before it and verified after it. A branch switch in the instant between that
+    re-check and git's own index lock cannot be prevented from outside git; it is
+    reported as ``error`` with what moved, and nothing is moved back.
+    """
+    if _current_branch(repo) != name:
+        return BranchAction(name, "skipped_ref_moved", old, new,
+                            "this checkout switched to another branch during the sync; "
+                            "left as it is; run git-sync again")
+    changed = _ref_changed(repo, name, old, new)
+    if changed is not None:
+        return changed
+    code, out, err = repo.run(["merge", "--ff-only", "-q", new],
+                              {"GIT_REFLOG_ACTION": reflog_action})
+    head, tip = _current_branch(repo), _branch_tip(repo, name)
+    if code == 0 and head == name and tip == new:
+        return BranchAction(name, "fast_forwarded", old, new, note)
+    if head == name and tip == old:
+        return BranchAction(name, "error", old, new,
+                            f"git merge --ff-only failed: {(err or out).strip()}")
+    return BranchAction(
+        name, "error", old, new,
+        f"something changed while git merge ran (exit {code}): HEAD now names "
+        f"{head or 'no branch'} at {_branch_tip(repo, head) if head else 'a detached commit'}, "
+        f"and {name} is at {tip or 'nothing (deleted)'}; nothing was moved back")
+
+
+def _repair_index(repo: _Repo, name: str, tip: str) -> BranchAction | None:
+    """Hub mode: reset an index that does not match the up-to-date checked-out branch.
+
+    An earlier sync can move the branch and stop before refreshing the index.
+    """
+    code, out, err = repo.run(["diff", "--cached", "--quiet", tip, "--"],
+                              {"GIT_OPTIONAL_LOCKS": "0"})
+    if code == 0:
+        return None
+    if code != 1:
+        raise GitSyncError(
+            f"{repo.label} diff --cached failed: {(err or out).strip()}", EXIT_TRANSFER)
+    if _current_branch(repo) != name or _branch_tip(repo, name) != tip:
+        return None  # changed meanwhile; the next sync looks again
+    repo.ok(["read-tree", "--reset", tip])
+    return BranchAction(name, "index_refreshed", tip, tip,
+                        "the index did not match the branch, as after a sync that stopped "
+                        "before refreshing it; reset the index to the branch's tree; "
+                        "worktree bytes untouched")
+
+
+def _in_use_elsewhere(
+    name: str, old: str, new: str, current: str | None, checked_out: dict[str, str],
+) -> BranchAction | None:
+    """A skip when the branch is in use in a worktree other than this checkout.
+
+    This checkout's own branch is the one its HEAD names; paths are never compared.
+    """
+    if name == current or name not in checked_out:
+        return None
+    return BranchAction(
+        name, "skipped_checked_out_elsewhere", old, new,
+        f"in use in worktree {checked_out[name]!r} (checked out, rebased or bisected "
+        "there); fetch completed; update it from that worktree")
+
+
+# How `git branch` describes a worktree's detached HEAD while it rebases or bisects a
+# branch (from rebase-merge/head-name, rebase-apply/head-name or BISECT_START).
+_IN_PROGRESS = re.compile(r"^\* \(no branch, (?:rebasing|bisect started on) (.+)\)$")
+
+
+def _worktree_branches(repo: _Repo) -> dict[str, str]:
+    """Branches in use in any worktree of ``repo``, mapped to that worktree's folder name.
+
+    Read-only. ``git worktree list`` names each checked-out branch. A worktree whose
+    HEAD is detached may be rebasing or bisecting a branch, which ``git branch`` run in
+    it reports. Only folder names are kept, so details never carry an absolute path.
+    """
+    found: dict[str, str] = {}
+    detached: list[str] = []
+    path = ""
+    for line in _records(repo.ok(["worktree", "list", "--porcelain"])):
+        if line.startswith("worktree "):
+            path = line.removeprefix("worktree ")
+        elif line.startswith("branch refs/heads/"):
+            found.setdefault(line.removeprefix("branch refs/heads/"), _folder_name(path))
+        elif line == "detached":
+            detached.append(path)
+        elif line.startswith("prunable") and detached and detached[-1] == path:
+            detached.pop()  # its folder is gone, so nothing is in progress there
+    for path in detached:
+        listing = repo.ok(["-C", path, "branch", "--list", "--no-color", "--no-column"],
+                          {"LC_ALL": "C"})
+        for line in _records(listing):
+            match = _IN_PROGRESS.match(line)
+            if match:
+                found.setdefault(match.group(1), _folder_name(path))
+    return found
+
+
+def _folder_name(path: str) -> str:
+    return PurePosixPath(path.replace("\\", "/")).name or "?"
+
+
+def _rewind_guard(
+    repo: _Repo, graph: _Repo, name: str, old: str, new: str, peer_ref: str,
+) -> tuple[BranchAction | None, str]:
+    """Refuse a fast-forward that would re-add commits this branch held and dropped.
+
+    The fast-forward adds ``rev-list new --not old``. If excluding what the branch's
+    recent reflog entries reach shrinks that set, the branch once contained some of
+    those commits and was moved back off them. ``repo`` holds the branch and reflog;
+    ``graph`` holds the peer's commits (the same repository, except under --status).
+    Returns a skip action, or None and a note for the move's detail.
+    """
+    held = _records(repo.ok(["reflog", "show", "-n", str(_REFLOG_LIMIT), "--format=%H",
+                             f"refs/heads/{name}", "--"]))
+    if not held:
+        return None, ("branch has no reflog, so a deliberate rewind could not be checked; "
+                      "fast-forwarded as usual")
+    added = _count(graph, ["rev-list", "--count", new, "--not", old])
+    kept = _count(graph, ["rev-list", "--count", new, "--not", old, *dict.fromkeys(held)])
+    if kept == added:
+        return None, ""
+    return BranchAction(
+        name, "skipped_local_rewind", old, new,
+        f"the fast-forward would re-add {added - kept} commit(s) this branch held before "
+        "it was moved back (see its reflog), so it is not moved; to keep the rewind, "
+        "reset the peer's branch to match on purpose (git-sync never moves a branch "
+        f"backward); to take the peer's commits, run `git merge --ff-only {peer_ref}`"), ""
+
+
+def _count(repo: _Repo, args: list[str]) -> int:
+    out = repo.ok(args).strip()
+    if not out.isdigit():
+        raise GitSyncError(f"{repo.label} {args[0]} returned {out!r}, not a count",
+                           EXIT_TRANSFER)
+    return int(out)
+
+
+def _branch_tip(repo: _Repo, name: str) -> str:
+    """The branch's OID, or "" when it does not exist."""
+    ref = f"refs/heads/{name}"
+    code, out, err = repo.run(["rev-parse", "--verify", "--quiet", ref])
+    if code not in (0, 1):
+        raise GitSyncError(
+            f"{repo.label} rev-parse {ref} failed: {(err or out).strip()}", EXIT_TRANSFER)
+    return out.strip() if code == 0 else ""
+
+
+def _ref_changed(repo: _Repo, name: str, old: str, new: str) -> BranchAction | None:
+    """A skip when the branch no longer holds the OID read before the transfer."""
+    now = _branch_tip(repo, name)
+    if now == old:
+        return None
+    if not now:
+        return BranchAction(name, "skipped_ref_deleted", old, new,
+                            "branch was deleted during the sync; nothing was moved")
+    return BranchAction(name, "skipped_ref_moved", old, new,
+                        f"branch changed during the sync (now at {now}); left as it is; "
+                        "run git-sync again")
+
+
+def _join(*parts: str) -> str:
+    return "; ".join(part for part in parts if part)
+
+
+def _classify(repo: _Repo, branch: str, old: str, new: str, peer_ref: str) -> BranchAction:
     if old == new:
         return BranchAction(branch, "up_to_date", old, new)
-    if _remote_git(transport, remote_root, ["merge-base", "--is-ancestor",
-                                           local_ref, peer_ref]).exit_code == 0:
+    if _is_ancestor(repo, old, new):
         return BranchAction(branch, "behind", old, new)
-    if _remote_git(transport, remote_root, ["merge-base", "--is-ancestor",
-                                           peer_ref, local_ref]).exit_code == 0:
+    if _is_ancestor(repo, new, old):
         return BranchAction(branch, "ahead", old, new)
     return BranchAction(branch, "diverged", old, new, f"merge from {peer_ref} manually")
 
 
-def _current_branch_local(repo: Path) -> str | None:
-    res = _local_git(repo, ["symbolic-ref", "--quiet", "--short", "HEAD"])
-    return res.stdout.strip() or None if res.returncode == 0 else None
+def _is_ancestor(repo: _Repo, ancestor: str, descendant: str) -> bool:
+    code, out, err = repo.run(["merge-base", "--is-ancestor", ancestor, descendant])
+    if code not in (0, 1):
+        raise GitSyncError(
+            f"{repo.label} merge-base --is-ancestor failed: {(err or out).strip()}",
+            EXIT_TRANSFER)
+    return code == 0
 
 
-def _current_branch_remote(transport: BaseTransport, remote_root: str) -> str | None:
-    res = _remote_git(transport, remote_root, ["symbolic-ref", "--quiet", "--short", "HEAD"])
-    return res.stdout.strip() or None if res.exit_code == 0 else None
-
-
-def _dirty_local(repo: Path) -> bool:
-    # Only tracked edits should stop an otherwise-safe fast-forward. Untracked
-    # platform litter such as `.DS_Store` should not strand peer commits; Git
-    # itself will still refuse the merge if an untracked path would be overwritten.
-    return _local_git(repo, ["diff", "--quiet", "HEAD", "--"]).returncode != 0
-
-
-def _dirty_remote(transport: BaseTransport, remote_root: str) -> bool:
-    return _remote_git(transport, remote_root, ["diff", "--quiet", "HEAD", "--"]).exit_code != 0
+def _current_branch(repo: _Repo) -> str | None:
+    code, out, _err = repo.run(["symbolic-ref", "--quiet", "HEAD"])
+    lines = _records(out) if code == 0 else []
+    ref = lines[-1] if lines else ""
+    return ref.removeprefix("refs/heads/") if ref.startswith("refs/heads/") else None
 
 
 def _parse_dirty_summary(status: str, numstat: str, diff_summary: str) -> WorktreeDirtySummary:
     tracked = untracked = 0
-    for line in status.splitlines():
-        if not line:
-            continue
+    for line in _records(status):
         if line.startswith("??"):
             untracked += 1
         else:
@@ -1630,11 +1887,11 @@ def _parse_dirty_summary(status: str, numstat: str, diff_summary: str) -> Worktr
     # A pure mode change appears as 0/0 in --numstat and as a mode-change line in
     # --summary. Requiring both avoids misclassifying a newly added empty file.
     zero_line_diffs = 0
-    for line in numstat.splitlines():
+    for line in _records(numstat):
         fields = line.split("\t", 2)
         if len(fields) >= 2 and fields[0] == "0" and fields[1] == "0":
             zero_line_diffs += 1
-    mode_changes = sum(1 for line in diff_summary.splitlines()
+    mode_changes = sum(1 for line in _records(diff_summary)
                        if line.strip().startswith("mode change "))
     mode_only = min(tracked, zero_line_diffs, mode_changes)
     return WorktreeDirtySummary(
@@ -1645,27 +1902,16 @@ def _parse_dirty_summary(status: str, numstat: str, diff_summary: str) -> Worktr
     )
 
 
-def _dirty_summary_local(repo: Path) -> WorktreeDirtySummary:
-    status = _local_git_ok(repo, ["status", "--porcelain", "--untracked-files=all"]).stdout
-    numstat = _local_git_ok(repo, ["diff", "--numstat", "HEAD", "--"]).stdout
-    summary = _local_git_ok(repo, ["diff", "--summary", "HEAD", "--"]).stdout
-    return _parse_dirty_summary(status, numstat, summary)
-
-
-def _dirty_summary_remote(
-    transport: BaseTransport,
-    remote_root: str,
-) -> WorktreeDirtySummary:
-    status = _remote_git_ok(
-        transport, remote_root, ["status", "--porcelain", "--untracked-files=all"]
-    ).stdout
-    numstat = _remote_git_ok(
-        transport, remote_root, ["diff", "--numstat", "HEAD", "--"]
-    ).stdout
-    summary = _remote_git_ok(
-        transport, remote_root, ["diff", "--summary", "HEAD", "--"]
-    ).stdout
-    return _parse_dirty_summary(status, numstat, summary)
+def _dirty_summary(repo: _Repo) -> WorktreeDirtySummary:
+    # Read-only: git status rewrites a stale index unless GIT_OPTIONAL_LOCKS=0, and
+    # git diff does so regardless unless diff.autoRefreshIndex is off.
+    env = {"GIT_OPTIONAL_LOCKS": "0"}
+    no_refresh = ["-c", "diff.autoRefreshIndex=false", "diff"]
+    return _parse_dirty_summary(
+        repo.ok(["status", "--porcelain", "--untracked-files=all"], env),
+        repo.ok([*no_refresh, "--numstat", "HEAD", "--"], env),
+        repo.ok([*no_refresh, "--summary", "HEAD", "--"], env),
+    )
 
 
 def _ref_namespace(value: str) -> str:
