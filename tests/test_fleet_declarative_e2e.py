@@ -104,6 +104,38 @@ def test_output_is_not_certified_new_against_a_failed_baseline_snapshot(
     assert baseline is None
 
 
+def test_an_output_root_replaced_by_a_file_fails_a_contract_that_requires_output(
+    tmp_path, monkeypatch,
+) -> None:
+    """A mapped output root that a run replaced with a regular file holds no output. When
+    the contract requires new output, verification must fail the batch, never treat the
+    root as unknown and let the worker's own success through."""
+    output_root = tmp_path / "outputs"
+    output_root.mkdir()
+    worker = tmp_path / "worker.py"
+    worker.write_text("raise SystemExit(0)\n", encoding="utf-8")
+    definition = _definition(worker, output_root)
+    definition["output"].update({
+        "verification": "mapped-tree-change-v1", "missing_mapping": "final",
+        "no_change": "final",
+    })
+    config = _config(tmp_path, definition, sync_roots={"outputs": {"default": str(output_root)}})
+    spec = resolve_task_spec("zotomatic", definition, devices=config.devices, repo_root=tmp_path)
+    source = tmp_path / "input.zot"
+    source.write_bytes(b"one")
+    head = as_fleet_task(prepare_task_job(spec, repo_root=tmp_path, inputs=[str(source)]), spec)
+
+    baseline = dispatcher._remote_output_mtimes(config, "LOCAL_SIM", head)
+    output_root.rmdir()
+    output_root.write_text("not a directory", encoding="utf-8")
+    verify = dispatcher._verify_batch_output(
+        config, "LOCAL_SIM", head, Reporter(json_events=False), baseline,
+    )
+
+    assert baseline == {}
+    assert verify["status"] == "final"
+
+
 def test_novel_name_submits_claims_executes_closes_and_validates(
     tmp_path, monkeypatch,
 ) -> None:

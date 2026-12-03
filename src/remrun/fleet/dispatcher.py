@@ -485,7 +485,8 @@ def _remote_output_mtimes(
     config: RemrunConfig, device_name: str, head: FleetTask,
 ) -> dict[str, int] | None:
     """``{relpath: mtime_ns}`` for files under the batch's mapped remote output root: empty
-    when no tree is mapped or the root does not exist yet, None when the snapshot failed (an
+    when no tree is mapped or the root is not (or is no longer) a directory, None when the
+    snapshot failed (an
     unreadable root is unknown, never empty). Snapshotted BEFORE and AFTER the run so verification can
     require the worker to have ADDED a new file OR rewritten one (newer mtime) — not merely leave a
     non-empty root (a stale file must not mask a worker that wrote elsewhere; and a re-run that
@@ -503,7 +504,10 @@ def _remote_output_mtimes(
         mapping = sync.resolve_sync_paths(config, arg, device)
         remote_root = transport.remote_join(transport.expand_remote(mapping.remote_base),
                                              mapping.remote_sub)
-        if not transport.remote_path_exists(remote_root):
+        # A root that is missing, or that is no longer a directory, holds no output: the
+        # contract then judges the run, as it would an empty tree. Only a failed probe or
+        # listing is unknown.
+        if not transport.remote_dir_exists(remote_root):
             return {}
         manifest = transport.manifest(remote_root, list(global_excludes(config)), 0)
         return {p: int(e.mtime_ns or 0) for p, e in manifest.items()}
