@@ -2930,9 +2930,10 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
         reporter.event("remote_cwd", path=remote_cwd)
 
         lock: ProjectLock | None = None
-        if untransferred and getattr(args, "durable", False):
-            # Released, like the project lock, when this controller stops waiting.
-            lock = _durable_run_lock(plan, run_id, reporter).acquire()
+        if untransferred:
+            # Held while this controller drives the run, and released, like the project
+            # lock, when it stops: a live holder keeps the run's fence from expiring.
+            lock = _run_lock(plan, run_id, reporter).acquire()
         if not untransferred:
             try:
                 lock = ProjectLock(
@@ -2963,7 +2964,7 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
 
         try:
             hazard = _report_unknown_completion_hazard(plan.project.project_id, reporter)
-        except Exception:
+        except BaseException:
             _drop_lock()
             raise
         if hazard is not None:
@@ -5015,17 +5016,18 @@ def _durable_record_path(rdir: Path) -> Path:
     return rdir / "durable.json"
 
 
-def _durable_run_lock(
+def _run_lock(
     plan: RunPlan, run_id: str, reporter: Reporter, *, adopt_dead_run: bool = False
 ) -> ProjectLock:
-    """The lock held by the one process waiting on or finalizing a durable run.
+    """The lock held by the one process driving a run: launching, waiting on or
+    finalizing it.
 
     An ordinary run is serialized by its project lock. An untransferred or commit run
-    takes none, so whoever waits on it (the launching ``run``, ``resume`` or
-    ``cancel``) holds a lock keyed to that run alone. It never conflicts with the
-    project's own lock, keeps two finalizations of one run from racing, and tells
-    ``cancel`` that a controller is still waiting. Dead holders are reclaimed like any
-    project lock.
+    takes none, so whoever drives it (the launching ``run`` for its whole life, or
+    ``resume`` or ``cancel`` for a durable one) holds a lock keyed to that run alone.
+    It never conflicts with the project's own lock, keeps two finalizations of one run
+    from racing, tells ``cancel`` that a controller is still waiting, and keeps a live
+    run's fence from being abandoned. Dead holders are reclaimed like any project lock.
     """
     return ProjectLock(
         _run_lock_key(plan.project.project_id, plan.transfer_mode, run_id), plan.target.name,
@@ -5035,7 +5037,7 @@ def _durable_run_lock(
 
 
 def _run_lock_key(project_id: str, transfer_mode: str, run_id: str) -> str:
-    """Whose lock ``_durable_run_lock`` takes: the project's own for an ordinary run."""
+    """Whose lock ``_run_lock`` takes: the project's own for an ordinary run."""
     if transfer_mode == "safe":
         return project_id
     kind = "untransferred" if transfer_mode == "none" else transfer_mode
@@ -6269,7 +6271,7 @@ def cmd_resume(args: argparse.Namespace, reporter: Reporter) -> int:
             "durable completion fence is missing or names a different run"
         )
     transport = make_transport(plan.target)
-    lock = _durable_run_lock(plan, args.run_id, reporter, adopt_dead_run=True).acquire()
+    lock = _run_lock(plan, args.run_id, reporter, adopt_dead_run=True).acquire()
     try:
         status = transport.durable_status(args.run_id, _durable_record_token(record))
         _validate_durable_identity(status, record)
@@ -6438,7 +6440,7 @@ def cmd_cancel(args: argparse.Namespace, reporter: Reporter) -> int:
     if isinstance(summary, dict) and summary.get("completion_state") in {
         "complete", "finalization_complete",
     }:
-        if plan.admission and run_id in _durable_run_lock(plan, run_id, reporter).live_holder_run_ids():
+        if plan.admission and run_id in _run_lock(plan, run_id, reporter).live_holder_run_ids():
             reporter.event("cancel_handed_off", run_id=run_id, state="complete")
             return EXIT_OK
         return cmd_resume(resume_args, reporter)
@@ -6456,7 +6458,7 @@ def cmd_cancel(args: argparse.Namespace, reporter: Reporter) -> int:
         "reporter": reporter, "transport": transport, "plan": plan, "record": record,
         "rdir": rdir, "hazard": hazard,
     }
-    if run_id in _durable_run_lock(plan, run_id, reporter).live_holder_run_ids():
+    if run_id in _run_lock(plan, run_id, reporter).live_holder_run_ids():
         # The original `run` (or a `resume`) is still waiting on this run and owns its
         # summary and finalization; racing it could pull outputs back twice.
         status = transport.durable_status(run_id, token)
@@ -6483,7 +6485,7 @@ def cmd_cancel(args: argparse.Namespace, reporter: Reporter) -> int:
             ),
         )
         return EXIT_OK
-    lock = _durable_run_lock(plan, run_id, reporter, adopt_dead_run=True).acquire()
+    lock = _run_lock(plan, run_id, reporter, adopt_dead_run=True).acquire()
     try:
         status = transport.durable_status(run_id, token)
         _validate_durable_identity(status, record)

@@ -921,7 +921,8 @@ def _foreign_lock(pid: int, run_id: str = "run-holder") -> ProjectLock:
     holder = ProjectLock("proj1", "LOCAL_SIM", run_id=run_id).acquire()
     info_path = holder.path / "info.json"
     info = json.loads(info_path.read_text(encoding="utf-8"))
-    info["pid"] = pid
+    # A stand-in pid, whose liveness each test sets; its start time is unknown.
+    info.update(pid=pid, start=None)
     info_path.write_text(json.dumps(info), encoding="utf-8")
     return holder
 

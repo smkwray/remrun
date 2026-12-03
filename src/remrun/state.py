@@ -634,14 +634,7 @@ class ProjectLock:
         return self._read_info(self.guard)
 
     def _guard_holder_gone(self, info: dict[str, object]) -> bool:
-        alive, _ = self._holder_liveness(info)
-        if alive is not True:
-            return alive is False
-        start = info.get("start")
-        if type(start) is not int or start <= 0:
-            return False
-        current = started(info["pid"])
-        return current is not None and current != start
+        return self._holder_liveness(info)[0] is False
 
     def _reclaim_dead_guard(self) -> bool:
         """Remove one dead guard or reclaim marker. Retry admission after either.
@@ -741,7 +734,9 @@ class ProjectLock:
 
     @staticmethod
     def _holder_liveness(info: dict[str, object]) -> tuple[bool | None, str]:
-        """(running?, why) for a lock record; ``None`` when death cannot be proven."""
+        """(running?, why) for a lock or guard record; ``None`` when death cannot be
+        proven. A running pid whose start time differs from the recorded one belongs to
+        another process now, so the holder has exited."""
         if info.get("metadata_state") == "missing":
             return None, "lock metadata is missing"
         if info.get("metadata_state") == "invalid":
@@ -752,6 +747,11 @@ class ProjectLock:
         alive = pid_liveness(pid)
         if alive is None:
             return None, f"cannot prove holder pid {pid} has exited"
+        start = info.get("start")
+        if alive and type(start) is int and start > 0:
+            current = started(pid)
+            if current is not None and current != start:
+                return False, f"holder pid {pid} has exited; another process now has it"
         return alive, f"holder pid {pid} is {'running' if alive else 'not running'}"
 
     def live_holder_run_ids(self) -> set[str]:
@@ -878,7 +878,8 @@ class ProjectLock:
                     {"project_id": self.project_id, "target": self.target,
                      "scope": self.scope or "project",
                      "run_id": self.run_id,
-                     "pid": os.getpid(), "acquired_at": utc_now_iso()},
+                     "pid": os.getpid(), "start": started(os.getpid()),
+                     "acquired_at": utc_now_iso()},
                 )
             except BaseException:
                 # A lock directory without its metadata can never be proved stale, so it

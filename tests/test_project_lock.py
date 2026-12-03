@@ -177,7 +177,8 @@ def _held_by(tmp_path: Path, *, pid: int, run_id: str | None = "run-old",
                         run_id=run_id).acquire()
     info_path = owner.path / "info.json"
     info = json.loads(info_path.read_text(encoding="utf-8"))
-    info["pid"] = pid
+    # A stand-in pid, whose liveness each test sets; its start time is unknown.
+    info.update(pid=pid, start=None)
     info_path.write_text(json.dumps(info), encoding="utf-8")
     return owner
 

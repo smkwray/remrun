@@ -888,7 +888,8 @@ def test_untransferred_run_refuses_a_target_an_ordinary_run_holds(
     owner = ProjectLock("proj1", holder_target, run_id="ordinary-run").acquire()
     info_path = owner.path / "info.json"
     info_path.write_text(
-        json.dumps({**json.loads(info_path.read_text()), "pid": 4242}), encoding="utf-8"
+        json.dumps({**json.loads(info_path.read_text()), "pid": 4242, "start": None}),
+        encoding="utf-8",
     )
     real_liveness = state_module.pid_liveness
     monkeypatch.setattr(

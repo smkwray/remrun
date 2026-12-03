@@ -26,7 +26,9 @@ import remrun.cli as cli
 from remrun.cli import EXIT_CONFLICT, EXIT_INFRA, EXIT_INTERNAL, EXIT_OK, EXIT_TRANSFER, main
 from remrun.models import Device
 from remrun.profile import command_key, load_profiles
-from remrun.state import clear_unknown_completion_hazard, write_unknown_completion_hazard
+from remrun.state import (
+    ProjectLock, clear_unknown_completion_hazard, write_unknown_completion_hazard,
+)
 from remrun.transport import (
     ExecResult,
     LocalSimTransport,
@@ -1256,6 +1258,103 @@ def test_an_expired_kept_lease_is_abandoned_and_the_overlapping_run_proceeds(
     err = capsys.readouterr().err
     # Kept now only by the tree retention window, which `clean --work` applies.
     assert '"reason": "retention"' in err and holder in err
+
+
+def test_a_live_commit_runs_expired_lease_is_kept(commit_env, monkeypatch, capsys):
+    """A commit run that is not durable holds its own run lock for as long as its
+    controller drives it. Still running past abandon_unresolved_after_days, it keeps
+    its lease, so an overlapping run waits instead of taking the same outputs."""
+    env = commit_env
+    real_exec = LocalSimTransport.exec
+    seen: list[str] = []
+    asked: list[int] = []
+
+    def exec_after_the_lease_expired(self, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        # Seeding the tree also runs commands; the run's own starts once it is fenced.
+        fences = list((env["state"] / "hazards" / "project").glob("*/runs/*.json"))
+        if fences and not asked:
+            asked.append(1)
+            (fence,) = fences
+            record = json.loads(fence.read_text(encoding="utf-8"))
+            record["created_at"] = "2026-01-01T00:00:00Z"
+            fence.write_text(json.dumps(record), encoding="utf-8")
+            seen.append(_overlapping_refusal(env, capsys))
+        return real_exec(self, *args, **kwargs)
+
+    monkeypatch.setattr(LocalSimTransport, "exec", exec_after_the_lease_expired)
+    status, holder = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+        *_py(_write("out/live.txt", "delivered")),
+    ])
+
+    assert status == EXIT_OK
+    (err,) = seen
+    assert f"commit run {holder} on LOCAL_SIM holds --output out/" in err
+    assert "stale_run_kept" in err and "still holds its lock" in err
+    assert "stale_run_abandoned" not in err
+    assert (env["project"] / "out" / "live.txt").read_text() == "delivered"
+    assert _summary(env["state"], holder)["completion_state"] == "complete"
+    assert not list((env["state"] / "locks").rglob("*.lock"))
+
+
+def test_a_crashed_commit_runs_expired_lease_is_abandoned(commit_env, capsys):
+    """A controller that crashed leaves its run lock behind. Once the OS has given its
+    pid to another process, the lock's recorded start time shows the holder is gone,
+    so the expired lease is abandoned and the overlapping run proceeds."""
+    env = commit_env
+    crashed = "20260101T000000Z-LOCAL_SIM-proj1-cccccc"
+    write_unknown_completion_hazard(
+        "proj1", "LOCAL_SIM", crashed, per_run=True, outputs=["out/"],
+        created_at="2026-01-01T00:00:00Z",
+    )
+    lock = ProjectLock(
+        cli._run_lock_key("proj1", "commit", crashed), "LOCAL_SIM", run_id=crashed
+    ).acquire()
+    info = json.loads((lock.path / "info.json").read_text(encoding="utf-8"))
+    info["start"] += 1  # this pid is running, but it started after the lock was taken
+    (lock.path / "info.json").write_text(json.dumps(info), encoding="utf-8")
+
+    status, _run = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+        *_py(_write("out/next.txt", "delivered")),
+    ])
+
+    assert status == EXIT_OK
+    err = capsys.readouterr().err
+    assert f"stale_run_abandoned run_id={crashed}" in err
+    assert (env["project"] / "out" / "next.txt").read_text() == "delivered"
+
+
+@pytest.mark.parametrize("where", ["hazard_recheck", "command"])
+def test_an_interrupted_commit_run_releases_its_run_lock(commit_env, monkeypatch, where):
+    """The run lock goes with the controller on every exit, an interrupt included,
+    whether it lands just after the lock is taken or while the command runs."""
+    env = commit_env
+    real_report = cli._report_unknown_completion_hazard
+    calls: list[int] = []
+
+    def report(*args, **kwargs):  # noqa: ANN002, ANN003
+        calls.append(1)
+        if len(calls) == 2:  # the re-check made once the run's lock is held
+            raise KeyboardInterrupt
+        return real_report(*args, **kwargs)
+
+    def interrupt(self, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        if list((env["state"] / "hazards" / "project").glob("*/runs/*.json")):
+            raise KeyboardInterrupt
+        return real_exec(self, *args, **kwargs)
+
+    real_exec = LocalSimTransport.exec
+    if where == "hazard_recheck":
+        monkeypatch.setattr(cli, "_report_unknown_completion_hazard", report)
+    else:
+        monkeypatch.setattr(LocalSimTransport, "exec", interrupt)
+    assert main([
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+        *_py("print(1)"),
+    ]) == cli.EXIT_CANCELLED
+    assert where == "command" or len(calls) == 2
+    assert not list((env["state"] / "locks").rglob("*.lock"))
 
 
 def test_retained_trees_are_pruned_after_the_failed_log_retention(commit_env):
