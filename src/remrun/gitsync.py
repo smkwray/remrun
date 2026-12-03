@@ -1364,8 +1364,10 @@ def _bootstrap_from_peer(
                 EXIT_TRANSFER,
             )
 
+        # A hooks path set for the user or the system is a hook chain of its own; a
+        # repository-level one would replace it, so only an unset one is filled in.
         hooks_path_set = False
-        if (local_root / ".githooks").is_dir():
+        if (local_root / ".githooks").is_dir() and not _inherited_hooks_path(local_root):
             _local_git_ok(local_root, ["config", "core.hooksPath", ".githooks"])
             hooks_path_set = True
 
@@ -1448,6 +1450,20 @@ def _local_git(
 ) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=str(repo), text=True, capture_output=True,
                           check=False, env={**os.environ, **env} if env else None)
+
+
+def _inherited_hooks_path(repo: Path) -> bool:
+    """Whether the user's or the system's git config already sets ``core.hooksPath``."""
+    for scope in ("--global", "--system"):
+        res = _local_git(repo, ["config", scope, "--get", "core.hooksPath"])
+        if res.returncode == 0 and res.stdout.strip():
+            return True
+        if res.returncode not in (0, 1):
+            msg = (res.stderr or res.stdout).strip()
+            raise GitSyncError(
+                f"git config {scope} --get core.hooksPath failed: {msg}", EXIT_TRANSFER,
+            )
+    return False
 
 
 def _local_git_ok(repo: Path, args: list[str]) -> subprocess.CompletedProcess:

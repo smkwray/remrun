@@ -307,15 +307,41 @@ def test_bootstrap_result_reports_counts(bootstrap_repos):
     assert result.as_dict()["bootstrap"]["head"] == peer_head
 
 
-def test_bootstrap_sets_hooks_path_when_githooks_present(bootstrap_repos):
+def test_bootstrap_sets_hooks_path_when_githooks_present(bootstrap_repos, tmp_path, monkeypatch):
     cfg, local, remote, _peer_head = bootstrap_repos
     (local / ".githooks").mkdir()
+    empty = tmp_path / "empty.gitconfig"
+    empty.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(empty))
 
     result = run_git_sync_result(cfg, device_name="LOCAL_SIM", direction="pull",
                                  reporter=Reporter())
     assert result.bootstrap is not None
     assert result.bootstrap.hooks_path_set is True
     assert git(local, "config", "core.hooksPath") == ".githooks"
+
+
+def test_bootstrap_keeps_a_user_wide_hooks_path_in_charge(bootstrap_repos, tmp_path, monkeypatch):
+    # A user-wide hook chain (one that may itself run the project's .githooks) must stay
+    # in effect: a repository-level core.hooksPath would silently bypass it.
+    cfg, local, remote, _peer_head = bootstrap_repos
+    (local / ".githooks").mkdir()
+    user_config = tmp_path / "user.gitconfig"
+    user_config.write_text("[core]\n\thooksPath = /example/user-hooks\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(user_config))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(tmp_path / "no-system.gitconfig"))
+
+    result = run_git_sync_result(cfg, device_name="LOCAL_SIM", direction="pull",
+                                 reporter=Reporter())
+    assert result.bootstrap is not None
+    assert result.bootstrap.hooks_path_set is False
+    local_value = subprocess.run(
+        ["git", "config", "--local", "--get", "core.hooksPath"], cwd=local,
+        capture_output=True, text=True, check=False,
+    )
+    assert local_value.returncode == 1, local_value.stdout
+    assert git(local, "config", "core.hooksPath") == "/example/user-hooks"
 
 
 def test_bootstrap_dry_run_creates_no_repo(bootstrap_repos):
