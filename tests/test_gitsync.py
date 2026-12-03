@@ -1565,6 +1565,36 @@ def test_clean_pull_keeps_git_merge_semantics(repos):
     assert "remrun git-sync from LOCAL_SIM" in reflog_subject(local, "main")
 
 
+def test_post_merge_worktree_occupancy_is_rechecked_for_later_branches(repos, tmp_path):
+    """Occupancy is observed again before each branch moves. A post-merge hook that runs
+    while an earlier branch advances can check a later branch out in a new worktree; that
+    branch must then be left alone, not moved under the new worktree's files and index."""
+    cfg, local, remote = repos
+    git(local, "branch", "side")
+    git(remote, "fetch", "-q", str(local), "side:side")
+    side_tip = git(local, "rev-parse", "side")
+    commit(remote, "main-peer.txt", "main peer work")
+    commit_on(remote, "side", "side-peer.txt", "side peer work")
+    side_wt = tmp_path / "side-wt"
+    hook = local / ".git" / "hooks" / "post-merge"
+    hook.write_text(
+        "#!/bin/sh\nunset GIT_INDEX_FILE\n"
+        f"git -C {shlex.quote(posix(local))} worktree add -q {shlex.quote(posix(side_wt))} side\n",
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+
+    result = run_git_sync_result(
+        cfg, device_name="LOCAL_SIM", direction="pull", reporter=Reporter())
+
+    states = {a.branch: a.state for a in result.pulled}
+    assert states["main"] == "fast_forwarded"
+    assert side_wt.is_dir()
+    assert git(local, "rev-parse", "side") == side_tip
+    assert states["side"] == "skipped_checked_out_elsewhere"
+    assert git(side_wt, "status", "--porcelain") == ""
+
+
 def test_branch_being_bisected_in_another_worktree_is_never_moved(repos, tmp_path):
     cfg, local, remote = repos
     base = git(local, "rev-parse", "HEAD")

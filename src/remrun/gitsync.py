@@ -1593,8 +1593,6 @@ def _fast_forward(
     prefix = f"refs/remotes/{peer_ns}/"
     peer_tips = _parse_tips(repo.ok(["for-each-ref", _TIP_FORMAT, prefix]), prefix)
     current = _current_branch(repo)
-    dirty = _dirty_summary(repo)
-    checked_out: dict[str, str] | None = None
     actions: list[BranchAction] = []
     for name, old in before.items():
         peer_ref = prefix + name
@@ -1607,8 +1605,11 @@ def _fast_forward(
             if action.state == "up_to_date" and name == current and advance_dirty_worktree:
                 action = _repair_index(repo, name, old) or action
             elif action.state == "behind":
-                if checked_out is None:
-                    checked_out = _worktree_branches(repo)
+                # Observed afresh for every branch: an earlier merge's hooks may have
+                # switched this checkout, dirtied it, or checked a branch out elsewhere.
+                current = _current_branch(repo)
+                dirty = _dirty_summary(repo)
+                checked_out = _worktree_branches(repo)
                 action = _advance(
                     repo, name, old, new, peer_ns, current=current, dirty=dirty,
                     checked_out=checked_out, where=where,
