@@ -194,9 +194,15 @@ it; on a filesystem that reports no file identity, all project roots on that dev
 one lock. Replacing a project directory while a run is writing into it is not covered.
 `remrun sync` does not take this lock. When two runs change the
 same local file, whichever writes it second sees the first write as a local change: a
-pullback keeps the file and saves its own copy as a conflict, and a preflight leaves it
-and refuses to start the run (exit 2). Edits by other programs are caught by the same
-re-check, made just before each write, but they do not take the lock.
+pullback keeps the file and saves its own copy as a conflict, and a preflight leaves it,
+saves the target's copy in the run's conflict folder and refuses to start the run (exit 2).
+Edits by other programs are caught by the same re-check, made just before each write, but
+they do not take the lock.
+
+The pullback fetches small outputs over SSH in archives of up to 64 files and 16 MiB per
+call, and streams larger files one at a time. Each file must match the post-run listing of
+the target (size and SHA-256) before it is written, and it keeps the target's modification
+time and, from a POSIX target, its mode.
 
 ## Why remote-newer is pulled by default
 

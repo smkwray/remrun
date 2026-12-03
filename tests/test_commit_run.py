@@ -1202,6 +1202,29 @@ def test_floor_is_a_required_config_value(commit_env):
     assert not (env["target_state"] / "work").exists()
 
 
+
+def test_commit_run_returns_many_outputs_in_bounded_batches(commit_env, monkeypatch):
+    """Thousands of small outputs must not cost a transfer each: the pullback asks the
+    target for whole archives of up to 64 files, and every output still arrives."""
+    env = commit_env
+    archives: list[int] = []
+    real_pull_files = LocalSimTransport.pull_files
+
+    def counted(self, remote_root, local_root, rel_paths, **kwargs):  # noqa: ANN001, ANN003
+        archives.append(len(rel_paths))
+        return real_pull_files(self, remote_root, local_root, rel_paths, **kwargs)
+
+    monkeypatch.setattr(LocalSimTransport, "pull_files", counted)
+    code = "import pathlib\nfor i in range(130): pathlib.Path(f'out/r{i:03d}.txt').write_text(str(i))"
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--", *_py(code),
+    ])
+    assert status == EXIT_OK
+    assert archives == [64, 64, 2]
+    assert all((env["project"] / "out" / f"r{i:03d}.txt").read_text() == str(i) for i in range(130))
+    assert _summary(env["state"], run_id)["files_pulled_post"] == 130
+
+
 # --- leases ------------------------------------------------------------------------------
 
 

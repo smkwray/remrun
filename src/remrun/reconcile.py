@@ -27,7 +27,9 @@ from .transfer_plan import (
     entries_same,
 )
 from .state import LockError, local_write_lock
-from .transport import BaseTransport, PullDestination, TransportError, file_identity
+from .transport import (
+    BaseTransport, PullDestination, TransportError, file_identity, transfer_batches,
+)
 
 # How long a phase waits while another live remrun process writes into the same local
 # tree (see ``state.local_write_lock``). A holder whose process has exited is reclaimed
@@ -395,6 +397,17 @@ def _local_writes(local_root: Path, report: Callable[..., None] | None) -> Itera
         yield
     finally:
         lock.release()
+
+
+def _save_remote_copies(
+    transport: BaseTransport, remote_root: str, root: Path, entries: Manifest,
+) -> None:
+    """Save the target's versions of ``entries`` under ``root``, outside the project."""
+    for batch in transfer_batches(entries, entries):
+        transport.pull_files(remote_root, root, batch, destinations={
+            rel: replace(PullDestination.snapshot(root / rel), incoming=entries[rel])
+            for rel in batch
+        })
 
 
 def _local_moved(path: Path, planned: FileEntry | None) -> bool:
@@ -873,11 +886,9 @@ def postrun_pullback(
             if not _matches_any_scope_path(rel, write_scope_paths)
         ]
         if escaped:
-            for rel in escaped:
-                if rel in post_remote:
-                    dest = conflict_remote_root / rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    transport.pull_file(transport.remote_join(remote_root, rel), dest)
+            _save_remote_copies(transport, remote_root, conflict_remote_root, {
+                rel: post_remote[rel] for rel in escaped if rel in post_remote
+            })
             result.conflicts.extend(escaped)
             result.post_remote_manifest = post_remote
             result.local_manifest_after = cur_local
@@ -892,7 +903,8 @@ def postrun_pullback(
 
     # Everything that reads only the remote side comes first, outside the local tree's
     # write lock; the lock then covers each local re-check and the write it decides.
-    candidates: list[tuple[str, FileEntry]] = []
+    candidates: Manifest = {}
+    unverifiable: Manifest = {}
     for rel in changed:
         if rel in collide:
             result.conflicts.append(rel)   # would collapse on a case-insensitive local FS — skip
@@ -921,61 +933,66 @@ def postrun_pullback(
                     raise TransportError(f"hash {remote_path} returned an invalid SHA-256")
                 remote_entry = replace(remote_entry, sha256=digest.lower())
             except (TransportError, NotImplementedError, OSError, ValueError):
-                dest = conflict_remote_root / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                transport.pull_file(remote_path, dest)
+                unverifiable[rel] = remote_entry
                 result.conflicts.append(rel)
                 continue
-        candidates.append((rel, remote_entry))
+        candidates[rel] = remote_entry
+    _save_remote_copies(transport, remote_root, conflict_remote_root, unverifiable)
 
     # Nothing to write locally takes no lock, so it never waits on another process.
     with _local_writes(local_root, report) if candidates or deleted else nullcontext():
-        for rel, remote_entry in candidates:
-            remote_path = transport.remote_join(remote_root, rel)
-            local_path = local_root / rel
-            # Re-check the local file RIGHT BEFORE writing (not the stale cur_local): Syncthing may have
-            # delivered the identical bytes during/after the run. If local already == the remote output,
-            # SKIP the pull — that avoids an unnecessary overwrite that races Syncthing's own delivery
-            # (the temp-orphan / sync-conflict source). Idempotent external-writer behavior.
-            identity = file_identity(local_path)
-            local_now = _fresh_local_entry(
-                local_path, hash_if_size=remote_entry.size)
-            if local_now is not None and entries_same(local_now, remote_entry):
-                result.skipped_identical.append(rel)
-                # Both entries are positively content-equal here: ``remote_entry`` has
-                # a strong hash and ``local_now`` hashes same-sized local content.
-                next_local[rel] = replace(local_now, path=rel)
-                next_remote[rel] = post_remote[rel]
-                continue
-
-            local_changed_during_run = _changed_since(pre_local_manifest.get(rel), local_now)
-            if local_changed_during_run:
-                # Local edited during the run and differs from the remote output -> preserve both.
-                dest = conflict_remote_root / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                transport.pull_file(remote_path, dest)
-                result.conflicts.append(rel)
-                continue
-
-            _backup_local(local_root, rel, backup_root, backup_below_bytes)  # rollback snapshot
-            expected = local_now if local_now and local_now.sha256 else pre_local_manifest.get(rel)
-            outcome = transport.pull_file(
-                remote_path, local_path,
-                destination=PullDestination(expected, conflict_remote_root / rel, identity),
+        # Candidates travel in bounded archive batches, each checked just before its
+        # transfer; the destination is checked again right before each write.
+        for batch in transfer_batches(candidates, candidates):
+            pulls: dict[str, PullDestination] = {}
+            saves: Manifest = {}
+            for rel in batch:
+                remote_entry = candidates[rel]
+                local_path = local_root / rel
+                # Re-check the local file (not the stale cur_local): Syncthing may have
+                # delivered the identical bytes during/after the run. If local already ==
+                # the remote output, SKIP the pull — that avoids an unnecessary overwrite
+                # that races Syncthing's own delivery (the temp-orphan / sync-conflict
+                # source). Idempotent external-writer behavior.
+                identity = file_identity(local_path)
+                local_now = _fresh_local_entry(local_path, hash_if_size=remote_entry.size)
+                if local_now is not None and entries_same(local_now, remote_entry):
+                    result.skipped_identical.append(rel)
+                    # Both entries are positively content-equal here: ``remote_entry`` has
+                    # a strong hash and ``local_now`` hashes same-sized local content.
+                    next_local[rel] = replace(local_now, path=rel)
+                    next_remote[rel] = post_remote[rel]
+                    continue
+                if _changed_since(pre_local_manifest.get(rel), local_now):
+                    # Local edited during the run and differs from the remote output ->
+                    # preserve both.
+                    saves[rel] = remote_entry
+                    continue
+                _backup_local(local_root, rel, backup_root, backup_below_bytes)  # rollback snapshot
+                expected = local_now if local_now and local_now.sha256 else pre_local_manifest.get(rel)
+                pulls[rel] = PullDestination(
+                    expected, conflict_remote_root / rel, identity, incoming=remote_entry,
+                )
+            _save_remote_copies(transport, remote_root, conflict_remote_root, saves)
+            result.conflicts.extend(saves)
+            outcomes = (
+                transport.pull_files(remote_root, local_root, list(pulls), destinations=pulls)
+                if pulls else {}
             )
-            if outcome == "conflict":
-                result.conflicts.append(rel)
-                continue
-            # Every candidate has a strong remote hash by this point, so a successful
-            # pull always has positive content verification before its baseline path
-            # advances.
-            verify = _fresh_local_entry(local_path, hash_if_size=remote_entry.size)
-            if verify is None or not entries_same(verify, remote_entry):
-                raise TransportError(f"pull verification failed for {rel}")
-            paths = result.skipped_identical if outcome == "skipped" else result.pulled
-            paths.append(rel)
-            next_local[rel] = replace(verify, path=rel)
-            next_remote[rel] = post_remote[rel]
+            for rel in pulls:
+                if outcomes[rel] == "conflict":
+                    result.conflicts.append(rel)
+                    continue
+                # Every candidate has a strong remote hash by this point, so a successful
+                # pull always has positive content verification before its baseline path
+                # advances.
+                verify = _fresh_local_entry(local_root / rel, hash_if_size=candidates[rel].size)
+                if verify is None or not entries_same(verify, candidates[rel]):
+                    raise TransportError(f"pull verification failed for {rel}")
+                paths = result.skipped_identical if outcomes[rel] == "skipped" else result.pulled
+                paths.append(rel)
+                next_local[rel] = replace(verify, path=rel)
+                next_remote[rel] = post_remote[rel]
 
         for rel in deleted:
             local_path = local_root / rel

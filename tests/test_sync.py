@@ -556,9 +556,10 @@ def test_remote_deleted_local_modified_is_conflict_not_crash(tmp_path: Path):
 @pytest.mark.parametrize("direction", ["push", "pull"])
 def test_sync_bounds_batches_and_streams_large_file(tmp_path, monkeypatch, direction):
     import remrun.sync as sync
+    import remrun.transport as transport_mod
 
     # Scale the payload budget down so this exercises the multi-gigabyte decision cheaply.
-    monkeypatch.setattr(sync, "MAX_BATCH_BYTES", 10, raising=False)
+    monkeypatch.setattr(transport_mod, "MAX_BATCH_BYTES", 10)
     local, remote = tmp_path / "local", tmp_path / "remote"
     local.mkdir()
     remote.mkdir()

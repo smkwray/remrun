@@ -1064,11 +1064,12 @@ class _ScriptedRemote:
     def remote_join(self, root: str, rel: str) -> str:
         return f"{root}/{rel}"
 
-    def pull_file(self, remote_path: str, local_path: Path, **kwargs):
-        rel = remote_path.removeprefix("tree/")
-        self.pulls.append(rel)
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-        local_path.write_bytes(self.files[rel])
+    def pull_files(self, remote_root: str, local_root: Path, rel_paths, **kwargs):  # noqa: ANN001
+        for rel in rel_paths:
+            self.pulls.append(rel)
+            (local_root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (local_root / rel).write_bytes(self.files[rel])
+        return dict.fromkeys(rel_paths, "pulled")
 
 
 def _held_pullback(tmp_path: Path, remote: _ScriptedRemote, pre_remote, held):  # noqa: ANN001
@@ -1525,3 +1526,113 @@ def test_preflight_keeps_the_download_that_met_a_local_edit(tmp_path, monkeypatc
     assert [c.path for c in result.conflicts] == ["data.txt"]
     assert str(saved) in result.conflicts[0].reason
     assert saved.read_bytes() == b"newer on the target"
+
+
+# --- batched pullback over the production SSH backend ----------------------------------
+#
+# A run that writes thousands of small outputs must not pay one SSH round trip (or two)
+# per file. These drive the real POSIX backend with a local shell in place of SSH and
+# count every invocation.
+
+
+def _pipe_transport(calls: list[str]):  # noqa: ANN202
+    import sys
+
+    from remrun.transport import SSHPosixTransport
+
+    device = Device.from_mapping("macbox", {
+        "kind": "ssh-posix", "os": "posix", "shell": "sh", "remote_python": sys.executable,
+    })
+    transport = SSHPosixTransport(device)
+    transport._address = "example.com"
+
+    def local_shell(_address, connect_timeout=None):  # noqa: ANN001
+        calls.append("ssh")
+        return ["/bin/sh", "-c"]
+
+    transport._ssh_base = local_shell
+    return transport
+
+
+def _outputs_run(tmp_path: Path, count: int):  # noqa: ANN202
+    """A run whose command wrote ``count`` small outputs plus a change to ``out/keep.txt``."""
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    for root in (local, remote):
+        (root / "out").mkdir(parents=True)
+        (root / "out" / "keep.txt").write_text("before")
+    pre_local, pre_remote = manifest(local), manifest(remote)
+    (remote / "out" / "keep.txt").write_text("command result")
+    for i in range(count):
+        path = remote / "out" / f"part-{i:04d}.csv"
+        path.write_bytes(bytes([i % 251]) * 2048)
+        path.chmod(0o751 if i % 2 else 0o640)
+        os.utime(path, ns=(1_700_000_000_123_456_789 + i, 1_700_000_000_123_456_789 + i))
+    calls: list[str] = []
+
+    def pullback(transport=None):  # noqa: ANN001, ANN202
+        return postrun_pullback(
+            transport=transport or _pipe_transport(calls), local_root=local,
+            remote_root=str(remote), excludes=["node_modules/**"], hash_below_bytes=1_000_000,
+            pre_remote_manifest=pre_remote, pre_local_manifest=pre_local,
+            backup_root=tmp_path / "backup", conflict_remote_root=tmp_path / "conflict",
+        )
+    return local, remote, calls, pullback
+
+
+def test_pullback_of_many_small_outputs_costs_one_call_per_batch(tmp_path: Path):
+    """N small outputs cost the post-run manifest plus one call per 64-file archive,
+    and every file arrives with the target's bytes, mode and exact mtime."""
+    import math
+
+    count = 200
+    local, remote, calls, pullback = _outputs_run(tmp_path, count)
+    post = pullback()
+
+    assert len(post.pulled) == count + 1 and not post.conflicts and post.next_baseline
+    assert len(calls) <= math.ceil((count + 1) / 64) + 1
+    for source in (remote / "out").iterdir():
+        target = local / "out" / source.name
+        assert target.read_bytes() == source.read_bytes()
+        assert target.stat().st_mtime_ns == source.stat().st_mtime_ns
+        assert target.stat().st_mode & 0o777 == source.stat().st_mode & 0o777
+
+
+def test_batched_pullback_keeps_a_local_edit_made_during_the_transfer(tmp_path: Path):
+    """The user edits an output while its archive is in flight: the edit stays, the
+    target's version is saved outside the project, and the rest of the batch lands."""
+    local, remote, calls, pullback = _outputs_run(tmp_path, 3)
+    transport = _pipe_transport(calls)
+    run = transport._run
+
+    def edit_during_download(argv, input_bytes=None, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        proc = run(argv, input_bytes, *args, **kwargs)
+        if input_bytes and b'"limit"' in input_bytes:  # the archive request
+            (local / "out" / "keep.txt").write_text("my edit")
+        return proc
+
+    transport._run = edit_during_download
+    post = pullback(transport)
+
+    assert post.conflicts == ["out/keep.txt"] and post.next_baseline is None
+    assert (local / "out" / "keep.txt").read_text() == "my edit"
+    assert (tmp_path / "conflict" / "out" / "keep.txt").read_text() == "command result"
+    assert sorted(post.pulled) == [f"out/part-{i:04d}.csv" for i in range(3)]
+
+
+def test_batched_member_that_disagrees_with_the_manifest_is_refused(tmp_path: Path):
+    """The target file changes after the post-run manifest (same size, new bytes). The
+    archive carries the new bytes; they are refused, never installed."""
+    local, remote, calls, pullback = _outputs_run(tmp_path, 3)
+    transport = _pipe_transport(calls)
+    listed = transport.manifest
+
+    def then_rewrite(*args, **kwargs):  # noqa: ANN002, ANN003
+        result = listed(*args, **kwargs)
+        (remote / "out" / "part-0001.csv").write_bytes(b"\xff" * 2048)
+        return result
+
+    transport.manifest = then_rewrite
+    with pytest.raises(TransportError, match="part-0001.csv: the bytes disagree"):
+        pullback(transport)
+    assert not (local / "out" / "part-0001.csv").exists()
+    assert not list((local / "out").glob(".remrun-tmp-*"))

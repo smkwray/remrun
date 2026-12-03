@@ -1456,6 +1456,9 @@ class PullDestination:
     expected: FileEntry | None
     conflict_copy: Path | None = None
     identity: tuple[int, ...] | None = None
+    # The target's manifest entry for the download. Bytes that disagree with its size
+    # or hash are refused before anything is installed; its mtime is applied exactly.
+    incoming: FileEntry | None = None
 
     @classmethod
     def snapshot(cls, path: Path) -> PullDestination:
@@ -3638,6 +3641,14 @@ def _atomic_write_local(
 
         if destination is not None:
             incoming = digest or sha256_file(tmp)
+            planned = destination.incoming
+            if planned is not None:
+                if tmp.stat().st_size != planned.size or planned.sha256 not in (None, incoming):
+                    raise TransportError(
+                        f"pull verification failed for {dest}: the bytes disagree with the "
+                        "target's manifest"
+                    )
+                os.utime(tmp, ns=(planned.mtime_ns, planned.mtime_ns))
         _retry_windows_file_lock(fsync_tmp)
         if destination is not None:
             outcome = _retry_windows_file_lock(lambda: destination.install(tmp, dest, incoming))
@@ -4059,8 +4070,30 @@ def _program_bytes(program: str) -> bytes:
     return _length_prefixed(zlib.compress(program.encode("utf-8"), 9))
 
 
-# Cap archive payload memory; larger files use the single-file streaming protocol.
+# Cap archive payload memory and members; larger files use the single-file streaming
+# protocol.
 MAX_BATCH_BYTES = 16 * 1024 * 1024
+MAX_BATCH_FILES = 64
+
+
+def transfer_batches(paths: Iterable[str], manifest: Manifest):
+    """Group ``paths`` in order into archive batches by their ``manifest`` sizes; a file
+    above the byte cap travels alone."""
+    batch: list[str] = []
+    total = 0
+    for rel in paths:
+        size = manifest[rel].size
+        # Bound headers and argument lists even for empty files.
+        if batch and (total + size > MAX_BATCH_BYTES or len(batch) == MAX_BATCH_FILES):
+            yield batch
+            batch, total = [], 0
+        if size > MAX_BATCH_BYTES:
+            yield [rel]
+        else:
+            batch.append(rel)
+            total += size
+    if batch:
+        yield batch
 
 
 def _tar_bytes_from_local(local_root: Path, rel_paths: list[str]) -> bytes:
