@@ -148,33 +148,51 @@ def test_pull_file_streams_to_verified_temp(transport, monkeypatch, tmp_path, fa
     assert set(tmp_path.iterdir()) == {source, destination}
 
 
-def test_locked_windows_rollback_reports_backup(tmp_path):
+@pytest.mark.parametrize("locked_attempts", [2, 99])
+def test_windows_rollback_restores_the_destination(tmp_path, locked_attempts):
+    """ReplaceFileW error 1177 leaves the original at the backup name and no file at
+    the destination. A transient lock on the backup must not leave it that way."""
     from remrun.transport import _MATERIALIZE_INPUT_PROG
 
     destination = tmp_path / "output.bin"
     destination.write_bytes(b"original")
-    # Run the receiver with the documented 1177 layout, then deny the rollback.
-    injection = """
-import ctypes, os, sys
+    # Run the receiver with the documented 1177 layout; the rollback meets a lock.
+    injection = f"""
+import ctypes, os, sys, time
 from types import SimpleNamespace
 real_rename = os.rename
+attempts = []
 def replace(dest, tmp, backup, flags, *unused):
     real_rename(dest, backup)
     print('merge flags', flags, file=sys.stderr)
     return 0
-def locked(*args):
-    raise PermissionError('sharing violation')
-ctypes.windll = SimpleNamespace(kernel32=SimpleNamespace(ReplaceFileW=replace))
-ctypes.WinError = lambda: OSError('winerror 1177')
-os.rename = locked
+def move(source, target, flags=None):
+    attempts.append(flags)
+    if len(attempts) <= {locked_attempts}:
+        if flags is None:
+            raise PermissionError('sharing violation')
+        return 0
+    if flags not in (None, 0) or os.path.lexists(target):
+        raise AssertionError('rollback may not replace a destination')
+    real_rename(source, target)
+    return 1
+ctypes.windll = SimpleNamespace(kernel32=SimpleNamespace(ReplaceFileW=replace, MoveFileExW=move))
+ctypes.WinError = lambda: OSError('winerror 1177' if not attempts else 'sharing violation')
+os.rename = lambda source, target: move(source, target)
+time.sleep = lambda seconds: None
 """
     script = injection + _MATERIALIZE_INPUT_PROG.replace("metadata and os.name=='nt'", "metadata")
     proc = subprocess.run([sys.executable, "-c", script, str(destination), "3", "", "1", "420"],
                           input=b"new", capture_output=True)
-    backup, = tmp_path.glob("*.bak")
-    assert proc.returncode and backup.read_bytes() == b"original"
-    assert str(backup) in proc.stderr.decode() and b"1177" in proc.stderr
-    assert b"merge flags 0" in proc.stderr and b"sharing violation" in proc.stderr
+    assert proc.returncode and b"1177" in proc.stderr and b"merge flags 0" in proc.stderr
+    if locked_attempts == 2:
+        assert destination.read_bytes() == b"original"
+        assert not list(tmp_path.glob("*.bak"))
+    else:
+        backup, = tmp_path.glob("*.bak")
+        assert not destination.exists() and backup.read_bytes() == b"original"
+        assert f"original at {backup}" in proc.stderr.decode()
+        assert b"sharing violation" in proc.stderr
 
 
 def test_early_pipe_close_preserves_receiver_error(transport, tmp_path, monkeypatch):
