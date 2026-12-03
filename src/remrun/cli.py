@@ -71,7 +71,9 @@ from .protocol import (
 )
 from .presence import PresencePolicy, load_presence, local_now
 from .scheduler import pick_by_load
-from .reconcile import estimate_push, postrun_pullback, preflight_reconcile
+from .reconcile import (
+    checkout_refusal, completion_manifest, estimate_push, postrun_pullback, preflight_reconcile,
+)
 from .resource_context import (
     MAX_RESOURCE_DOCUMENT_BYTES,
     ReceiptValidation,
@@ -100,6 +102,7 @@ from .state import (
     clear_unknown_completion_hazard,
     conflict_dir,
     default_state_root,
+    directory_identity,
     new_run_id,
     per_run_completion_fences,
     prune_state,
@@ -2855,6 +2858,13 @@ def _run_locked(
     source=None,  # noqa: ANN001 - isolated.CommitSource for a commit run
 ) -> int:
     local_root = plan.project.local_project_root
+    # Outputs return only into this exact checkout, never into a directory that later
+    # takes its path (see reconcile.checkout_refusal). A root already gone is reported
+    # by preflight, and nothing is ever delivered without an identity.
+    try:
+        checkout: str | None = directory_identity(local_root)
+    except OSError:
+        checkout = None
     # An untransferred run neither reconciles, nor reads or writes a baseline, nor pulls
     # back: the command runs on whatever the target's checkout holds.
     untransferred = plan.transfer_mode == "none"
@@ -3506,7 +3516,7 @@ def _run_locked(
             backup_root=backup_root, memory_reservation=memory_reservation,
             bootstrap_result=bootstrap_result, command=dispatch_command,
             verify_fields=verify_fields, work=work, begin_dispatch=begin_dispatch,
-            runenv=runenv,
+            runenv=runenv, checkout=checkout,
         )
 
     # --- execute -------------------------------------------------------------
@@ -3846,7 +3856,7 @@ def _run_locked(
     elif commit:
         try:
             commit_final = finalize_commit_outputs(
-                transport=transport, plan=plan, run_id=run_id, rdir=rdir,
+                transport=transport, plan=plan, checkout=checkout, run_id=run_id, rdir=rdir,
                 work=work.as_dict(), policy=policy,
                 command_clean=not guard_failed and result.exit_code == 0,
                 command_note=(
@@ -3907,6 +3917,7 @@ def _run_locked(
             post = postrun_pullback(
                 transport=transport,
                 local_root=local_root,
+                checkout=checkout,
                 remote_root=remote_root,
                 excludes=plan.excludes,
                 hash_below_bytes=plan.hash_below_bytes,
@@ -4779,6 +4790,30 @@ def _durable_record_token(record: dict[str, object]) -> str:
     return token
 
 
+def _saved_pullback_scope(saved: dict) -> tuple[list[str], int, list[str]]:
+    """The excludes, hash threshold and re-included paths a durable run launched with.
+
+    They decide which remote files are the run's outputs, so they come from the saved
+    launch plan, which also holds when the checkout and its config are gone.
+    """
+    excludes, hash_below_bytes = saved.get("excludes"), saved.get("hash_below_bytes")
+    bootstrap = saved.get("bootstrap")
+    lock_inputs = (
+        bootstrap.get("lock_inputs")
+        if isinstance(bootstrap, dict) and bootstrap.get("status") == "bootstrap-needed"
+        else []
+    )
+    if (
+        not isinstance(excludes, list) or not all(isinstance(item, str) for item in excludes)
+        or isinstance(hash_below_bytes, bool) or not isinstance(hash_below_bytes, int)
+        or not isinstance(lock_inputs, list)
+        or not all(isinstance(item, dict) and isinstance(item.get("path"), str)
+                   for item in lock_inputs)
+    ):
+        raise UnknownCompletionHazardError("saved durable plan is malformed")
+    return excludes, hash_below_bytes, [item["path"] for item in lock_inputs]
+
+
 def _validate_durable_identity(
     status: dict[str, object], record: dict[str, object], *, require_complete: bool = False
 ) -> None:
@@ -5074,25 +5109,61 @@ def _finalize_durable_run(
     backup_root = conflict_dir(run_id) / "backup"
     post = None
     commit_final = None
-    needs_pullback = commit or (not untransferred and not record["no_pullback"])
-    missing_destination = needs_pullback and (
-        plan.checkout_missing or not plan.project.local_project_root.is_dir()
-    )
-    if missing_destination:
-        refusal = f"pullback refused: saved checkout {plan.project.local_project_root} is missing"
-        reporter.event("transfer_error", phase="pullback", message=refusal)
-        if commit:
-            retained = retain_commit_work(plan, run_id, work, refusal, reporter.event)
-            verify_fields["work"] = {**work, "state": retained, "reason": refusal}
-    elif untransferred:
+    refusal = None
+    if commit or (not untransferred and not record["no_pullback"]):
+        root = plan.project.local_project_root
+        refusal = checkout_refusal(root, record.get("checkout"))
+        if refusal is None and plan.checkout_unavailable:
+            refusal = f"pullback refused: saved checkout {root} reappeared during this recovery"
+
+    def delivery_failed(error: str, outputs: str | None = None) -> int:
+        # The fence, the target's record and the outputs all stay, so a later `resume`
+        # retries delivery from this point.
+        failed_exit = EXIT_GUARD if guard_failed else EXIT_TRANSFER
+        reporter.event("transfer_error", phase="pullback", message=error)
+        summary = {
+            "run_id": run_id,
+            "project_id": plan.project.project_id,
+            "target": plan.target.name,
+            "phase": "pullback",
+            "completion_state": "finalization_failed",
+            "terminal": True,
+            "exit_code": failed_exit,
+            "command_exit_code": command_exit_code,
+            "error": error,
+            "durable": True,
+            **verify_fields,
+            "plan": record["plan"],
+        }
+        if outputs is not None:
+            restore = (
+                f"restore the original checkout at {plan.project.local_project_root} and run "
+                f"`remrun resume {run_id}` to deliver them, or "
+                if isinstance(record.get("checkout"), str) else ""
+            )
+            summary["guidance"] = (
+                f"outputs remain at {outputs} on {plan.target.name}; {restore}recover them "
+                f"by hand and clear the fence with `remrun resolve-unknown {run_id} "
+                "--confirmed-ended`"
+            )
+            reporter.event("pullback_refused", run_id=run_id, guidance=summary["guidance"])
+        write_json(summary_path, summary)
+        return failed_exit
+
+    if untransferred:
         # No launch manifests exist for this run (both read back empty), so a pullback
         # here would treat every target path as a command output. Outputs stay put.
         pass
     elif commit:
+        if refusal is not None:
+            retained = retain_commit_work(plan, run_id, work, refusal, reporter.event)
+            verify_fields["work"] = {**work, "state": retained, "reason": refusal}
+            return delivery_failed(refusal, work["tree"])
         try:
             commit_final = finalize_commit_outputs(
-                transport=transport, plan=plan, run_id=run_id, rdir=rdir, work=work,
-                policy=policy, command_clean=not guard_failed and result.exit_code == 0,
+                transport=transport, plan=plan, checkout=record["checkout"], run_id=run_id,
+                rdir=rdir, work=work, policy=policy,
+                command_clean=not guard_failed and result.exit_code == 0,
                 command_note=(
                     f"memory guard {guard_status}" if guard_failed
                     else f"command exited {result.exit_code}"
@@ -5101,23 +5172,7 @@ def _finalize_durable_run(
             )
         except TransportError as exc:
             # The fence (and the output lease) stands, so `resume` retries this pullback.
-            failed_exit = EXIT_GUARD if guard_failed else EXIT_TRANSFER
-            reporter.event("transfer_error", phase="pullback", message=str(exc))
-            write_json(summary_path, {
-                "run_id": run_id,
-                "project_id": plan.project.project_id,
-                "target": plan.target.name,
-                "phase": "pullback",
-                "completion_state": "finalization_failed",
-                "terminal": True,
-                "exit_code": failed_exit,
-                "command_exit_code": command_exit_code,
-                "error": str(exc),
-                "durable": True,
-                **verify_fields,
-                "plan": record["plan"],
-            })
-            return failed_exit
+            return delivery_failed(str(exc))
         post = commit_final.post
         verify_fields = {**verify_fields, "work": commit_final.work}
         for rel in post.conflicts:
@@ -5125,10 +5180,23 @@ def _finalize_durable_run(
                 "postrun_conflict", path=rel, saved=str(conflict_dir(run_id) / "remote" / rel),
             )
     elif not bool(record["no_pullback"]):
+        # The target's tree is shared and keeps changing, so what the command left there
+        # is captured once, when its completion is first seen, and only that is delivered.
+        completion_path = rdir / "completion_remote_manifest.json"
         try:
+            if not completion_path.is_file():
+                excludes, hash_below_bytes, include_paths = _saved_pullback_scope(record["plan"])
+                write_manifest(completion_path, completion_manifest(
+                    transport=transport, remote_root=remote_root, excludes=excludes,
+                    hash_below_bytes=hash_below_bytes, include_paths=include_paths,
+                    pre_remote_manifest=pre_remote,
+                ))
+            if refusal is not None:
+                return delivery_failed(refusal, remote_root)
             post = postrun_pullback(
                 transport=transport,
                 local_root=plan.project.local_project_root,
+                checkout=record["checkout"],
                 remote_root=remote_root,
                 excludes=plan.excludes,
                 hash_below_bytes=plan.hash_below_bytes,
@@ -5144,24 +5212,10 @@ def _finalize_durable_run(
                     else ()
                 ),
                 report=reporter.event,
+                post_remote_manifest=read_manifest(completion_path),
             )
         except TransportError as exc:
-            failed_exit = EXIT_GUARD if guard_failed else EXIT_TRANSFER
-            reporter.event("transfer_error", phase="pullback", message=str(exc))
-            write_json(summary_path, {
-                "run_id": run_id,
-                "project_id": plan.project.project_id,
-                "target": plan.target.name,
-                "phase": "pullback",
-                "completion_state": "finalization_failed",
-                "terminal": True,
-                "exit_code": failed_exit,
-                "command_exit_code": command_exit_code,
-                "error": str(exc),
-                "durable": True,
-                "plan": record["plan"],
-            })
-            return failed_exit
+            return delivery_failed(str(exc))
         write_manifest(rdir / "post_remote_manifest.json", post.post_remote_manifest)
         if post.conflicts:
             for rel in post.conflicts:
@@ -5184,8 +5238,6 @@ def _finalize_durable_run(
     )
     if guard_failed:
         final_exit = EXIT_GUARD
-    elif missing_destination:
-        final_exit = EXIT_TRANSFER
     elif result.exit_code != 0:
         final_exit = result.exit_code
     elif postrun_unresolved:
@@ -5219,15 +5271,7 @@ def _finalize_durable_run(
         **verify_fields,
         "plan": record["plan"],
     }
-    if missing_destination:
-        checkpoint["error"] = refusal
-        checkpoint["guidance"] = (
-            f"outputs remain at {work['tree'] if commit else remote_root} on {plan.target.name}; "
-            f"recover them before clearing the fence with "
-            f"`remrun resolve-unknown {run_id} --confirmed-ended`"
-        )
-        reporter.event("pullback_refused", run_id=run_id, guidance=checkpoint["guidance"])
-    elif commit_final is not None and commit_final.undelivered:
+    if commit_final is not None and commit_final.undelivered:
         # An output not cleanly delivered lives only in the retained tree: the fence
         # stays, and the summary goes straight to complete, so `resume` never reaches
         # the finalization_complete step that clears it.
@@ -5523,6 +5567,7 @@ def _run_durable_locked(
     command: list[str] | None = None,
     verify_fields: dict[str, object] | None = None,
     work: CommitWork | None = None,
+    checkout: str | None,
 ) -> int:
     del t0, pre, backup_root
     untransferred = plan.transfer_mode == "none"
@@ -5555,6 +5600,7 @@ def _run_durable_locked(
         "remote_root": remote_root,
         "remote_cwd": remote_cwd,
         "no_pullback": bool(args.no_pullback),
+        "checkout": checkout,
         "plan": plan.as_dict(),
         "bootstrap": bootstrap_result.as_dict() if bootstrap_result is not None else None,
         "execution": None,
@@ -5754,7 +5800,7 @@ def _load_resume_plan(
             or local_cwd != local_cwd.resolve() or not local_cwd.is_relative_to(root)
             or local_cwd.relative_to(root).as_posix() != saved_project.get("relative_cwd")):
         raise UnknownCompletionHazardError("saved durable project path does not match its identity")
-    if root.is_dir():
+    if checkout_refusal(root, record.get("checkout")) is None:
         plan = make_run_plan(
             cwd=local_cwd, config=config, target_name=saved_target["name"],
             command=command, scope_name=saved_plan.get("write_scope"), json_events=False,
@@ -5767,8 +5813,10 @@ def _load_resume_plan(
                 "current project/config no longer matches the exact saved durable plan"
             )
     else:
-        # Only the recovery lock, target and admission grant are actionable. The
-        # serialized launch plan remains authoritative in every recovery checkpoint.
+        # The original checkout is missing, replaced, or was never identified. Only the
+        # recovery lock, target and admission grant are actionable: logs and exit status
+        # are recovered, and delivery waits for that checkout (see _finalize_durable_run).
+        # The serialized launch plan remains authoritative in every recovery checkpoint.
         target = config.devices.get(saved_target["name"])
         scope = saved_plan.get("write_scope")
         if (target is None or saved_mode not in TRANSFER_MODES
@@ -5778,7 +5826,7 @@ def _load_resume_plan(
             target=target, project=ProjectContext(root, project_id, saved_project["relative_cwd"],
                                                   local_cwd),
             command=command, transfer_mode=saved_mode, project_config_path=None,
-            write_scope=scope, admission=saved_admission, checkout_missing=True,
+            write_scope=scope, admission=saved_admission, checkout_unavailable=True,
         )
         if plan.as_dict()["target"] != saved_target:
             raise UnknownCompletionHazardError("current target differs from saved durable target")

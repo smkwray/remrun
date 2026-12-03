@@ -22,7 +22,7 @@ import time
 import uuid
 import zlib
 from dataclasses import dataclass, replace
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, BinaryIO, Callable, Iterable
 
 from ._durable_runner import MAX_TOKEN_CHARS
@@ -1546,6 +1546,30 @@ class PullDestination:
         return "conflict"
 
 
+def make_local_parents(
+    root: Path, rel: str, verify: Callable[[], None] | None = None,
+) -> None:
+    """Create ``rel``'s missing parent directories one level at a time under ``root``.
+
+    ``verify`` runs before each one. Never ``mkdir -p``: a ``root`` that vanished is not
+    recreated, since the first level then fails instead.
+    """
+    parent = Path(root)
+    for part in PurePosixPath(rel).parts[:-1]:
+        parent = parent / part
+        if parent.is_dir():
+            continue
+        if verify is not None:
+            verify()
+        try:
+            parent.mkdir()
+        except OSError as exc:
+            if not parent.is_dir():
+                if verify is not None:
+                    verify()
+                raise TransportError(f"cannot create local directory {parent}: {exc}") from exc
+
+
 class MaterializationIdentityError(TransportError):
     """The target refused streamed bytes that did not match the frozen identity."""
 
@@ -2110,6 +2134,11 @@ class BaseTransport:
     def pull_file(
         self, remote_path: str, local_path: Path, *, destination: PullDestination | None = None,
     ) -> str:
+        """Pull one remote file into ``local_path``, whose directory must already exist.
+
+        A pull never creates local directories, and neither does ``pull_files``: the
+        caller decides which may be made (``make_local_parents``).
+        """
         raise NotImplementedError
 
     def fetch_output(self, remote_path: str, local_path: Path) -> dict[str, Any]:
@@ -3670,9 +3699,16 @@ def _atomic_write_local(
     A requested POSIX mode is applied through the already-open temp descriptor immediately
     before fsync. This preserves read-only/executable modes without making the temp
     unopenable during finalization.
+
+    A pull (one with a ``destination``) never creates directories: the destination's
+    must already exist, so a project root removed mid-pull is not silently recreated.
+    Callers create the ones a pull may need (``make_local_parents``).
     """
     dest = Path(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    if destination is None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    elif not dest.parent.is_dir():
+        raise TransportError(f"local directory {dest.parent} is missing; nothing was written")
     tmp = dest.parent / f".remrun-tmp-{dest.name}-{uuid.uuid4().hex}.tmp"
     try:
         fill(tmp)

@@ -26,9 +26,10 @@ from .transfer_plan import (
     diff_remote_changes,
     entries_same,
 )
-from .state import LockError, local_write_lock
+from .state import LockError, directory_identity, local_write_lock
 from .transport import (
-    BaseTransport, PullDestination, TransportError, file_identity, transfer_batches,
+    BaseTransport, PullDestination, TransportError, file_identity, make_local_parents,
+    transfer_batches,
 )
 
 # How long a phase waits while another live remrun process writes into the same local
@@ -403,6 +404,8 @@ def _save_remote_copies(
     transport: BaseTransport, remote_root: str, root: Path, entries: Manifest,
 ) -> None:
     """Save the target's versions of ``entries`` under ``root``, outside the project."""
+    for rel in entries:
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
     for batch in transfer_batches(entries, entries):
         transport.pull_files(remote_root, root, batch, destinations={
             rel: replace(PullDestination.snapshot(root / rel), incoming=entries[rel])
@@ -707,6 +710,7 @@ def preflight_reconcile(
                         # wrong pull is recoverable (no-op when the file is new or over
                         # the backup size cap).
                         _backup_local(local_root, item.path, backup_root, backup_below_bytes)
+                        make_local_parents(local_root, item.path)
                         outcome = transport.pull_file(
                             remote_path, local_path, destination=PullDestination(
                                 local_manifest.get(item.path),
@@ -806,10 +810,72 @@ def preflight_reconcile(
     return result
 
 
+def _strong_remote_hash(transport: BaseTransport, remote_path: str) -> str:
+    """The remote file's SHA-256, or ``TransportError`` when it cannot be proved."""
+    digest = transport.hash_file(remote_path)
+    if (
+        not isinstance(digest, str)
+        or len(digest) != 64
+        or any(char not in "0123456789abcdef" for char in digest.lower())
+    ):
+        raise TransportError(f"hash {remote_path} returned an invalid SHA-256")
+    return digest.lower()
+
+
+def completion_manifest(
+    *,
+    transport: BaseTransport,
+    remote_root: str,
+    excludes: list[str],
+    hash_below_bytes: int,
+    include_paths: list[str] | tuple[str, ...],
+    pre_remote_manifest: Manifest,
+) -> Manifest:
+    """The remote tree as the command left it, for ``postrun_pullback`` to deliver later.
+
+    Each file the command changed carries a strong hash where the target can compute
+    one, so a later pullback installs exactly those bytes: a file changed on the target
+    since then fails verification instead of being delivered. A file that cannot be
+    hashed keeps no hash and is handled by the pullback as usual.
+    """
+    post = _remote_manifest(transport, remote_root, excludes, hash_below_bytes, include_paths)
+    changed, _ = diff_remote_changes(pre_remote_manifest, post)
+    for rel in changed:
+        if post[rel].sha256 is None:
+            try:
+                digest = _strong_remote_hash(transport, transport.remote_join(remote_root, rel))
+            except (TransportError, NotImplementedError, OSError, ValueError):
+                continue
+            post[rel] = replace(post[rel], sha256=digest)
+    return post
+
+
+def checkout_refusal(local_root: Path, checkout: object) -> str | None:
+    """Why ``local_root`` may not receive a run's outputs, or None when it may.
+
+    ``checkout`` is the directory identity (``state.directory_identity``) recorded when
+    the run launched. A missing directory, or another directory now at the same path,
+    is refused: outputs go only into the checkout the run came from.
+    """
+    if not isinstance(checkout, str):
+        return f"pullback refused: the run recorded no identity for its checkout {local_root}"
+    try:
+        current = directory_identity(local_root)
+    except OSError:
+        return f"pullback refused: saved checkout {local_root} is missing"
+    if current != checkout:
+        return (
+            f"pullback refused: {local_root} is no longer the checkout this run was "
+            "launched from"
+        )
+    return None
+
+
 def postrun_pullback(
     *,
     transport: BaseTransport,
     local_root: Path,
+    checkout: str | None,
     remote_root: str,
     excludes: list[str],
     hash_below_bytes: int,
@@ -824,6 +890,7 @@ def postrun_pullback(
     held: list[str] | tuple[str, ...] = (),
     unhashed: list[str] | tuple[str, ...] = (),
     report: Callable[..., None] | None = None,
+    post_remote_manifest: Manifest | None = None,
 ) -> PullbackResult:
     """Pull command-caused remote changes back to local project paths.
 
@@ -845,15 +912,24 @@ def postrun_pullback(
     lock, so a concurrent pullback or preflight of another remrun process that wrote
     the same path first is seen as a local change: a saved conflict, never an
     overwrite. ``report`` receives the lock's wait and reclaim events.
+
+    Every write into ``local_root`` (a pulled file, a directory made for one, a
+    mirrored deletion) first re-checks that it is still the checkout identified by
+    ``checkout``; otherwise ``TransportError`` stops the pullback. Missing directories
+    are created only beneath that verified root, never the root itself.
+
+    ``post_remote_manifest`` is the remote tree captured by ``completion_manifest``
+    when the command ended; without one the remote tree is read now.
     """
     def require_checkout() -> None:
-        if not local_root.is_dir():
-            raise TransportError(f"pullback refused: saved checkout {local_root} is missing")
+        refusal = checkout_refusal(local_root, checkout)
+        if refusal is not None:
+            raise TransportError(refusal)
 
     require_checkout()
     result = PullbackResult()
 
-    post_remote = _remote_manifest(
+    post_remote = post_remote_manifest if post_remote_manifest is not None else _remote_manifest(
         transport, remote_root, excludes, hash_below_bytes, include_paths, unhashed
     )
     changed, deleted = diff_remote_changes(pre_remote_manifest, post_remote)
@@ -929,14 +1005,9 @@ def postrun_pullback(
         # conflict instead of silently degrading equality to size/mtime.
         if remote_entry.sha256 is None:
             try:
-                digest = transport.hash_file(remote_path)
-                if (
-                    not isinstance(digest, str)
-                    or len(digest) != 64
-                    or any(char not in "0123456789abcdef" for char in digest.lower())
-                ):
-                    raise TransportError(f"hash {remote_path} returned an invalid SHA-256")
-                remote_entry = replace(remote_entry, sha256=digest.lower())
+                remote_entry = replace(
+                    remote_entry, sha256=_strong_remote_hash(transport, remote_path)
+                )
             except (TransportError, NotImplementedError, OSError, ValueError):
                 unverifiable[rel] = remote_entry
                 result.conflicts.append(rel)
@@ -980,6 +1051,8 @@ def postrun_pullback(
                 )
             _save_remote_copies(transport, remote_root, conflict_remote_root, saves)
             result.conflicts.extend(saves)
+            for rel in pulls:
+                make_local_parents(local_root, rel, require_checkout)
             if pulls:
                 require_checkout()
             outcomes = (
@@ -1022,6 +1095,7 @@ def postrun_pullback(
                 result.conflicts.append(rel)
                 continue
             _backup_local(local_root, rel, backup_root, backup_below_bytes)
+            require_checkout()
             local_path.unlink(missing_ok=True)
             if _fresh_local_entry(local_path, hash_if_size=None) is not None:
                 raise TransportError(f"delete verification failed for {rel}")
@@ -1052,6 +1126,8 @@ __all__ = [
     "NextBaseline",
     "PullbackResult",
     "PushSize",
+    "checkout_refusal",
+    "completion_manifest",
     "estimate_push",
     "measure_push",
     "preflight_reconcile",

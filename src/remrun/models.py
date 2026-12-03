@@ -220,8 +220,9 @@ class RunPlan:
     # every summary and durable record so whatever later proves the run ended releases it.
     admission: dict[str, Any] | None = None
 
-    # Recovery can authenticate the target after the original checkout disappears.
-    checkout_missing: bool = False
+    # A recovery plan for a run whose original checkout is missing or was replaced:
+    # enough to authenticate the target and finalize, never to write into the project.
+    checkout_unavailable: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         result = {

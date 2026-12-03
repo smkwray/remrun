@@ -2341,19 +2341,54 @@ def test_recover_by_id_after_checkout_removed(durable_env, monkeypatch, verb):
     assert not project.exists()
 
 
-def test_missing_checkout_refuses_durable_pullback(durable_env, monkeypatch, capsys):
-    project = durable_env["project"]
+def _finished_detached_run(durable_env, monkeypatch):  # noqa: ANN001
+    """A detached ordinary run whose command has since written result.txt and ended."""
     fake, run_id = _detached_run(durable_env, monkeypatch)
     fake.stdout = "completed remotely"
     fake.status.update(state="complete", wrapper_exit_code=0)
     (durable_env["remote_project"] / "result.txt").write_text("remote result")
-    monkeypatch.chdir(project.parent)
-    project.rmdir()
+    monkeypatch.chdir(durable_env["project"].parent)
+    return fake, run_id
+
+
+def test_resume_never_delivers_into_a_replacement_checkout(durable_env, monkeypatch, capsys):
+    # The checkout is moved away and an unrelated directory created at its path. The
+    # run's outputs belong to the original checkout, never to the newcomer.
+    project = durable_env["project"]
+    fake, run_id = _finished_detached_run(durable_env, monkeypatch)
+    project.rename(project.with_name("archived"))
+    project.mkdir()
+    assert main(["resume", run_id]) == cli.EXIT_TRANSFER
+    assert "no longer the checkout" in capsys.readouterr().err
+    assert list(project.iterdir()) == []
+    assert not (project.with_name("archived") / "result.txt").exists()
+    assert fake.cleanup_calls == 0
+    assert _project_fences(durable_env["state"])
+
+
+def test_restored_checkout_receives_the_outputs_captured_at_completion(
+    durable_env, monkeypatch, capsys
+):
+    project = durable_env["project"]
+    archived = project.with_name("archived")
+    fake, run_id = _finished_detached_run(durable_env, monkeypatch)
+    project.rename(archived)
     assert main(["resume", run_id]) == cli.EXIT_TRANSFER
     assert "pullback refused" in capsys.readouterr().err
     assert not project.exists()
+    # Logs and exit status are recovered at once, while the target keeps its record
+    # and outputs and the fence stays, so delivery can still happen later.
     assert (durable_env["state"] / "runs" / run_id / "stdout.log").read_text() == fake.stdout
     assert _summary(durable_env["state"], run_id)["command_exit_code"] == 0
+    assert fake.cleanup_calls == 0
+    assert _project_fences(durable_env["state"])
+    # Written to the shared target tree after the command ended: not this run's output.
+    (durable_env["remote_project"] / "later.txt").write_text("another writer")
+    archived.rename(project)
+    assert main(["resume", run_id]) == EXIT_OK
+    assert (project / "result.txt").read_text() == "remote result"
+    assert not (project / "later.txt").exists()
     assert fake.cleanup_calls == 1
-    assert main(["resume", run_id]) == cli.EXIT_TRANSFER
+    assert not _project_fences(durable_env["state"])
+    assert main(["resume", run_id]) == EXIT_OK
     assert fake.cleanup_calls == 1

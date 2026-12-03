@@ -2510,3 +2510,27 @@ def test_missing_checkout_preserves_durable_commit_outputs(commit_env, monkeypat
     assert (Path(summary["work"]["tree"]) / "out" / "result.txt").read_text() == "result"
     assert _lease_fences(env) == {run_id: ["out/"]}
     assert main(["resolve-unknown", run_id, "--confirmed-ended"]) == EXIT_OK
+
+
+def test_restored_checkout_receives_retained_durable_commit_outputs(commit_env, monkeypatch):
+    # A refused delivery keeps the private tree and the target's record, so the
+    # outputs still arrive once the original checkout is back.
+    env = commit_env
+    transports = _detached_commit_transport(monkeypatch)
+    _, run_id = _launch(env["state"], [
+        "run", "--durable", "TEST", "--transfer", "commit", "--output", "out/", "--",
+        *_py(_write("out/result.txt", "result")),
+    ])
+    transports["TEST"].unreachable = False
+    transports["TEST"].finish(run_id)
+    project = env["project"]
+    archived = project.with_name("archived")
+    monkeypatch.chdir(project.parent)
+    project.rename(archived)
+    assert main(["resume", run_id]) == cli.EXIT_TRANSFER
+    assert _summary(env["state"], run_id)["work"]["state"] == "retained"
+    archived.rename(project)
+    assert main(["resume", run_id]) == EXIT_OK
+    assert (project / "out" / "result.txt").read_text() == "result"
+    assert _lease_fences(env) == {}
+    assert _summary(env["state"], run_id)["durable_cleanup_complete"] is True

@@ -1115,6 +1115,7 @@ def finalize_commit_outputs(
     *,
     transport: BaseTransport,
     plan: RunPlan,
+    checkout: str | None,
     run_id: str,
     rdir: Path,
     work: dict[str, Any],
@@ -1134,6 +1135,7 @@ def finalize_commit_outputs(
     conflict-free verified pullback and neither kind of write leave the work
     ``pending_removal`` (see ``remove_commit_work``); otherwise it is ``retained`` with
     the reason. ``TransportError`` from the pullback propagates with the tree retained.
+    Outputs return only into the checkout whose directory identity is ``checkout``.
     """
     pre_paths = (rdir / "pre_remote_manifest.json", rdir / "pre_local_manifest.json")
     if not all(path.is_file() for path in pre_paths):
@@ -1154,6 +1156,7 @@ def finalize_commit_outputs(
         post = postrun_pullback(
             transport=transport,
             local_root=plan.project.local_project_root,
+            checkout=checkout,
             remote_root=work["tree"],
             excludes=plan.tree_excludes,
             hash_below_bytes=plan.hash_below_bytes,

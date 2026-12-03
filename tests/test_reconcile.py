@@ -11,9 +11,18 @@ import remrun.reconcile as reconcile_module
 import remrun.state as state_module
 from remrun.manifest import build_manifest
 from remrun.models import Device
-from remrun.reconcile import ReconcileResult, postrun_pullback, preflight_reconcile
+from remrun.reconcile import ReconcileResult, preflight_reconcile
+from remrun.reconcile import postrun_pullback as _postrun_pullback
+from remrun.state import directory_identity
 from remrun.transfer_plan import ABORT_CONFLICT, ClassifiedPath
 from remrun.transport import LocalSimTransport, TransportError
+
+
+def postrun_pullback(**kwargs):
+    """Pull back into the checkout the test launched from, unless it names another."""
+    if "checkout" not in kwargs:
+        kwargs["checkout"] = directory_identity(kwargs["local_root"])
+    return _postrun_pullback(**kwargs)
 
 
 @pytest.fixture(autouse=True)
@@ -1659,3 +1668,51 @@ def test_pullback_rechecks_checkout_after_wait_for_write_lock(tmp_path, monkeypa
             conflict_remote_root=tmp_path / "conflicts",
         )
     assert not local.exists()
+
+
+def test_pullback_never_writes_into_a_replacement_checkout(tmp_path):
+    # The checkout the run launched from is moved away and another directory takes
+    # its path: outputs belong to the original, so nothing may land in the newcomer.
+    local, remote, transport, backup = setup(tmp_path)
+    pre = reconcile(local, remote, transport, backup)
+    launched = directory_identity(local)
+    (Path(remote) / "out").mkdir()
+    (Path(remote) / "out" / "result.txt").write_text("remote result")
+    local.rename(local.with_name("archived"))
+    local.mkdir()
+    with pytest.raises(TransportError, match="no longer the checkout"):
+        postrun_pullback(
+            transport=transport, local_root=local, checkout=launched, remote_root=remote,
+            excludes=[], hash_below_bytes=1000, pre_remote_manifest=pre.remote_manifest,
+            pre_local_manifest=pre.local_manifest, backup_root=backup,
+            conflict_remote_root=tmp_path / "conflicts",
+        )
+    assert list(local.iterdir()) == []
+
+
+@pytest.mark.parametrize("rel", ["result.txt", "out/deep/result.txt"])
+def test_pull_never_recreates_a_checkout_removed_after_its_last_check(tmp_path, monkeypatch, rel):
+    # The checkout passes every identity check and is removed just before the
+    # transport writes. Recreating its path would deliver the output into a directory
+    # that is not the checkout, so the pull fails instead.
+    local, remote, transport, backup = setup(tmp_path)
+    pre = reconcile(local, remote, transport, backup)
+    target = Path(remote) / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("remote result")
+    real_pull = transport.pull_file
+
+    def removed_then_pulled(remote_path, local_path, **kwargs):
+        local.rename(local.with_name("archived"))
+        return real_pull(remote_path, local_path, **kwargs)
+
+    monkeypatch.setattr(transport, "pull_file", removed_then_pulled)
+    with pytest.raises(TransportError):
+        postrun_pullback(
+            transport=transport, local_root=local, remote_root=remote, excludes=[],
+            hash_below_bytes=1000, pre_remote_manifest=pre.remote_manifest,
+            pre_local_manifest=pre.local_manifest, backup_root=backup,
+            conflict_remote_root=tmp_path / "conflicts",
+        )
+    assert not local.exists()
+    assert not (local.with_name("archived") / rel).exists()

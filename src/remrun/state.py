@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -797,16 +798,28 @@ def local_write_lock(
     Acquisition order: a run's project lock (or its per-run lock) first, then this one.
     Its holder takes no other lock, so the two never wait on each other.
     """
-    root = Path(local_root).resolve()
-    info = root.stat()
-    if info.st_ino:
-        key = f"dev {info.st_dev} ino {info.st_ino}"
-    else:
-        # The filesystem reports no file identity, so two spellings of one directory
-        # cannot be told apart: every project root on that device shares one lock.
-        # Conservative (unrelated projects there serialize their writes), never split.
-        key = f"dev {info.st_dev} without file identity"
+    key = directory_identity(local_root)
     return ProjectLock(f"{key} local writes", "local", state_root, report=report)
+
+
+def directory_identity(path: Path) -> str:
+    """A directory's filesystem identity: its device and inode.
+
+    Every spelling of one directory (``proj`` and ``PROJ`` on a case-insensitive
+    filesystem, a symlinked path) has one identity, and a directory later created at
+    the same path has another. Raises ``OSError`` when the path is missing or is not
+    a directory.
+    """
+    info = Path(path).resolve().stat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(f"{path} is not a directory")
+    if info.st_ino:
+        return f"dev {info.st_dev} ino {info.st_ino}"
+    # The filesystem reports no file identity, so its directories cannot be told
+    # apart: they all share one identity. Conservative for the write lock (unrelated
+    # projects there serialize their writes), and on such a filesystem a directory
+    # replaced at the same path cannot be detected.
+    return f"dev {info.st_dev} without file identity"
 
 
 # --- retention ---------------------------------------------------------------

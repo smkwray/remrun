@@ -45,7 +45,9 @@ from .transfer_plan import (
     ABORT_CONFLICT, DELETE_LOCAL, DELETE_REMOTE, NONE, PULL, PUSH,
     ClassifiedPath, compare_manifests,
 )
-from .transport import PullDestination, TransportError, make_transport, transfer_batches
+from .transport import (
+    PullDestination, TransportError, make_local_parents, make_transport, transfer_batches,
+)
 
 # Exit codes mirror cli.py.
 EXIT_OK = 0
@@ -439,7 +441,9 @@ def run_sync_result(config: RemrunConfig, *, arg: str, device_name: str,
                     # the file, local modified it" conflict has no remote file to pull — record
                     # the conflict and leave both sides untouched (don't crash on a missing path).
                     if conflict_root is not None and remote_m.get(item.path) is not None:
-                        transport.pull_file(remote_path, conflict_root / Path(item.path))
+                        saved = conflict_root / Path(item.path)
+                        saved.parent.mkdir(parents=True, exist_ok=True)
+                        transport.pull_file(remote_path, saved)
                     result.conflicts.append(item.path)
             for batch in transfer_batches([p.path for p in pulls], remote_m):
                 destinations = {
@@ -447,6 +451,10 @@ def run_sync_result(config: RemrunConfig, *, arg: str, device_name: str,
                                          incoming=remote_m[rel])
                     for rel in batch
                 }
+                # A pull writes only into existing directories, and sync never
+                # recreates a missing local root: only the levels beneath it are made.
+                for rel in batch:
+                    make_local_parents(mapping.local_root, rel)
                 outcomes = transport.pull_files(remote_root, mapping.local_root, batch,
                                                 destinations=destinations)
                 groups = {"pulled": result.pulled, "skipped": result.skipped,

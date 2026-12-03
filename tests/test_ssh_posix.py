@@ -645,6 +645,7 @@ def test_pull_files_extracts_tar_archive(monkeypatch, tmp_path: Path):
             tf.addfile(info, io.BytesIO(data))
     monkeypatch.setattr(t, "_run", Recorder(lambda a, i: cp(0, archive.read_bytes())))
     out = tmp_path / "out"
+    (out / "sub").mkdir(parents=True)  # a pull writes only into existing directories
     t.pull_files("/root/out", out, ["a.txt", "sub/b.txt"])
     program, header, payload = split_stdin(t._run.calls[-1]["input"])
     assert "tarfile" in program and payload == b""
