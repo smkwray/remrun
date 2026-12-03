@@ -152,22 +152,26 @@ def test_pull_file_streams_to_verified_temp(transport, monkeypatch, tmp_path, fa
     assert set(tmp_path.iterdir()) == {source, destination}
 
 
-@pytest.mark.parametrize("locked_attempts", [2, 99])
-def test_windows_rollback_restores_the_destination(tmp_path, locked_attempts):
+@pytest.mark.parametrize("scenario", ["transient lock", "held lock", "refused"])
+def test_windows_rollback_reports_where_the_original_is(tmp_path, scenario):
     """ReplaceFileW error 1177 leaves the original at the backup name and no file at
-    the destination. A transient lock on the backup must not leave it that way."""
+    the destination. A transient lock on the backup must not leave it that way, and the
+    error must say where the original is: restored, still at the backup, or untouched."""
     from remrun.transport import _MATERIALIZE_INPUT_PROG
 
     destination = tmp_path / "output.bin"
     destination.write_bytes(b"original")
-    # Run the receiver with the documented 1177 layout; the rollback meets a lock.
+    locked_attempts = {"transient lock": 2, "held lock": 99, "refused": 0}[scenario]
+    # Run the receiver as on Windows with the documented 1177 layout (or a plain
+    # refusal); the rollback meets a lock.
     injection = f"""
 import ctypes, os, sys, time
 from types import SimpleNamespace
 real_rename = os.rename
 attempts = []
 def replace(dest, tmp, backup, flags, *unused):
-    real_rename(dest, backup)
+    if {scenario != "refused"}:
+        real_rename(dest, backup)
     print('merge flags', flags, file=sys.stderr)
     return 0
 def move(source, target, flags=None):
@@ -185,18 +189,20 @@ ctypes.WinError = lambda: OSError('winerror 1177' if not attempts else 'sharing 
 os.rename = lambda source, target: move(source, target)
 time.sleep = lambda seconds: None
 """
-    script = injection + _MATERIALIZE_INPUT_PROG.replace("metadata and os.name=='nt'", "metadata")
+    script = injection + _MATERIALIZE_INPUT_PROG.replace("NT = os.name == 'nt'", "NT = True")
     proc = subprocess.run([sys.executable, "-c", script, str(destination), "3", "", "1", "420"],
                           input=b"new", capture_output=True)
-    assert proc.returncode and b"1177" in proc.stderr and b"merge flags 0" in proc.stderr
-    if locked_attempts == 2:
-        assert destination.read_bytes() == b"original"
-        assert not list(tmp_path.glob("*.bak"))
-    else:
+    error = proc.stderr.decode()
+    assert proc.returncode and "1177" in error and "merge flags 0" in error
+    if scenario == "held lock":
         backup, = tmp_path.glob("*.bak")
         assert not destination.exists() and backup.read_bytes() == b"original"
-        assert f"original at {backup}" in proc.stderr.decode()
-        assert b"sharing violation" in proc.stderr
+        assert f"the original remains at {backup}" in error and "sharing violation" in error
+        return
+    assert destination.read_bytes() == b"original"
+    assert not list(tmp_path.glob("*.bak")) and ".bak" not in error
+    assert ("the original was restored" if scenario == "transient lock"
+            else "the destination is unchanged") in error
 
 
 def test_early_pipe_close_preserves_receiver_error(transport, tmp_path, monkeypatch):
@@ -516,3 +522,40 @@ def test_batch_push_reclaims_abandoned_stages(tmp_path):
 
     _local_pipe_posix().push_files(local, str(remote), ["a.txt", "b.txt"], expected={})
     assert sorted(path.name for path in remote.iterdir()) == sorted(["a.txt", "b.txt", held.name])
+
+
+def test_receivers_reclaim_stages_left_by_earlier_versions(tmp_path):
+    """Earlier receivers named stages without a full owner. One that names this host and
+    a pid that is gone, or that was last written before this machine booted, is
+    reclaimed; a recovery backup and one a live writer may still hold are kept."""
+    import socket
+    import time
+
+    from remrun.transport import _MATERIALIZE_INPUT_PROG
+
+    lib = _stage_owner()
+    host = hashlib.sha256(socket.gethostname().encode()).hexdigest()[:16]
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    boot = lib["booted"]()
+    assert boot is not None
+    live = f".remrun-input-{host}-{os.getpid()}-{'4' * 32}.tmp"
+    stages = {
+        f".remrun-input-{host}-{dead.pid}-{'1' * 32}.tmp": time.time() - 2 * 86400,
+        f".remrun-input-{host}-{os.getpid()}-{'2' * 32}.tmp": boot - 120,
+        ".remrun-input-ab12cd_3.tmp": boot - 120,
+        ".remrun-tar-ab12cd_3.tmp": boot - 120,
+        f".remrun-tar-{'3' * 32}.tmp": boot - 120,
+    }
+    backup = f".remrun-input-{host}-{dead.pid}-{'5' * 32}.tmp.bak"
+    for name, mtime in [*stages.items(), (backup, 1.0)]:
+        (tmp_path / name).write_bytes(b"partial")
+        os.utime(tmp_path / name, (mtime, mtime))
+
+    subprocess.run([sys.executable, "-c", _MATERIALIZE_INPUT_PROG, str(tmp_path / "out"), "1", ""],
+                   input=b"x", check=True, stdout=subprocess.DEVNULL)
+    assert {path.name for path in tmp_path.iterdir()} == {"out", backup}
+    # A live writer's stage, written since this boot, is never reclaimed.
+    lib["booted"] = lambda: time.time() - 10 * 86400
+    assert not lib["abandoned"](live, time.time() - 2 * 86400)
+    assert lib["abandoned"](live, time.time() - 11 * 86400)

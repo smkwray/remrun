@@ -3380,7 +3380,7 @@ _READ_SMALL_FILE_PROG = (
 # Target-side helpers shared by the receive and archive programs. A directory is a
 # descriptor on POSIX and a path on Windows, which has no ``dir_fd``.
 _TRANSFER_LIB = r"""
-import hashlib, json, os, re, stat, struct, sys, tarfile, time, uuid
+import hashlib, json, os, re, socket, stat, struct, sys, tarfile, time, uuid
 NT = os.name == 'nt'
 BINARY = getattr(os, 'O_BINARY', 0)
 NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
@@ -3525,11 +3525,69 @@ def alive(pid):
     except PermissionError:
         pass
     return True
+def replace_file(d, name, leaf):
+    # On Windows ReplaceFileW keeps the replaced file's ACLs. Its error 1177 leaves the
+    # original at the backup name, which a scanner can briefly lock: restore it.
+    src, src_dir = at(d, name)
+    dst, dst_dir = at(d, leaf)
+    if not NT or not os.path.isfile(dst):
+        os.replace(src, dst, src_dir_fd=src_dir, dst_dir_fd=dst_dir)
+        return
+    import ctypes
+    kernel = ctypes.windll.kernel32
+    backup = src + '.bak'
+    if kernel.ReplaceFileW(dst, src, backup, 0, None, None):
+        try:
+            os.unlink(backup)
+        except OSError:
+            pass
+        return
+    error = ctypes.WinError()
+    if os.path.exists(backup) and not os.path.lexists(dst):
+        for delay in (0, .05, .1, .2, .4, .8, 1.6):
+            time.sleep(delay)
+            if kernel.MoveFileExW(backup, dst, 0):
+                raise OSError(f'{error}; replacement failed; the original was restored')
+        raise OSError(f'{error}; rollback failed: {ctypes.WinError()}; '
+                      f'the original remains at {backup}')
+    kept = f'; a copy remains at {backup}' if os.path.lexists(backup) else ''
+    raise OSError(f'{error}; replacement failed; the destination is unchanged{kept}')
 HOST = _token(_machine())
 BOOT = _token(_read('/proc/sys/kernel/random/boot_id'))
 OWNER = '%s-%s-%d-%d' % (HOST, BOOT, os.getpid(), started(os.getpid()) or 0)
 STAGE = re.compile(r'\.remrun-stage-([0-9a-f]{16}|0)-([0-9a-f]{16}|0)-([1-9][0-9]{0,9})-([0-9]{1,20})-[0-9a-f]{32}\.tmp')
-def abandoned(name):
+def booted():
+    # This machine's boot on the wall clock, or None when unproven.
+    try:
+        if sys.platform.startswith('linux'):
+            return time.time() - float(_read('/proc/uptime').split()[0])
+        import ctypes
+        if sys.platform == 'darwin':
+            value, size = (ctypes.c_int64 * 2)(), ctypes.c_size_t(16)
+            if ctypes.CDLL(None).sysctlbyname(b'kern.boottime', value, ctypes.byref(size), None,
+                                              ctypes.c_size_t(0)) == 0:
+                return float(value[0])
+        if NT:
+            kernel = ctypes.windll.kernel32
+            kernel.GetTickCount64.restype = ctypes.c_uint64
+            return time.time() - kernel.GetTickCount64() / 1000.0
+    except Exception:
+        pass
+    return None
+# Stages of earlier receivers. One that names this host and a pid that is gone, or any
+# one last written before this machine's boot, has no live writer here. A directory
+# that several machines share can still hold one another machine writes; that writer
+# would have been idle since before this boot and for a day.
+LEGACY = re.compile(r'\.remrun-(?:input-([0-9a-f]{16})-([1-9][0-9]{0,9})-[0-9a-f]{32}'
+                    r'|input-[a-z0-9_]{8}|tar-[a-z0-9_]{8}|tar-[0-9a-f]{32})\.tmp')
+def abandoned(name, mtime=None):
+    legacy = LEGACY.fullmatch(name)
+    if legacy:
+        boot = booted()
+        if boot is not None and mtime is not None and mtime < boot - 60:
+            return True
+        return legacy[1] == hashlib.sha256(socket.gethostname().encode()).hexdigest()[:16] and \
+            int(legacy[2]) <= 0x7fffffff and alive(int(legacy[2])) is False
     match = STAGE.fullmatch(name)
     if not match:
         return False
@@ -3554,7 +3612,8 @@ def stage(d):
             for entry in entries:
                 try:
                     info = entry.stat(follow_symlinks=False)
-                    if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff and abandoned(entry.name):
+                    if (stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff
+                            and abandoned(entry.name, info.st_mtime)):
                         path, path_dir = at(d, entry.name)
                         os.unlink(path, dir_fd=path_dir)
                 except FileNotFoundError:
@@ -3574,7 +3633,7 @@ _MATERIALIZE_INPUT_PROG = _TRANSFER_LIB + (
     "parent=os.path.dirname(dest) or '.';os.makedirs(parent,exist_ok=True)\n"
     "d=parent if NT else os.open(parent,os.O_RDONLY|os.O_DIRECTORY)\n"
     "try:name,fd=stage(d)\n"
-    "finally:close(d)\n"
+    "except BaseException:close(d);raise\n"
     "tmp=os.path.join(parent,name)\n"
     "h=hashlib.sha256();count=0\n"
     "try:\n"
@@ -3591,26 +3650,10 @@ _MATERIALIZE_INPUT_PROG = _TRANSFER_LIB + (
     f"  sys.stderr.write('{_INPUT_IDENTITY_MISMATCH}\\n');raise SystemExit(47)\n"
     " if metadata:\n"
     "  ns=int(metadata[0]);os.utime(tmp,ns=(ns,ns))\n"
-    " if metadata and os.name=='nt':\n"
-    "  if os.path.isfile(dest):\n"
-    # Preserve the Windows File.Replace metadata merge (including destination ACLs).
-    "   import ctypes\n"
-    "   kernel=ctypes.windll.kernel32\n"
-    "   backup=tmp+'.bak'\n"
-    "   if not kernel.ReplaceFileW(dest,tmp,backup,0,None,None):\n"
-    "    error=ctypes.WinError()\n"
-    # Error 1177 leaves the original at the backup name; a scanner can briefly lock it.
-    "    if os.path.exists(backup) and not os.path.lexists(dest):\n"
-    "     for delay in (0,.05,.1,.2,.4,.8,1.6):\n"
-    "      time.sleep(delay)\n"
-    "      if kernel.MoveFileExW(backup,dest,0):break\n"
-    "     else:\n"
-    "      raise OSError(f'{error}; rollback failed: {ctypes.WinError()}; original at {backup}')\n"
-    "    raise OSError(f'{error}; replacement failed; backup path: {backup}') from error\n"
-    "   try:os.unlink(backup)\n"
-    "   except OSError:pass\n"
-    "  else:os.rename(tmp,dest)\n"
-    " else:os.replace(tmp,dest)\n"
+    " try:\n"
+    "  if metadata:replace_file(d,name,os.path.basename(dest))\n"
+    "  else:os.replace(tmp,dest)\n"
+    " finally:close(d)\n"
     " try:\n"
     "  d=os.open(parent,os.O_RDONLY)\n"
     "  try:os.fsync(d)\n"
