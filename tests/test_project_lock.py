@@ -507,3 +507,27 @@ def test_a_lock_whose_metadata_rename_fails_leaves_nothing_behind(tmp_path: Path
     assert not lock.path.exists()
     monkeypatch.setattr(Path, "replace", real_replace)
     ProjectLock("proj", "MACBOX", state_root=tmp_path).acquire().release()
+
+
+def test_a_lock_survives_its_idle_folder_being_pruned_while_it_is_taken(
+    tmp_path: Path, monkeypatch
+):
+    """Pruning removes a run's empty lock folder with a plain rmdir. If that lands just
+    after an acquirer made the folder and before its first write there, the acquirer
+    makes the folder again: a concurrent acquisition is never broken."""
+    lock = ProjectLock("proj commit run run-a", "MACBOX", state_root=tmp_path, run_id="run-a")
+    real_write = Path.write_text
+    pruned: list[Path] = []
+
+    def write_text(self, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        if self.name.startswith(".guard-") and not pruned:
+            pruned.append(self.parent)
+            self.parent.rmdir()
+        return real_write(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    lock.acquire()
+
+    assert pruned == [lock.root]
+    assert lock.path.is_dir()
+    lock.release()

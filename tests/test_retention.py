@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -8,6 +9,7 @@ import pytest
 
 from remrun.config import RemrunConfig, load_retention
 from remrun.state import (
+    ProjectLock,
     RetentionPolicy,
     cap_text,
     parse_run_timestamp,
@@ -250,3 +252,51 @@ def test_an_abandoned_run_is_aged_from_its_abandonment(tmp_path: Path):
     (d / "summary.json").write_text(json.dumps(summary))
     prune_state(POLICY, now=NOW, state_root=tmp_path, older_than_days=30)
     assert not d.exists()
+
+
+# --- run lock folders --------------------------------------------------------------
+
+def test_prune_removes_a_runs_idle_empty_lock_folders_and_nothing_else(tmp_path: Path):
+    """Every untransferred or commit run takes a lock of its own, which leaves a folder
+    behind. Pruning removes a run's empty lock folders once they have been idle an hour,
+    so thousands of runs never leave thousands of folders. A fresh folder, one holding a
+    lock, and the project's own lock folder stay."""
+    now = datetime.now(timezone.utc)
+
+    def run(suffix: str) -> str:
+        run_id = now.strftime("%Y%m%dT%H%M%SZ") + f"-MACBOX-proj-{suffix}"
+        (tmp_path / "runs" / run_id).mkdir(parents=True)
+        (tmp_path / "runs" / run_id / "summary.json").write_text(
+            json.dumps({"run_id": run_id, "project_id": "proj"}))
+        return run_id
+
+    def lock_folder(run_id: str, kind: str = "commit run", *, hold: bool = False) -> Path:
+        # The keys a commit run's own lock and its cancel's lock are taken under.
+        lock = ProjectLock(f"proj {kind} {run_id}", "MACBOX",
+                           state_root=tmp_path, run_id=run_id).acquire()
+        if not hold:
+            lock.release()
+        return lock.root
+
+    idle, fresh, held = run("aaaaaa"), run("bbbbbb"), run("cccccc")
+    idle_folders = [lock_folder(idle), lock_folder(idle, "cancel")]
+    fresh_folder = lock_folder(fresh)
+    held_folder = lock_folder(held, hold=True)
+    project = ProjectLock("proj", "MACBOX", state_root=tmp_path).acquire()
+    project.release()
+    old = now.timestamp() - 2 * 3600  # idle for two hours
+    for folder in [*idle_folders, held_folder, project.root]:
+        os.utime(folder, (old, old))
+
+    report = prune_state(POLICY, state_root=tmp_path, dry_run=True)
+    assert sorted(line for line in report.details if "idle run lock" in line) == sorted(
+        f"remove {folder.relative_to(tmp_path).as_posix()} (idle run lock)"
+        for folder in idle_folders
+    )
+    assert all(folder.is_dir() for folder in idle_folders)
+
+    prune_state(POLICY, state_root=tmp_path)
+    assert not any(folder.exists() for folder in idle_folders)
+    assert fresh_folder.is_dir() and held_folder.is_dir() and project.root.is_dir()
+    assert (held_folder / "whole.lock").is_dir()
+    lock_folder(idle)  # the run's lock can still be taken afterwards

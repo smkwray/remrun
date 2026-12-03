@@ -114,6 +114,7 @@ from .state import (
     read_manifest,
     read_unknown_completion_hazard,
     run_dir,
+    run_lock_key,
     unknown_completion_fences,
     utc_now_iso,
     write_baseline,
@@ -5038,10 +5039,9 @@ def _run_lock(
 
 def _run_lock_key(project_id: str, transfer_mode: str, run_id: str) -> str:
     """Whose lock ``_run_lock`` takes: the project's own for an ordinary run."""
-    if transfer_mode == "safe":
-        return project_id
-    kind = "untransferred" if transfer_mode == "none" else transfer_mode
-    return f"{project_id} {kind} run {run_id}"
+    return project_id if transfer_mode == "safe" else run_lock_key(
+        project_id, transfer_mode, run_id
+    )
 
 
 def _durable_record_token(record: dict[str, object]) -> str:
@@ -6305,7 +6305,7 @@ def _durable_observation(record: dict[str, object], plan: RunPlan) -> JobObserva
 
 
 def _cancel_lock(project_id: str, target: str, run_id: str, reporter: Reporter) -> ProjectLock:
-    return ProjectLock(f"{project_id} cancel {run_id}", target, run_id=run_id,
+    return ProjectLock(run_lock_key(project_id, "cancel", run_id), target, run_id=run_id,
                        report=reporter.event)
 
 

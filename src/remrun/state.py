@@ -553,6 +553,24 @@ class LockError(RuntimeError):
         self.waitable = waitable
 
 
+def lock_folder(key: str, state_root: Path | None = None) -> Path:
+    """The folder that holds every lock taken under ``key`` (see ``ProjectLock``)."""
+    digest = hashlib.sha256(key.encode()).hexdigest()[:16]
+    return (state_root or default_state_root()) / "locks" / "project" / digest
+
+
+def run_lock_key(project_id: str, kind: str, run_id: str) -> str:
+    """The key of a lock taken for one run alone: ``kind`` is the run's transfer mode,
+    ``none`` or ``commit``, for whoever drives the run, or ``cancel`` for its cancel."""
+    if kind == "cancel":
+        return f"{project_id} cancel {run_id}"
+    return f"{project_id} {'untransferred' if kind == 'none' else kind} run {run_id}"
+
+
+# A run's own lock folder, once empty and left alone this long, is removed by pruning.
+RUN_LOCK_IDLE_SECONDS = 3600
+
+
 class ProjectLock:
     """Filesystem lock keyed by project and optional write scope.
 
@@ -576,8 +594,7 @@ class ProjectLock:
                  abandon_expired: Callable[[dict[str, Any]], object] | None = None) -> None:
         root = state_root or default_state_root()
         self.state_root = root
-        project_key = hashlib.sha256(project_id.encode()).hexdigest()[:16]
-        self.root = root / "locks" / "project" / project_key
+        self.root = lock_folder(project_id, root)
         scope_name = scope or "project"
         scope_key = hashlib.sha256(scope_name.encode()).hexdigest()[:16]
         self.path = (
@@ -598,9 +615,19 @@ class ProjectLock:
         token = secrets.token_hex(16)
         staged = self.root / f".guard-{token}.tmp"
         pid = os.getpid()
+        record = json.dumps({"pid": pid, "start": started(pid), "token": token,
+                             "acquired_at": utc_now_iso()})
         try:
-            staged.write_text(json.dumps({"pid": pid, "start": started(pid), "token": token,
-                                          "acquired_at": utc_now_iso()}), encoding="utf-8")
+            for attempt in range(5):
+                # Pruning removes an idle run's empty lock folder; one that goes between
+                # making it and this first write inside it is made again.
+                self.root.mkdir(parents=True, exist_ok=True)
+                try:
+                    staged.write_text(record, encoding="utf-8")
+                    break
+                except FileNotFoundError:
+                    if attempt == 4:
+                        raise
             yield staged
         finally:
             staged.unlink(missing_ok=True)
@@ -610,7 +637,6 @@ class ProjectLock:
         it exists, so a guard left by a holder that died is reclaimed like a lock."""
         from .transport import _install_output_no_replace
 
-        self.root.mkdir(parents=True, exist_ok=True)
         deadline = time.time() + 5.0
         with self._staged_guard_record() as staged:
             while True:
@@ -1029,6 +1055,33 @@ def _abandoned_at(summary: object) -> datetime | None:
     return when.replace(tzinfo=timezone.utc)
 
 
+def _idle_run_lock_folders(
+    run_id: str, summary: object, root: Path, now: datetime
+) -> list[Path]:
+    """The run's own lock folders (``run_lock_key``) that are empty and have been left
+    alone for ``RUN_LOCK_IDLE_SECONDS``. A project's own lock folder is never one."""
+    if not isinstance(summary, dict):
+        return []
+    project_id = summary.get("project_id")
+    plan = summary.get("plan")
+    project = plan.get("project") if isinstance(plan, dict) else None
+    if not isinstance(project_id, str) and isinstance(project, dict):
+        project_id = project.get("project_id")
+    if not isinstance(project_id, str) or not project_id:
+        return []
+    idle: list[Path] = []
+    for kind in ("none", "commit", "cancel"):
+        folder = lock_folder(run_lock_key(project_id, kind, run_id), root)
+        try:
+            if (now.timestamp() - folder.stat().st_mtime < RUN_LOCK_IDLE_SECONDS
+                    or any(folder.iterdir())):
+                continue
+        except OSError:
+            continue
+        idle.append(folder)
+    return idle
+
+
 def run_is_failed(summary: dict[str, Any] | None) -> bool:
     if not summary:
         return False
@@ -1050,6 +1103,8 @@ def prune_state(
     exempt_run_ids: Iterable[str] = (),
 ) -> PruneReport:
     """Prune the run journal under the state root.
+
+    Each run's own lock folders go once empty and idle (``_idle_run_lock_folders``).
 
     Modes (first that applies wins per run):
     - ``keep=N``: protect the newest N runs, delete the rest entirely.
@@ -1080,6 +1135,13 @@ def prune_state(
         age_days = (now - ts).days if ts else None
         summary = read_json(d / "summary.json")
         failed = run_is_failed(summary)
+        for folder in _idle_run_lock_folders(d.name, summary, root, now):
+            if not dry_run:
+                try:
+                    folder.rmdir()  # refused, harmlessly, if a lock was taken there meanwhile
+                except OSError:
+                    continue
+            report.details.append(f"remove {folder.relative_to(root).as_posix()} (idle run lock)")
 
         delete_whole = False
         trim_heavy = False
