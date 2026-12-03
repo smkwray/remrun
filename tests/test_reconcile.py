@@ -1072,6 +1072,9 @@ class _ScriptedRemote:
     def manifest(self, remote_root, excludes, hash_below_bytes, include_paths=()):  # noqa: ANN001
         return dict(self.post)
 
+    def remote_path_exists(self, path: str) -> bool:
+        return True
+
     def remote_join(self, root: str, rel: str) -> str:
         return f"{root}/{rel}"
 
@@ -1942,3 +1945,37 @@ def test_partial_pullback_says_exactly_what_landed(tmp_path):
     assert partial.pulled == ["out/keep.txt", "out/part-0000.csv"]
     assert partial.failed == ["out/part-0001.csv"] and partial.next_baseline is None
     assert not (local / "out" / "part-0001.csv").exists()
+
+
+def test_pullback_refuses_a_missing_target_root(tmp_path: Path):
+    """A target root that vanished lists as empty. That is never every file deleted:
+    the pullback stops and the unchanged local files stay."""
+    import shutil
+
+    local, root, transport, backup = setup(tmp_path)
+    (local / "keep.txt").write_text("unchanged")
+    pre = reconcile(local, root, transport, backup)
+    shutil.rmtree(root)
+    with pytest.raises(TransportError, match="project root .* is missing; nothing was deleted"):
+        postrun_pullback(
+            transport=transport, local_root=local, remote_root=root, excludes=[],
+            hash_below_bytes=1000, pre_remote_manifest=pre.remote_manifest,
+            pre_local_manifest=pre.local_manifest, backup_root=backup,
+            conflict_remote_root=tmp_path / "conflicts",
+        )
+    assert (local / "keep.txt").read_text() == "unchanged"
+
+
+@pytest.mark.parametrize("stored", ["null", "{}", "not json", '{"version": 1}'])
+def test_stored_manifests_and_baselines_never_read_as_empty(tmp_path: Path, stored: str):
+    from remrun.state import ManifestFormatError, baseline_dir, read_baseline, read_manifest
+
+    (tmp_path / "manifest.json").write_text(stored)
+    with pytest.raises(ManifestFormatError):
+        read_manifest(tmp_path / "manifest.json")
+    baseline = baseline_dir("TARGET", "project", tmp_path) / "baseline.json"
+    baseline.parent.mkdir(parents=True)
+    baseline.write_text(stored)
+    with pytest.raises(ManifestFormatError):
+        read_baseline("TARGET", "project", tmp_path)
+    assert read_manifest(tmp_path / "absent.json") == {}

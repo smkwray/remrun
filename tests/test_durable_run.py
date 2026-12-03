@@ -2422,3 +2422,27 @@ def test_logs_that_fail_to_journal_keep_the_target_record(durable_env, monkeypat
     assert (durable_env["state"] / "runs" / run_id / "stdout.log").read_text() == fake.stdout
     assert (project / "result.txt").read_text() == "remote result"
     assert fake.cleanup_calls == 1
+
+
+@pytest.mark.parametrize(("record", "stored"), [
+    ("completion_remote_manifest.json", "null"),
+    ("pre_local_manifest.json", "{}"),
+])
+def test_malformed_stored_run_record_keeps_the_fence_and_deletes_nothing(
+    durable_env, monkeypatch, capsys, record, stored,
+):
+    """A stored manifest of the run that does not parse as a complete one (JSON null
+    reads as no files) must not attribute anything: resume fails delivery, writes its
+    summary, keeps the fence, and deletes no unchanged local file."""
+    project = durable_env["project"]
+    (project / "keep.txt").write_text("unchanged")
+    fake, run_id = _finished_detached_run(durable_env, monkeypatch)
+    (durable_env["state"] / "runs" / run_id / record).write_text(stored)
+    assert main(["resume", run_id]) == cli.EXIT_TRANSFER
+    assert "malformed" in capsys.readouterr().err
+    assert (project / "keep.txt").read_text() == "unchanged"
+    assert not (project / "result.txt").exists()
+    summary = _summary(durable_env["state"], run_id)
+    assert (summary["phase"], summary["completion_state"]) == ("pullback", "finalization_failed")
+    assert fake.cleanup_calls == 0
+    assert _project_fences(durable_env["state"])

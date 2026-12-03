@@ -858,6 +858,19 @@ def _strong_remote_hash(transport: BaseTransport, remote_path: str, listed: File
     return digest
 
 
+def _require_listed_root(
+    transport: BaseTransport, remote_root: str, listing: Manifest, before: Manifest,
+) -> None:
+    """A listing with nothing in it, where files were listed before, may only mean they
+    were deleted when the target confirms the root itself still exists: the manifest
+    runner lists a missing root as empty, and that must never read as every file
+    deleted."""
+    if not listing and before and not transport.remote_path_exists(remote_root):
+        raise TransportError(
+            f"the target's project root {remote_root} is missing; nothing was deleted"
+        )
+
+
 def completion_manifest(
     *,
     transport: BaseTransport,
@@ -877,6 +890,7 @@ def completion_manifest(
     hash and is handled by the pullback as usual.
     """
     post = _remote_manifest(transport, remote_root, excludes, hash_below_bytes, include_paths)
+    _require_listed_root(transport, remote_root, post, pre_remote_manifest)
     changed, _ = diff_remote_changes(pre_remote_manifest, post)
     for rel in changed:
         if post[rel].sha256 is None:
@@ -980,6 +994,7 @@ def postrun_pullback(
     post_remote = post_remote_manifest if post_remote_manifest is not None else _remote_manifest(
         transport, remote_root, excludes, hash_below_bytes, include_paths, unhashed
     )
+    _require_listed_root(transport, remote_root, post_remote, pre_remote_manifest)
     changed, deleted = diff_remote_changes(pre_remote_manifest, post_remote)
     if within is not None:
         result.outside = [

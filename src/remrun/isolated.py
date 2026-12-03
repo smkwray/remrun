@@ -46,6 +46,7 @@ from .planner import paths_overlap
 from .reconcile import PullbackResult, postrun_pullback
 from .remote.runner import INPUT_STAGED
 from .state import (
+    ManifestFormatError,
     RetentionPolicy,
     UnknownCompletionHazardError,
     _safe_component,
@@ -1232,6 +1233,10 @@ def finalize_commit_outputs(
             unhashed=plan.excludes,
             report=report,
         )
+    except ManifestFormatError as exc:
+        # A malformed launch record cannot attribute outputs: nothing is delivered.
+        retain_commit_work(plan, run_id, work, f"pullback failed: {exc}", report)
+        raise TransportError(f"a stored launch manifest is malformed: {exc}") from exc
     except TransportError as exc:
         retain_commit_work(plan, run_id, work, f"pullback failed: {exc}", report)
         raise

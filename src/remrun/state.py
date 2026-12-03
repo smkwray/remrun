@@ -202,10 +202,20 @@ def write_manifest(path: Path, manifest: Manifest) -> None:
     write_json(path, manifest_to_json(manifest))
 
 
+def _read_record(path: Path) -> object:
+    """A stored JSON record that exists; unreadable or invalid JSON is malformed."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ManifestFormatError(f"{path} is not valid JSON: {exc}") from exc
+
+
 def read_manifest(path: Path) -> Manifest:
-    """A stored manifest; a missing file is an empty one, a malformed one raises."""
-    data = read_json(path)
-    return {} if data is None else manifest_from_json(data)
+    """A stored manifest; a missing file is an empty one. Anything else, JSON ``null``
+    included, must be a complete manifest or ``ManifestFormatError`` is raised."""
+    if not path.exists():
+        return {}
+    return manifest_from_json(_read_record(path))
 
 
 # --- baselines (previous manifests, per target+project) ----------------------
@@ -224,9 +234,9 @@ def read_baseline(
     legacy split ``local.json``/``remote.json`` is no longer read (treated as absent →
     re-learned, which is safe since baselines are regenerable)."""
     d = baseline_dir(target, project_id, state_root)
-    data = read_json(d / "baseline.json")
-    if data is None:
+    if not (d / "baseline.json").exists():
         return None, None
+    data = _read_record(d / "baseline.json")
     if not isinstance(data, dict):
         raise ManifestFormatError(f"baseline {d / 'baseline.json'} is not a record")
     return manifest_from_json(data.get("local")), manifest_from_json(data.get("remote"))

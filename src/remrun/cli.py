@@ -94,6 +94,7 @@ from .resource_probe import probe_target_resources, unavailable_snapshot
 from .runenv import RunEnv, local_command_env, resolve_run_env, with_venv
 from .scopes import configured_scope_names
 from .state import (
+    ManifestFormatError,
     ProjectLock,
     LockError,
     RetentionPolicy,
@@ -5153,8 +5154,6 @@ def _finalize_durable_run(
             cleanup_complete=guard_result.get("cleanup_complete"),
         )
 
-    pre_local = read_manifest(rdir / "pre_local_manifest.json")
-    pre_remote = read_manifest(rdir / "pre_remote_manifest.json")
     backup_root = conflict_dir(run_id) / "backup"
     post = None
     commit_final = None
@@ -5207,6 +5206,13 @@ def _finalize_durable_run(
         write_json(summary_path, summary)
         return failed_exit
 
+    try:
+        pre_local = read_manifest(rdir / "pre_local_manifest.json")
+        pre_remote = read_manifest(rdir / "pre_remote_manifest.json")
+    except ManifestFormatError as exc:
+        # A malformed launch record attributes nothing: deliver and delete nothing, and
+        # keep the fence so the outputs stay protected.
+        return delivery_failed(f"a stored run manifest is malformed: {exc}")
     if untransferred:
         # No launch manifests exist for this run (both read back empty), so a pullback
         # here would treat every target path as a command output. Outputs stay put.
@@ -5271,6 +5277,8 @@ def _finalize_durable_run(
                 report=reporter.event,
                 post_remote_manifest=read_manifest(completion_path),
             )
+        except ManifestFormatError as exc:
+            return delivery_failed(f"the run's completion record is malformed: {exc}")
         except TransportError as exc:
             return delivery_failed(str(exc), settled=_settled_pullback(exc))
         write_manifest(rdir / "post_remote_manifest.json", post.post_remote_manifest)
