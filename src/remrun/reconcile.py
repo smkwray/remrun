@@ -11,7 +11,7 @@ from typing import Callable, Iterator
 from .config import case_insensitive, casefold_collisions, current_os_key, device_os_key
 from .manifest import (
     FileEntry, Manifest, ManifestError, build_manifest, path_within, sha256_file,
-    should_exclude,
+    should_exclude, stat_identity,
 )
 from .transfer_plan import (
     ABORT_CONFLICT,
@@ -241,7 +241,22 @@ def _fresh_local_entry(path: Path, *, hash_if_size: int | None) -> FileEntry | N
         ) from exc
     except OSError as exc:
         raise TransportError(f"cannot hash local file {path}: {exc}") from exc
-    return FileEntry(path=path.name, kind="file", size=st.st_size, mtime_ns=st.st_mtime_ns, sha256=digest)
+    return FileEntry(path=path.name, kind="file", size=st.st_size, mtime_ns=st.st_mtime_ns,
+                     sha256=digest, identity=stat_identity(st))
+
+
+def _still_identical(path: Path, seen: FileEntry, remote_entry: FileEntry) -> FileEntry | None:
+    """The local file as it is now, when it still holds ``remote_entry``'s bytes; None
+    when it no longer can be shown to. Unmoved since ``seen`` (the same identity) keeps
+    that proof; otherwise the content is hashed again."""
+    try:
+        now = path.lstat()
+    except FileNotFoundError:
+        return None
+    if seen.identity is not None and stat_identity(now) == seen.identity:
+        return seen
+    fresh = _fresh_local_entry(path, hash_if_size=remote_entry.size)
+    return fresh if fresh is not None and _entries_content_same(fresh, remote_entry) else None
 
 
 def _build_local_manifest(
@@ -1101,10 +1116,15 @@ def postrun_pullback(
                 if local_now is not None and _entries_content_same(local_now, remote_entry):
                     # Syncthing (or another writer) delivered the output already: SKIP
                     # the pull rather than race that delivery with an identical rewrite.
-                    result.skipped_identical.append(rel)
-                    next_local[rel] = replace(local_now, path=rel)
-                    next_remote[rel] = post_remote[rel]
-                    continue
+                    # Counted, and its baseline advanced, only once a look at this point
+                    # confirms the file still holds those bytes; otherwise it is decided
+                    # below like any other change.
+                    confirmed = _still_identical(local_root / rel, local_now, remote_entry)
+                    if confirmed is not None:
+                        result.skipped_identical.append(rel)
+                        next_local[rel] = replace(confirmed, path=rel)
+                        next_remote[rel] = post_remote[rel]
+                        continue
                 if _changed_since(pre_local_manifest.get(rel), planned):
                     # Local edited during the run and differs from the remote output ->
                     # preserve both.
@@ -1130,6 +1150,9 @@ def postrun_pullback(
                 )
             except TransferIncomplete as exc:
                 failure, outcomes = exc, exc.outcomes
+            # Each member's outcome is recorded as it settled, whatever happens to the
+            # others in the batch; failures are raised only once all are recorded.
+            unverified: list[str] = []
             for rel in pulls:
                 outcome = outcomes.get(rel)
                 if outcome in (None, "failed"):
@@ -1145,13 +1168,16 @@ def postrun_pullback(
                 verify = _fresh_local_entry(local_root / rel, hash_if_size=candidates[rel].size)
                 if verify is None or not entries_same(verify, candidates[rel]):
                     result.failed.append(rel)
-                    raise TransportError(f"pull verification failed for {rel}")
+                    unverified.append(rel)
+                    continue
                 paths = result.skipped_identical if outcome == "skipped" else result.pulled
                 paths.append(rel)
                 next_local[rel] = replace(verify, path=rel)
                 next_remote[rel] = post_remote[rel]
             if failure is not None:
                 raise failure
+            if unverified:
+                raise TransportError(f"pull verification failed for {', '.join(unverified)}")
 
         for rel in deleted:
             local_path = local_root / rel

@@ -2082,3 +2082,58 @@ def test_pullback_never_creates_an_output_directory_through_a_link(tmp_path: Pat
             conflict_remote_root=tmp_path / "conflicts",
         )
     assert list(outside.iterdir()) == []
+
+
+def test_a_skip_is_counted_only_while_the_file_still_holds_the_bytes(tmp_path, monkeypatch):
+    """The post-run scan finds the output already delivered, then the file changes
+    before the pullback decides. It is not counted as already in place, and its
+    baseline does not advance: the change is handled like any other."""
+    local, root, transport, backup = setup(tmp_path)
+    dest = local / "out.txt"
+    dest.write_text("old")
+    pre = reconcile(local, root, transport, backup)
+    (Path(root) / "out.txt").write_text("new result")
+    dest.write_text("new result")  # delivered by another writer during the run
+    scan = reconcile_module._build_local_manifest
+    edited: list[bool] = []
+
+    def scan_then_edit(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        listed = scan(*args, **kwargs)
+        if not edited:
+            edited.append(True)
+            dest.write_text("my edit")
+        return listed
+
+    monkeypatch.setattr(reconcile_module, "_build_local_manifest", scan_then_edit)
+    result = postrun_pullback(
+        transport=transport, local_root=local, remote_root=root, excludes=[],
+        hash_below_bytes=1000, pre_remote_manifest=pre.remote_manifest,
+        pre_local_manifest=pre.local_manifest, backup_root=backup,
+        conflict_remote_root=tmp_path / "conflicts",
+    )
+    assert result.skipped_identical == [] and result.conflicts == ["out.txt"]
+    assert result.next_baseline is None and dest.read_text() == "my edit"
+
+
+def test_every_settled_member_is_recorded_when_an_earlier_one_fails_verification(
+    tmp_path, monkeypatch,
+):
+    """A batch installs A and B, then A fails the controller's own verification. B
+    landed, so it is reported as pulled beside A's failure."""
+    from remrun.reconcile import PullbackIncomplete
+
+    local, remote, calls, pullback = _outputs_run(tmp_path, 2)
+    transport = _pipe_transport(calls)
+    pull = transport.pull_files
+
+    def then_disturb(remote_root, local_root, rel_paths, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        outcomes = pull(remote_root, local_root, rel_paths, **kwargs)
+        (local_root / "out" / "keep.txt").write_text("changed under the pull")
+        return outcomes
+
+    transport.pull_files = then_disturb
+    with pytest.raises(PullbackIncomplete, match="pull verification failed for out/keep.txt") as caught:
+        pullback(transport)
+    partial = caught.value.partial
+    assert partial.failed == ["out/keep.txt"]
+    assert partial.pulled == ["out/part-0000.csv", "out/part-0001.csv"]
