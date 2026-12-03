@@ -2136,7 +2136,8 @@ def test_every_settled_member_is_recorded_when_an_earlier_one_fails_verification
         pullback(transport)
     partial = caught.value.partial
     assert partial.failed == ["out/keep.txt"]
-    assert partial.pulled == ["out/part-0000.csv", "out/part-0001.csv"]
+    assert partial.pulled == ["out/keep.txt", "out/part-0000.csv", "out/part-0001.csv"]
+    assert partial.next_baseline is None
 
 
 @pytest.mark.parametrize("backend", ["local-sim", "ssh-posix"])
@@ -2160,3 +2161,32 @@ def test_pullback_refuses_a_target_root_replaced_by_a_file(tmp_path, backend):
             conflict_remote_root=tmp_path / "conflicts",
         )
     assert (local / "keep.txt").read_text() == "unchanged"
+
+
+def test_a_verification_that_raises_still_lists_every_member_that_landed(tmp_path, monkeypatch):
+    """Inspecting the first installed member raises. That member fails alone, and every
+    member that landed in the batch, it included, is still listed as pulled."""
+    from remrun.reconcile import PullbackIncomplete
+
+    local, remote, calls, pullback = _outputs_run(tmp_path, 2)
+    transport = _pipe_transport(calls)
+    pull, inspect = transport.pull_files, reconcile_module._fresh_local_entry
+    pulled: list[bool] = []
+
+    def pulled_then_flag(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        outcomes = pull(*args, **kwargs)
+        pulled.append(True)
+        return outcomes
+
+    def unreadable_first(path, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        if pulled and path.name == "keep.txt":
+            raise TransportError(f"cannot hash local file {path}: I/O error")
+        return inspect(path, **kwargs)
+
+    transport.pull_files = pulled_then_flag
+    monkeypatch.setattr(reconcile_module, "_fresh_local_entry", unreadable_first)
+    with pytest.raises(PullbackIncomplete, match="pull verification failed for out/keep.txt") as caught:
+        pullback(transport)
+    partial = caught.value.partial
+    assert partial.pulled == ["out/keep.txt", "out/part-0000.csv", "out/part-0001.csv"]
+    assert partial.failed == ["out/keep.txt"]

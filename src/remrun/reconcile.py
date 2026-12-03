@@ -203,7 +203,8 @@ class PullbackResult:
     # With ``within``: command-changed or deleted paths outside it. They are neither
     # pulled nor conflicts; they stay on the remote side for the caller to judge.
     outside: list[str] = field(default_factory=list)
-    # Set only on a ``PullbackIncomplete``: the path whose transfer stopped it.
+    # Set only on a ``PullbackIncomplete``: the paths whose transfer or verification
+    # failed. One that landed before failing verification is also in ``pulled``.
     failed: list[str] = field(default_factory=list)
 
 
@@ -1163,16 +1164,21 @@ def postrun_pullback(
                 if outcome == "conflict":
                     result.conflicts.append(rel)
                     continue
+                # It landed (or was already in place): recorded before the controller's
+                # own look at it, so a failing look never hides it.
+                paths = result.skipped_identical if outcome == "skipped" else result.pulled
+                paths.append(rel)
                 # Every candidate has a strong remote hash by this point, so a successful
                 # pull always has positive content verification before its baseline path
-                # advances.
-                verify = _fresh_local_entry(local_root / rel, hash_if_size=candidates[rel].size)
+                # advances. A look that cannot be made fails this member alone.
+                try:
+                    verify = _fresh_local_entry(local_root / rel, hash_if_size=candidates[rel].size)
+                except (TransportError, OSError):
+                    verify = None
                 if verify is None or not entries_same(verify, candidates[rel]):
                     result.failed.append(rel)
                     unverified.append(rel)
                     continue
-                paths = result.skipped_identical if outcome == "skipped" else result.pulled
-                paths.append(rel)
                 next_local[rel] = replace(verify, path=rel)
                 next_remote[rel] = post_remote[rel]
             if failure is not None:
