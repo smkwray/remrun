@@ -38,7 +38,7 @@ from .memory_guard import (
 )
 from .models import Device, ProjectContext
 from .runenv import local_command_env
-from .state import manifest_from_json
+from .state import ManifestFormatError, manifest_from_json
 from .transfer_plan import entries_same
 
 # Suppress the console window that ssh/local subprocesses would otherwise flash on Windows when
@@ -186,6 +186,16 @@ def _input_cache_result(proc: subprocess.CompletedProcess) -> dict[str, Any]:
     ):
         raise TransportError("target input cache operation returned no usable answer")
     return data
+
+
+def _manifest_result(proc: subprocess.CompletedProcess) -> Manifest:
+    """Parse the runner's ``manifest`` answer; a failure or a malformed manifest raises."""
+    if proc.returncode != 0:
+        raise TransportError(f"remote manifest failed: {proc.stderr.decode('utf-8', 'replace')}")
+    try:
+        return manifest_from_json(json.loads(proc.stdout.decode("utf-8")))
+    except (UnicodeDecodeError, json.JSONDecodeError, ManifestFormatError) as exc:
+        raise TransportError(f"remote manifest is malformed: {exc}") from exc
 
 
 def _nonregular_result(proc: subprocess.CompletedProcess) -> list[str]:
@@ -5264,15 +5274,7 @@ class SSHPosixTransport(_SSHCommon):
             "include_paths": list(include_paths),
             "unhashed": list(unhashed),
         })
-        if proc.returncode != 0:
-            raise TransportError(
-                f"remote manifest failed: {proc.stderr.decode('utf-8', 'replace')}"
-            )
-        try:
-            data = json.loads(proc.stdout.decode("utf-8", "replace") or "{}")
-        except json.JSONDecodeError as exc:
-            raise TransportError(f"remote manifest returned invalid JSON: {exc}") from exc
-        return manifest_from_json(data)
+        return _manifest_result(proc)
 
     def hash_file(self, remote_path: str) -> str:
         proc = self._runner({"op": "hash_file", "path": remote_path})
@@ -6386,15 +6388,7 @@ class SSHPowerShellTransport(_SSHCommon):
             "include_paths": list(include_paths),
             "unhashed": list(unhashed),
         })
-        if proc.returncode != 0:
-            raise TransportError(
-                f"remote manifest failed: {proc.stderr.decode('utf-8', 'replace')}"
-            )
-        try:
-            data = json.loads(proc.stdout.decode("utf-8", "replace") or "{}")
-        except json.JSONDecodeError as exc:
-            raise TransportError(f"remote manifest returned invalid JSON: {exc}") from exc
-        return manifest_from_json(data)
+        return _manifest_result(proc)
 
     def hash_file(self, remote_path: str) -> str:
         proc = self._runner({"op": "hash_file", "path": remote_path})

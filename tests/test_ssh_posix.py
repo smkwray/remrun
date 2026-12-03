@@ -563,13 +563,13 @@ def test_manifest_pipes_runner_and_parses(monkeypatch):
     t = SSHPosixTransport(device())
     t._address = "h"
     payload = json.dumps({"version": 1, "files": {
-        "a.txt": {"kind": "file", "size": 3, "mtime_ns": 9, "sha256": "deadbeef"}
+        "a.txt": {"kind": "file", "size": 3, "mtime_ns": 9, "sha256": "de" * 32}
     }}).encode()
     rec = Recorder(lambda a, i: cp(0, payload))
     monkeypatch.setattr(t, "_run", rec)
     m = t.manifest("/root/p", ["scratch/**"], hash_below_bytes=64)
     assert "a.txt" in m
-    assert m["a.txt"].sha256 == "deadbeef"
+    assert m["a.txt"].sha256 == "de" * 32
     # Runner source and request were piped via stdin; the command line is constant.
     assert rec.calls[-1]["input"].startswith(b"#!/usr/bin/env python3")
     assert b"\n_LEGACY_REQUEST = '" in rec.calls[-1]["input"]

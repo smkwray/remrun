@@ -162,18 +162,38 @@ def manifest_to_json(manifest: Manifest) -> dict[str, Any]:
     }
 
 
-def manifest_from_json(data: dict[str, Any] | None) -> Manifest:
-    if not data:
-        return {}
+class ManifestFormatError(ValueError):
+    """A manifest record that is not a complete, typed version-1 manifest."""
+
+
+def _whole(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def manifest_from_json(data: object) -> Manifest:
+    """Parse a version-1 manifest record, as stored or as a target reports it.
+
+    Anything short of a known version, a ``files`` map and fully typed entries raises
+    ``ManifestFormatError``: an empty or partial manifest would read as files deleted.
+    """
+    if (not isinstance(data, dict) or not _whole(data.get("version")) or data["version"] != 1
+            or not isinstance(data.get("files"), dict)):
+        raise ManifestFormatError("not a version-1 manifest with a files map")
     out: Manifest = {}
-    for path, raw in data.get("files", {}).items():
-        out[path] = FileEntry(
-            path=path,
-            kind=raw.get("kind", "file"),
-            size=int(raw.get("size", 0)),
-            mtime_ns=int(raw.get("mtime_ns", 0)),
-            sha256=raw.get("sha256"),
+    for path, raw in data["files"].items():
+        if not isinstance(raw, dict):
+            raise ManifestFormatError(f"manifest entry {path!r} is not a record")
+        size, mtime_ns, digest, mode = (
+            raw.get("size"), raw.get("mtime_ns"), raw.get("sha256"), raw.get("mode"),
         )
+        if not (
+            isinstance(path, str) and path and raw.get("kind") == "file"
+            and _whole(size) and size >= 0 and _whole(mtime_ns)
+            and (digest is None or isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest))
+            and (mode is None or _whole(mode) and 0 <= mode <= 0o7777)
+        ):
+            raise ManifestFormatError(f"manifest entry {path!r} is malformed")
+        out[path] = FileEntry(path, "file", size, mtime_ns, digest, mode)
     return out
 
 
@@ -182,7 +202,9 @@ def write_manifest(path: Path, manifest: Manifest) -> None:
 
 
 def read_manifest(path: Path) -> Manifest:
-    return manifest_from_json(read_json(path))
+    """A stored manifest; a missing file is an empty one, a malformed one raises."""
+    data = read_json(path)
+    return {} if data is None else manifest_from_json(data)
 
 
 # --- baselines (previous manifests, per target+project) ----------------------
@@ -202,8 +224,10 @@ def read_baseline(
     re-learned, which is safe since baselines are regenerable)."""
     d = baseline_dir(target, project_id, state_root)
     data = read_json(d / "baseline.json")
-    if not data:
+    if data is None:
         return None, None
+    if not isinstance(data, dict):
+        raise ManifestFormatError(f"baseline {d / 'baseline.json'} is not a record")
     return manifest_from_json(data.get("local")), manifest_from_json(data.get("remote"))
 
 

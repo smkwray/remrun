@@ -1217,12 +1217,12 @@ def test_manifest_pipes_runner_and_parses(monkeypatch):
     t = SSHPowerShellTransport(device())
     t._address = "winbox"
     payload = json.dumps({"version": 1, "files": {
-        "a.txt": {"kind": "file", "size": 1, "mtime_ns": 5, "sha256": "deadbeef"}
+        "a.txt": {"kind": "file", "size": 1, "mtime_ns": 5, "sha256": "de" * 32}
     }}).encode()
     rec = Recorder(lambda a, i: cp(0, payload))
     monkeypatch.setattr(t, "_run", rec)
     m = t.manifest("C:\\proj", ["scratch/**"], hash_below_bytes=64)
-    assert m["a.txt"].sha256 == "deadbeef"
+    assert m["a.txt"].sha256 == "de" * 32
     # Manifest runs python directly (not -EncodedCommand); runner and request on stdin.
     assert rec.commands[-1] == "python -"
     assert rec.calls[-1]["input"].startswith(b"#!/usr/bin/env python3")

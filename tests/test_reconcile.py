@@ -1782,3 +1782,37 @@ def test_pullback_refuses_a_checkout_its_filesystem_cannot_identify(tmp_path, mo
             conflict_remote_root=tmp_path / "conflicts",
         )
     assert not (local / "result.txt").exists()
+
+
+@pytest.mark.parametrize("reply", [b'{"version": 1}', b"{}", b'{"version": 1, "files": []}',
+                                   b'{"version": 2, "files": {}}',
+                                   b'{"version": 1, "files": {"out/keep.txt": {"kind": "file"}}}'])
+def test_malformed_remote_manifest_never_reads_as_deleted_files(tmp_path: Path, reply: bytes):
+    """A target that answers with a partial manifest has not reported every file gone.
+    Reading it as empty would mirror deletions of files that still exist there."""
+    import subprocess
+
+    local = tmp_path / "local"
+    (local / "out").mkdir(parents=True)
+    (local / "out" / "keep.txt").write_text("unchanged")
+    pre = manifest(local)
+    transport = _pipe_transport([])
+    transport._runner = lambda request: subprocess.CompletedProcess([], 0, reply, b"")
+
+    with pytest.raises(TransportError, match="remote manifest is malformed"):
+        postrun_pullback(
+            transport=transport, local_root=local, remote_root="/remote", excludes=[],
+            hash_below_bytes=1_000_000, pre_remote_manifest=pre, pre_local_manifest=pre,
+            backup_root=tmp_path / "backup", conflict_remote_root=tmp_path / "conflict",
+        )
+    assert (local / "out" / "keep.txt").read_text() == "unchanged"
+
+
+def test_malformed_stored_manifest_raises_instead_of_reading_empty(tmp_path: Path):
+    from remrun.state import ManifestFormatError, read_manifest
+
+    (tmp_path / "missing.json").unlink(missing_ok=True)
+    assert read_manifest(tmp_path / "missing.json") == {}
+    (tmp_path / "partial.json").write_text('{"version": 1}')
+    with pytest.raises(ManifestFormatError):
+        read_manifest(tmp_path / "partial.json")
