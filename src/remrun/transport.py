@@ -4,6 +4,7 @@ import base64
 import binascii
 import codecs
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -25,7 +26,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, BinaryIO, Callable, Iterable, Iterator
 
-from . import _stage_owner
 from ._durable_runner import MAX_TOKEN_CHARS
 from .frame import decode_file_frame, encode_file_frame
 from .job_observation import JobObservation, RegistryRetirement, observation_warning
@@ -40,7 +40,6 @@ from .memory_guard import (
     parse_memory_guard,
 )
 from .models import Device, ProjectContext
-from .remote import transfer_paths
 from .runenv import local_command_env
 from .state import ManifestFormatError, manifest_from_json
 from .transfer_plan import entries_same
@@ -82,11 +81,33 @@ _REMOTE_HELPER_SHA256_SOURCE = (
 )
 
 
+def _mid_update(detail: str) -> TransportError:
+    return TransportError(
+        f"this remrun checkout is mid-update: {detail}; "
+        "retry once file sync has delivered the whole checkout"
+    )
+
+
+def _checkout_helper(module: str):
+    try:
+        return importlib.import_module("." + module, __package__)
+    except ModuleNotFoundError as exc:
+        if exc.name != f"{__package__}.{module}":
+            raise
+        raise _mid_update(f"{module} is missing") from exc
+
+
+def _helper_source(rel: str) -> str:
+    try:
+        return (Path(__file__).parent / rel).read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise _mid_update(f"{rel} is missing") from exc
+
+
 def _runner_source() -> bytes:
     global _RUNNER_SOURCE
     if _RUNNER_SOURCE is None:
-        path = Path(__file__).resolve().parent / "remote" / "runner.py"
-        _RUNNER_SOURCE = path.read_text(encoding="utf-8")
+        _RUNNER_SOURCE = _helper_source("remote/runner.py")
     return _RUNNER_SOURCE.encode("utf-8")
 
 
@@ -104,10 +125,7 @@ def _runner_program(request: dict[str, Any]) -> bytes:
     if source.count(_RUNNER_REQUEST_SLOT) != 1:
         # File sync delivers a new checkout file by file: this transport can briefly
         # sit beside an older runner. Refuse plainly; the next run after sync works.
-        raise TransportError(
-            "this remrun checkout is mid-update: remote/runner.py does not match "
-            "transport.py; retry once file sync has delivered the whole checkout"
-        )
+        raise _mid_update("remote/runner.py does not match transport.py")
     encoded = base64.b64encode(json.dumps(request).encode("utf-8"))
     return source.replace(
         _RUNNER_REQUEST_SLOT, b"\n_LEGACY_REQUEST = '" + encoded + b"'\n"
@@ -1350,7 +1368,7 @@ def _finalize_guarded_result(
     )
 
 
-def _extract_windows_exit_marker(
+def _extract_exit_marker(
     stderr: str,
     marker: str,
 ) -> tuple[str, int | None]:
@@ -1374,6 +1392,15 @@ def _extract_windows_exit_marker(
     except ValueError:
         return stderr, None
     return stderr[:idx] + stderr[end + 1 :], exit_code
+
+
+def _ssh_command_exit(client_code: int, stderr: str, marker: str) -> tuple[str, int]:
+    stderr, code = _extract_exit_marker(stderr, marker)
+    if client_code < 0 or (client_code == 255 and code != 255):
+        raise TransportError(f"ssh connection failed (exit {client_code}): {stderr.strip()}")
+    if code is None:
+        raise TransportError("target command omitted its exit frame; completion is unknown")
+    return stderr, code
 
 
 def _unavailable_detailed_telemetry(platform_name: str, detail: str) -> dict:
@@ -2454,40 +2481,71 @@ class BaseTransport:
     ) -> str:
         """Recheck that the origin is absent and remove only the listed destination."""
         rel = _safe_rel(rel)
+        transfer_paths = _checkout_helper("remote.transfer_paths")
         if not delete_local:
-            if transfer_paths.planned_delete(local_root, rel, None) != "absent":
-                return "conflict"
-            return self._remote_planned_delete(remote_root, rel, expected)
+            def local_absent() -> bool:
+                return transfer_paths.planned_delete(local_root, rel, None) == "absent"
 
-        def prepare() -> bool:
-            if backup is not None:
-                backup()
+            outcome = self._remote_planned_delete(remote_root, rel, expected, local_absent)
+            if outcome == "absent" and not local_absent():
+                return "conflict"
+            return outcome
+
+        def remote_absent() -> bool:
             return self._remote_planned_delete(remote_root, rel, None) == "absent"
 
         outcome = transfer_paths.planned_delete(
-            local_root, rel, _target_plan(expected), prepare, before_unlink,
+            local_root, rel, _target_plan(expected), backup=backup,
+            origin_absent=remote_absent, before_unlink=before_unlink,
         )
-        if outcome == "absent":
-            # Already gone locally; verify the tombstone before advancing the baseline.
-            return self._remote_planned_delete(remote_root, rel, None)
+        if outcome == "absent" and not remote_absent():
+            return "conflict"
         return outcome
 
-    def _remote_planned_delete(self, root: str, rel: str, expected: FileEntry | None) -> str:
+    def _remote_planned_delete(
+        self, root: str, rel: str, expected: FileEntry | None,
+        origin_absent: Callable[[], bool] | None = None,
+    ) -> str:
         argv, env = self._program_process()
         req = {"root": root, "rel": rel, "plan": _target_plan(expected)}
-        program = _TRANSFER_PATH_PROGRAM + "\nprint(planned_delete(**header()))"
+        program = _transfer_paths_program() + """
+def origin_absent():
+    print('ready', flush=True)
+    return sys.stdin.buffer.readline(5) == b'yes\\n'
+print(planned_delete(**header(), origin_absent=origin_absent))
+"""
+        payload = _program_bytes(program) + _stdin_header(req)
         try:
-            response = subprocess.run(
-                argv, env=env, input=_program_bytes(program) + _stdin_header(req),
-                capture_output=True, **_stream_spawn_kwargs(),
-            )
+            # Stderr can fill while the receiver waits for permission. Spool it
+            # independently of the small request/reply exchange on stdout.
+            with tempfile.TemporaryFile() as errors, subprocess.Popen(
+                argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+                **_stream_spawn_kwargs(),
+            ) as proc:
+                try:
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
+                    line = proc.stdout.readline()
+                    authorized = False
+                    if line in (b"ready\n", b"ready\r\n"):
+                        if origin_absent is None:
+                            raise TransportError("unexpected delete authorization request")
+                        authorized = origin_absent()
+                        proc.stdin.write(b"yes\n" if authorized else b"no\n")
+                        proc.stdin.flush()
+                        line = proc.stdout.readline()
+                    tail, _ = proc.communicate()
+                except BaseException:
+                    _kill_stream_process(proc, process_group=True)
+                    raise
+                outcome = (line + tail).strip()
+                allowed = (b"deleted", b"absent", b"conflict") if authorized else (b"absent", b"conflict")
+                if proc.returncode or outcome not in allowed:
+                    errors.seek(0)
+                    detail = _program_failure(proc.returncode, errors.read().decode("utf-8", "replace"))
+                    raise TransportError(f"could not verify planned deletion of {rel}: {detail}")
         except OSError as exc:
             raise TransportError(f"cannot check planned deletion of {rel}: {exc}") from exc
-        outcome = response.stdout.strip()
-        allowed = (b"absent", b"conflict") if expected is None else (b"deleted", b"absent", b"conflict")
-        if response.returncode or outcome not in allowed:
-            detail = _program_failure(response.returncode, response.stderr.decode("utf-8", "replace"))
-            raise TransportError(f"could not verify planned deletion of {rel}: {detail}")
         return outcome.decode("ascii")
 
     def push_files(
@@ -2517,7 +2575,7 @@ class BaseTransport:
                     "plan": _target_plan(entry),
                 }
         argv, env = self._program_process()
-        prefix = _program_bytes(_TAR_EXTRACT_PROG) + _stdin_header(
+        prefix = _program_bytes(_transfer_program(_TAR_EXTRACT_PROG)) + _stdin_header(
             {"root": remote_root, "items": items},
         )
         with _tar_source(local_root, items) as archive:
@@ -2581,7 +2639,7 @@ class BaseTransport:
         # The sender re-checks identity only for a member without a listed hash: a hash
         # is verified on arrival and proves the content, whereas inode or ctime can move
         # for identical bytes (a chmod, extended attributes, cloud-file hydration).
-        prefix = _program_bytes(_TAR_CREATE_PROG) + _stdin_header({"root": remote_root, "paths": [
+        prefix = _program_bytes(_transfer_program(_TAR_CREATE_PROG)) + _stdin_header({"root": remote_root, "paths": [
             [rel, None if entry is None or entry.sha256 is not None or entry.identity is None
              else list(entry.identity)]
             for rel, entry in listed.items()
@@ -3635,7 +3693,7 @@ class _SSHCommon(BaseTransport):
         command = self._python_command(remote_path, str(size), expected, *metadata)
         proc, copied, digest = self._remote_file(
             self._address_or_resolve(), command, source,
-            prefix=_program_bytes(_MATERIALIZE_INPUT_PROG),
+            prefix=_program_bytes(_transfer_program(_MATERIALIZE_INPUT_PROG)),
         )
         return _verified_input_receipt(proc, copied, digest, remote_path)
 
@@ -3802,7 +3860,7 @@ _READ_SMALL_FILE_PROG = (
 
 # Target-side helpers shared by the receive and archive programs. A directory is a
 # descriptor on POSIX and a path on Windows, which has no ``dir_fd``.
-_TRANSFER_PATH_PROGRAM = Path(transfer_paths.__file__).read_text(encoding="utf-8") + r"""
+_TRANSFER_FRAMES = r"""
 import json, sys
 def frame(cap):
     # Exactly eight digits, a newline, then that many bytes; anything else fails.
@@ -3820,7 +3878,15 @@ def header():
     return json.loads(frame(1048576).decode('utf-8'))
 """
 
-_TRANSFER_LIB = _TRANSFER_PATH_PROGRAM + Path(_stage_owner.__file__).read_text(encoding="utf-8") + r"""
+def _transfer_paths_program() -> str:
+    return _helper_source("remote/transfer_paths.py") + _TRANSFER_FRAMES
+
+
+def _transfer_program(body: str) -> str:
+    return _transfer_paths_program() + _helper_source("_stage_owner.py") + _TRANSFER_LIB + body
+
+
+_TRANSFER_LIB = r"""
 import re, socket, tarfile, time, uuid
 
 def replace_file(d, name, leaf):
@@ -3920,7 +3986,7 @@ def stage(d):
 # Target-side half of VerifiedInputV1. Raw stdin is copied in fixed chunks into a
 # target-private temp file, hashed while written, fsynced, then atomically committed.
 _INPUT_IDENTITY_MISMATCH = "__REMRUN_INPUT_IDENTITY_MISMATCH__"
-_MATERIALIZE_INPUT_PROG = _TRANSFER_LIB + (
+_MATERIALIZE_INPUT_PROG = (
     "dest,size,expected=sys.argv[1],int(sys.argv[2]),sys.argv[3]\n"
     "metadata=sys.argv[4:]\n"
     "parent=os.path.dirname(dest) or '.';os.makedirs(parent,exist_ok=True)\n"
@@ -4632,7 +4698,7 @@ def _read_process(
 # absent).
 # A member is installed only while its destination still matches that plan. Each
 # outcome (pushed, skipped, conflict, failed) is printed as a JSON line once settled.
-_TAR_EXTRACT_PROG = _TRANSFER_LIB + r"""
+_TAR_EXTRACT_PROG = r"""
 def settle(d, name, leaf, plan, incoming, size, recheck):
     src, src_dir = at(d, name)
     dst, dst_dir = at(d, leaf)
@@ -4715,7 +4781,7 @@ if done != set(items):
 # file's exact mtime and full mode for the controller to check against its listing. A
 # file the request lists with an identity (one listed without a hash) streams only
 # while it still has it.
-_TAR_CREATE_PROG = _TRANSFER_LIB + r"""
+_TAR_CREATE_PROG = r"""
 req = header()
 with tarfile.open(fileobj=sys.stdout.buffer, mode='w|', format=tarfile.PAX_FORMAT) as tf:
     for name, listed in req['paths']:
@@ -5481,6 +5547,12 @@ class SSHPosixTransport(_SSHCommon):
         else:
             script = inner
 
+        exit_marker = f"__REMRUN_EXIT_{uuid.uuid4().hex}__"
+        if guard_token is None:
+            # The guard already emits a private result. An unguarded command
+            # needs its own target-side exit record independent of the SSH client.
+            script = f"""( {script} ); printf '{exit_marker}%d;' "$?" >&2"""
+
         try:
             proc = self._remote(address, script, timeout=timeout, on_stdout=on_stdout)
         finally:
@@ -5488,6 +5560,8 @@ class SSHPosixTransport(_SSHCommon):
                 self.release_memory_guard(reservation, reserved_only=True)
         stderr = proc.stderr.decode("utf-8", "replace")
         stdout = proc.stdout.decode("utf-8", "replace")
+        if guard_token is None:
+            stderr, code = _ssh_command_exit(proc.returncode, stderr, exit_marker)
         telem = None
         if detailed:
             if detailed_error:
@@ -5513,11 +5587,7 @@ class SSHPosixTransport(_SSHCommon):
                 telemetry=telem,
                 platform_name="POSIX",
             )
-        if proc.returncode == 255:
-            raise TransportError(
-                f"ssh connection failed (exit 255): {stderr.strip()}"
-            )
-        return ExecResult(proc.returncode, stdout, stderr, telem)
+        return ExecResult(code, stdout, stderr, telem)
 
     # --- filesystem -------------------------------------------------------
     def ensure_remote_dir(self, remote_path: str) -> None:
@@ -5845,7 +5915,7 @@ class SSHPowerShellTransport(_SSHCommon):
         if not_found_marker in result.stderr:
             raise CommandNotStartedError(_WINDOWS_COMMAND_NOT_FOUND)
         marker = f"__REMRUN_OBSERVED_EXIT_{exit_token}__"
-        stderr, code = _extract_windows_exit_marker(result.stderr, marker)
+        stderr, code = _extract_exit_marker(result.stderr, marker)
         if code is None:
             raise TransportError("Windows observer omitted command completion; completion is unknown")
         return replace(result, stderr=stderr, exit_code=code)
@@ -6313,7 +6383,7 @@ class SSHPowerShellTransport(_SSHCommon):
             # Let its frame finish normally; the private marker preserves the
             # native helper's exit independently of the source launcher's exit.
             result = self.exec_control_source("\n".join(lines), cwd, timeout=timeout)
-            stderr, code = _extract_windows_exit_marker(result.stderr, marker)
+            stderr, code = _extract_exit_marker(result.stderr, marker)
             if code is None:
                 raise TransportError("framed control helper omitted its native exit status")
             return ExecResult(code, result.stdout, stderr)
@@ -6322,7 +6392,7 @@ class SSHPowerShellTransport(_SSHCommon):
         stderr = proc.stderr.decode("utf-8", "replace")
         if proc.returncode == 255:
             raise TransportError(f"ssh connection failed (exit 255): {stderr.strip()}")
-        stderr, code = _extract_windows_exit_marker(stderr, marker)
+        stderr, code = _extract_exit_marker(stderr, marker)
         if code is None:
             raise TransportError("control helper omitted its native exit status")
         return ExecResult(code, stdout, stderr)
@@ -6540,8 +6610,7 @@ class SSHPowerShellTransport(_SSHCommon):
             raise CommandNotStartedError(_WINDOWS_POWERSHELL_COMMAND_UNSUPPORTED)
         if not_found_marker in stderr:
             raise CommandNotStartedError(_WINDOWS_COMMAND_NOT_FOUND)
-        stderr, exact_exit_code = _extract_windows_exit_marker(stderr, exit_marker)
-        helper_exit_code = proc.returncode if exact_exit_code is None else exact_exit_code
+        stderr, helper_exit_code = _ssh_command_exit(proc.returncode, stderr, exit_marker)
 
         telem = None
         if detailed:
@@ -6556,10 +6625,6 @@ class SSHPowerShellTransport(_SSHCommon):
         elif telemetry:
             stderr, telem = _extract_telemetry(stderr)
 
-        if proc.returncode == 255 and exact_exit_code != 255:
-            raise TransportError(
-                f"ssh connection failed (exit 255): {stderr.strip()}"
-            )
         return ExecResult(helper_exit_code, stdout, stderr, telem)
 
     # --- filesystem -------------------------------------------------------

@@ -678,3 +678,52 @@ def test_sync_delete_rechecks_planned_state(tmp_path, monkeypatch, destination):
     assert code == EXIT_CONFLICT
     monkeypatch.undo()
     assert _run(local, remote) == EXIT_CONFLICT  # the previous baseline still applies
+
+
+@pytest.mark.parametrize("entry_point", ["sync", "reconcile"])
+@pytest.mark.parametrize("destination", ["remote", "local"])
+def test_recreated_origin_during_delete_validation(tmp_path, monkeypatch, entry_point, destination):
+    from remrun.reconcile import preflight_reconcile
+    from remrun.remote import transfer_paths
+    from remrun.transport import LocalSimTransport
+
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    for root in (local, remote):
+        root.mkdir()
+        (root / "report").write_bytes(b"original")
+    transport = LocalSimTransport(_local_sim_device())
+    opts = dict(transport=transport, local_root=local, remote_root=str(remote), excludes=[],
+                hash_below_bytes=100, backup_root=tmp_path / "backup",
+                conflict_remote_root=tmp_path / "conflict")
+    if entry_point == "sync":
+        assert _run(local, remote) == EXIT_OK
+    else:
+        baseline = preflight_reconcile(**opts, prev_local=None, prev_remote=None)
+    origin, target = (local, remote) if destination == "remote" else (remote, local)
+    (origin / "report").unlink()
+    if destination == "remote":
+        spawn = LocalSimTransport._program_process
+        def recreate_before_target_starts(self):
+            (origin / "report").write_bytes(b"recreated")
+            return spawn(self)
+        monkeypatch.setattr(LocalSimTransport, "_program_process", recreate_before_target_starts)
+    else:
+        validate = transfer_paths.planned_state
+        validations = 0
+        def recreate_after_target_backup(*args):
+            nonlocal validations
+            outcome = validate(*args)
+            validations += 1
+            if validations == 2:
+                (origin / "report").write_bytes(b"recreated")
+            return outcome
+        monkeypatch.setattr(transfer_paths, "planned_state", recreate_after_target_backup)
+    if entry_point == "sync":
+        assert _run(local, remote) == EXIT_CONFLICT
+    else:
+        result = preflight_reconcile(**opts, prev_local=baseline.local_manifest,
+                                     prev_remote=baseline.remote_manifest)
+        assert [conflict.path for conflict in result.conflicts] == ["report"]
+        assert not result.deleted_local and not result.deleted_remote
+    assert (origin / "report").read_bytes() == b"recreated"
+    assert (target / "report").read_bytes() == b"original"

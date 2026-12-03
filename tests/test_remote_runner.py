@@ -156,3 +156,39 @@ def test_local_and_runner_manifests_prune_windows_junctions(tmp_path: Path):
 
     assert "junction/outside.txt" not in local
     assert "junction/outside.txt" not in remote["files"]
+
+
+@pytest.mark.parametrize("missing", ["_stage_owner.py", "remote/transfer_paths.py"])
+def test_cli_loads_during_partial_helper_delivery(tmp_path, missing):
+    import shutil
+
+    src = Path(remote_runner.__file__).parents[2]
+    shutil.copytree(src / "remrun", tmp_path / "remrun")
+    (tmp_path / "remrun" / missing).unlink()
+    env = {**os.environ, "PYTHONPATH": str(tmp_path)}
+    for command in (["--help"], ["fleet", "--help"]):
+        subprocess.run([sys.executable, "-m", "remrun.cli", *command], cwd=tmp_path,
+                       env=env, check=True, capture_output=True)
+    probe = """
+import sys
+from pathlib import Path
+from remrun import state
+from remrun.models import Device
+from remrun.transport import LocalSimTransport, TransportError
+
+transport = LocalSimTransport(Device.from_mapping("LOCAL_SIM", {"kind": "local-sim"}))
+def exercise_controller():
+    if sys.argv[1] == '_stage_owner.py':
+        state.started(1)
+    else:
+        transport.mirror_delete(Path.cwd(), str(Path.cwd()), 'file', expected=None, delete_local=True)
+
+for operation in (exercise_controller, lambda: transport.push_files(Path.cwd(), str(Path.cwd()), [], expected={})):
+    try:
+        operation()
+    except TransportError as exc:
+        assert 'mid-update' in str(exc) and 'retry once file sync' in str(exc)
+    else:
+        raise AssertionError('missing helper accepted')
+"""
+    subprocess.run([sys.executable, "-c", probe, missing], cwd=tmp_path, env=env, check=True)

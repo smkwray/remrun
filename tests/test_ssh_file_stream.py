@@ -15,6 +15,7 @@ import pytest
 
 from remrun.models import Device
 from remrun.transport import (
+    _transfer_program,
     MaterializationIdentityError,
     SSHPosixTransport,
     SSHPowerShellTransport,
@@ -191,7 +192,7 @@ ctypes.WinError = lambda: OSError('winerror 1177' if not attempts else 'sharing 
 os.rename = lambda source, target: move(source, target)
 time.sleep = lambda seconds: None
 """
-    script = injection + _MATERIALIZE_INPUT_PROG.replace("NT = os.name == 'nt'", "NT = True")
+    script = injection + _transfer_program(_MATERIALIZE_INPUT_PROG).replace("NT = os.name == 'nt'", "NT = True")
     proc = subprocess.run([sys.executable, "-c", script, str(destination), "3", "", "1", "420"],
                           input=b"new", capture_output=True)
     error = proc.stderr.decode()
@@ -221,7 +222,7 @@ def test_reclaim_only_abandoned_receiver(tmp_path):
     from remrun.transport import _MATERIALIZE_INPUT_PROG
 
     data = b"x" * 1048576
-    argv = [sys.executable, "-c", _MATERIALIZE_INPUT_PROG, str(tmp_path / "out"),
+    argv = [sys.executable, "-c", _transfer_program(_MATERIALIZE_INPUT_PROG), str(tmp_path / "out"),
             str(len(data) * 2), ""]
     def start():
         previous = set(tmp_path.iterdir())
@@ -295,10 +296,10 @@ def test_target_reads_are_bounded(tmp_path, operation):
     if operation == "metadata":
         program, args, stdin = _GET_FILE_METADATA_PROG, [str(path)], b""
     elif operation == "receive":
-        program, args, stdin = _MATERIALIZE_INPUT_PROG, [str(path), str(len(data)), ""], data
+        program, args, stdin = _transfer_program(_MATERIALIZE_INPUT_PROG), [str(path), str(len(data)), ""], data
     else:
         root = tmp_path / "extracted"
-        program, args = _TAR_EXTRACT_PROG, []
+        program, args = _transfer_program(_TAR_EXTRACT_PROG), []
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode="w") as tf:
             tf.add(path, arcname=path.name)
@@ -488,10 +489,9 @@ def test_batch_push_keeps_a_target_file_that_changed_after_the_plan(tmp_path):
 
 def _stage_owner():
     """The target-side ownership helpers, as the receivers run them on this host."""
-    from remrun.transport import _TRANSFER_LIB
 
     namespace: dict = {}
-    exec(_TRANSFER_LIB, namespace)
+    exec(_transfer_program(""), namespace)
     return namespace
 
 
@@ -583,7 +583,7 @@ def test_a_live_earlier_receivers_stage_survives_a_new_receive(tmp_path):
     for name in live:
         (tmp_path / name).write_bytes(b"partial")
         os.utime(tmp_path / name, (boot - 3 * 86400, boot - 3 * 86400))
-    subprocess.run([sys.executable, "-c", _MATERIALIZE_INPUT_PROG, str(tmp_path / "out"), "1", ""],
+    subprocess.run([sys.executable, "-c", _transfer_program(_MATERIALIZE_INPUT_PROG), str(tmp_path / "out"), "1", ""],
                    input=b"x", check=True, stdout=subprocess.DEVNULL)
     assert {path.name for path in tmp_path.iterdir()} == {"out", *live}
 
@@ -619,7 +619,7 @@ def test_transfer_header_requires_the_exact_frame(tmp_path):
 
     request = json.dumps({"root": str(tmp_path), "paths": []}).encode()
     for stdin in (b"%d\n" % len(request) + request, b"%08d\n" % (len(request) + 1) + request):
-        proc = subprocess.run([sys.executable, "-c", _TAR_CREATE_PROG], input=stdin,
+        proc = subprocess.run([sys.executable, "-c", _transfer_program(_TAR_CREATE_PROG)], input=stdin,
                               capture_output=True)
         assert proc.returncode and b"transfer frame" in proc.stderr
 

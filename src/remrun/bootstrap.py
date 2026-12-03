@@ -20,11 +20,11 @@ import math
 import ntpath
 import posixpath
 import re
+import secrets
 import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -833,7 +833,16 @@ def execute_bootstrap(
     if memory_reservation is not None:
         exec_kwargs["memory_reservation"] = memory_reservation
     execute = transport.exec_control if device.is_windows else transport.exec
-    invoke = partial(execute, _helper_argv(target), cwd=remote_root, **exec_kwargs)
+    marker = f"__REMRUN_SETUP_EXIT_{secrets.token_hex(16)}__"
+
+    def invoke() -> ExecResult:
+        result = execute([*_helper_argv(target), "--exit-marker", marker],
+                         cwd=remote_root, **exec_kwargs)
+        receipt = f"{marker}{result.exit_code};"
+        if result.exit_code not in (0, 1) or receipt not in result.stderr:
+            raise TransportError("target result could not confirm bootstrap completion")
+        return replace(result, stderr=result.stderr.replace(receipt, "", 1))
+
     result = dispatch_setup(invoke) if dispatch_setup is not None else invoke()
     common = {
         "fingerprint": target.fingerprint, "environment": venv,

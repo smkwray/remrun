@@ -301,8 +301,10 @@ Back up before applying command-caused deletions locally.
 ```
 
 Before mirroring a deletion, remrun verifies that the originating path is still absent
-and the destination still matches its listed hash or file identity. It repeats the
-destination check after a local backup. A changed or unverifiable file stays in place
+and the destination still matches its listed hash or file identity. After any backup
+and content check, the destination waits for fresh confirmation from the origin
+before unlinking. A path recreated on the origin causes a conflict. A changed or
+unverifiable destination stays in place
 and remrun reports a conflict.
 
 ## Active run surface
@@ -369,6 +371,11 @@ path + type + size + mtime for fast scan
 hash smaller or suspicious files
 hash conflicted same-path files before declaring conflict
 ```
+
+A baseline or durable launch manifest written before file identities were recorded
+may contain entries with neither a hash nor an identity. Remrun compares each such
+entry to the same side by type, size and modification time. An edit that preserves
+those fields can go undetected until a fresh baseline records the file identity.
 
 Store manifests outside the project tree. Previous manifests allow safe delete detection and smarter remote-newer classification.
 

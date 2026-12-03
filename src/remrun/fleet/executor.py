@@ -14,7 +14,7 @@ import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
-from .._stage_owner import OWNER_PATTERN, owner_gone, owner_id
+from .. import transport as transport_module
 from ..config import RemrunConfig, load_config, load_retention
 from ..job_observation import JobObservation, controller_label, job_observation_enabled
 from ..manifest import _is_directory_link, path_identity, sha256_file
@@ -1822,8 +1822,15 @@ class _OutputReturnOwnershipLost(RuntimeError):
 
 
 _STALE_RETURN_SCRATCH_S = 24 * 3600
-_RETURN_STAGE = re.compile(OWNER_PATTERN + r"-[0-9a-f]{32}")
-_RETURN_TEMP = re.compile(r"\.remrun-return-" + _RETURN_STAGE.pattern + r"\.tmp")
+
+
+def _stage_owner():
+    return transport_module._checkout_helper("_stage_owner")
+
+
+def _return_pattern(staging: bool) -> re.Pattern[str]:
+    stage = _stage_owner().OWNER_PATTERN + r"-[0-9a-f]{32}"
+    return re.compile(stage if staging else r"\.remrun-return-" + stage + r"\.tmp")
 
 
 def _return_outputs(
@@ -1890,8 +1897,8 @@ def _return_outputs(
                     continue
                 keep_ownership()
                 if staging is None:
-                    _remove_stale_scratch(staging_root, _RETURN_STAGE)
-                    staging = staging_root / f"{owner_id()}-{uuid.uuid4().hex}"
+                    _remove_stale_scratch(staging_root, staging=True)
+                    staging = staging_root / f"{_stage_owner().owner_id()}-{uuid.uuid4().hex}"
                     staging.mkdir(parents=True)
                 path = staging / f"{index:04d}"
                 staged[index] = (path, transport.fetch_output(remote_path, path))
@@ -1940,12 +1947,13 @@ def _return_outputs(
     return delivered
 
 
-def _remove_stale_scratch(directory: Path, pattern: re.Pattern[str]) -> None:
+def _remove_stale_scratch(directory: Path, *, staging: bool) -> None:
     """Reclaim day-old return scratch only when its recorded writer is provably gone."""
     try:
         entries = list(directory.iterdir())
     except OSError:
         return
+    pattern = _return_pattern(staging)
     cutoff = time.time() - _STALE_RETURN_SCRATCH_S
     for entry in entries:
         match = pattern.fullmatch(entry.name)
@@ -1953,12 +1961,12 @@ def _remove_stale_scratch(directory: Path, pattern: re.Pattern[str]) -> None:
             continue
         try:
             info = entry.lstat()
-            if info.st_mtime >= cutoff or not owner_gone(match):
+            if info.st_mtime >= cutoff or not _stage_owner().owner_gone(match):
                 continue
-            if (pattern is _RETURN_STAGE and stat.S_ISDIR(info.st_mode)
+            if (staging and stat.S_ISDIR(info.st_mode)
                     and not _is_directory_link(entry)):
                 shutil.rmtree(entry)
-            elif pattern is _RETURN_TEMP and stat.S_ISREG(info.st_mode):
+            elif not staging and stat.S_ISREG(info.st_mode):
                 entry.unlink()
         except OSError:
             continue
@@ -1981,8 +1989,8 @@ def _install_staged(staged: Path, dest: Path, name: str,
     """Copy one verified staged file beside ``dest`` and publish it only where ``dest``
     is still absent. The receipt notes a scratch copy that could not be removed."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    _remove_stale_scratch(dest.parent, _RETURN_TEMP)
-    tmp = dest.parent / f".remrun-return-{owner_id()}-{uuid.uuid4().hex}.tmp"
+    _remove_stale_scratch(dest.parent, staging=False)
+    tmp = dest.parent / f".remrun-return-{_stage_owner().owner_id()}-{uuid.uuid4().hex}.tmp"
     try:
         with staged.open("rb") as source, tmp.open("xb") as target:
             shutil.copyfileobj(source, target, 1024 * 1024)

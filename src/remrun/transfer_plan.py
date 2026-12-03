@@ -72,7 +72,8 @@ def _changed_since(prev: FileEntry | None, cur: FileEntry | None) -> bool:
     """
     if prev is None or cur is None:
         return prev is not cur
-    if (prev.sha256 is None or cur.sha256 is None) and prev.identity != cur.identity:
+    if (prev.identity is not None and (prev.sha256 is None or cur.sha256 is None)
+            and prev.identity != cur.identity):
         return True
     return not entries_same(prev, cur)
 

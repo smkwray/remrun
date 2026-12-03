@@ -2292,3 +2292,39 @@ def test_mtime_restored_during_run(tmp_path, local_edit):
     else:
         assert post.pulled == [dest.name]
         assert dest.read_bytes() == b"remote" and post.next_baseline is not None
+
+
+@pytest.mark.parametrize("phase", ["preflight-local", "preflight-remote", "pullback"])
+def test_legacy_unhashed_baseline_preserves_delete_and_pullback(tmp_path, phase):
+    local, root, transport, backup = setup(tmp_path)
+    remote = Path(root)
+    remote.mkdir(exist_ok=True, parents=True)
+    for folder in (local, remote):
+        for name in ("deleted", "unchanged", "output"):
+            (folder / name).write_bytes(b"before")
+    def legacy(folder):
+        raw = state_module.manifest_to_json(build_manifest(folder, [], hash_below_bytes=1))
+        for entry in raw["files"].values():
+            assert entry["sha256"] is None
+            for key in ("dev", "ino", "ctime_ns"):
+                entry.pop(key)
+        return state_module.manifest_from_json(raw)
+
+    left, right = legacy(local), legacy(remote)
+    opts = dict(transport=transport, local_root=local, remote_root=root, excludes=[],
+                hash_below_bytes=1, backup_root=backup, conflict_remote_root=backup.parent / "remote")
+    origin = local if phase == "preflight-remote" else remote
+    (origin / "deleted").unlink()
+    if phase == "pullback":
+        (remote / "output").write_bytes(b"after")
+        result = postrun_pullback(**opts, pre_local_manifest=left, pre_remote_manifest=right,
+                                  write_scope_paths=["deleted", "output"])
+        assert result.conflicts == []
+        assert result.pulled == ["output"] and (local / "output").read_bytes() == b"after"
+        for baseline in (result.next_baseline.local_manifest, result.next_baseline.remote_manifest):
+            assert baseline["unchanged"].identity is not None
+    else:
+        result = preflight_reconcile(**opts, prev_local=left, prev_remote=right)
+        assert result.conflicts == []
+        assert result.local_manifest["unchanged"].identity is not None
+    assert not (local / "deleted").exists() and not (remote / "deleted").exists()

@@ -83,7 +83,7 @@ def test_bootstrap_protocol_failure_preserves_helper_diagnostics(
         }},
     )
     monkeypatch.setattr(
-        transport, "exec_control" if device.is_windows else "exec", lambda *_args, **_kwargs: ExecResult(1, stdout, "helper error\n")
+        transport, "exec_control" if device.is_windows else "exec", lambda argv, **_kwargs: ExecResult(1, stdout, "helper error\n" + argv[-1] + "1;")
     )
     result = execute_bootstrap(
         transport, device=device, project=project, plan=plan,

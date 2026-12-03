@@ -1204,6 +1204,15 @@ def postrun_pullback(
         for rel in deleted:
             local_path = local_root / rel
             pre_local_entry = pre_local_manifest.get(rel)
+            if (pre_local_entry is not None and pre_local_entry.sha256 is None
+                    and pre_local_entry.identity is None):
+                # Compare the old launch record using the evidence it actually held.
+                # Pin the current version for the subsequent backup and unlink.
+                current = cur_local.get(rel)
+                if current is not None and _changed_since(pre_local_entry, current):
+                    result.conflicts.append(rel)
+                    continue
+                pre_local_entry = current
             outcome = transport.mirror_delete(
                 local_root, remote_root, rel, expected=pre_local_entry, delete_local=True,
                 backup=lambda: _backup_local(local_root, rel, backup_root, backup_below_bytes),
@@ -1229,6 +1238,14 @@ def postrun_pullback(
         within=within,
     )
     if not result.conflicts:
+        # Retire unchanged legacy records without adopting unrelated edits that
+        # still belong to the next preflight.
+        for baseline, fresh in ((next_local, result.local_manifest_after), (next_remote, post_remote)):
+            for rel, saved in baseline.items():
+                if saved.identity is None and saved.sha256 is None:
+                    current = fresh.get(rel)
+                    if current is not None and not _changed_since(saved, current):
+                        baseline[rel] = current
         result.next_baseline = NextBaseline(
             local_manifest=next_local,
             remote_manifest=next_remote,

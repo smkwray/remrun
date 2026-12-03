@@ -308,7 +308,7 @@ def test_a_scratch_copy_that_cannot_be_removed_keeps_its_receipt(tmp_path, monke
     assert all("simulated cleanup failure" in receipt["cleanup_warning"] for receipt in receipts)
     stranded = {name for name in _files(returned) if name not in {"alpha.md", "beta.md"}}
     assert len(stranded) == 2
-    assert all(executor._RETURN_TEMP.fullmatch(name) for name in stranded)
+    assert all(executor._return_pattern(staging=False).fullmatch(name) for name in stranded)
 
 
 def test_ownership_lost_after_the_first_install_stops_the_second(tmp_path):

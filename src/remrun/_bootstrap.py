@@ -422,7 +422,15 @@ def main(argv: list[str] | None = None) -> int:
         help="with --check, the target checkout whose lock inputs must match; without "
              "it only the environment is inspected",
     )
+    parser.add_argument("--exit-marker")
     args = parser.parse_args(argv)
+    code = _run(args)
+    if args.exit_marker:
+        sys.stderr.write(f"{args.exit_marker}{code};")
+    return code
+
+
+def _run(args: argparse.Namespace) -> int:
     try:
         payload = _load_payload(args.payload)
         valid_environment, environment_detail = _environment_state(

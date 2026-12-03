@@ -27,7 +27,7 @@ from remrun.transport import (
     SSHPowerShellTransport,
     TelemetryRequest,
     TransportError,
-    _extract_windows_exit_marker,
+    _extract_exit_marker,
     _ps_command_argv,
     _ps_encode,
     _ps_squote,
@@ -63,6 +63,10 @@ class Recorder:
         self.calls.append({"argv": argv, "input": input_bytes, "timeout": timeout,
                            "on_stdout": on_stdout})
         result = self.responder(argv, input_bytes)
+        if "-EncodedCommand " in argv[-1] and 0 <= result.returncode < 255:
+            marker = re.search(r"__REMRUN_EXIT_[0-9a-f]{32}__", decoded(argv[-1]))
+            if marker and marker[0].encode() not in result.stderr:
+                result.stderr += f"{marker[0]}{result.returncode};".encode()
         # Mirror the real transport: when the caller asked for live output, feed it
         # the same bytes the buffered path would have returned at exit.
         if on_stdout is not None and getattr(result, "stdout", None):
@@ -194,7 +198,7 @@ def test_remove_remote_tree_requires_verified_absence(monkeypatch):
     assert "Test-Path -LiteralPath 'D:\\remrun\\stage'" in script
 
 
-def test_extract_windows_exit_marker_requires_terminated_record():
+def test_extract_exit_marker_requires_terminated_record():
     marker = "__REMRUN_EXIT_test__"
     for stderr in (
         f"user {marker}",
@@ -202,23 +206,23 @@ def test_extract_windows_exit_marker_requires_terminated_record():
         f"user {marker}-;",
         f"user {marker}not-a-number;",
     ):
-        assert _extract_windows_exit_marker(stderr, marker) == (stderr, None)
+        assert _extract_exit_marker(stderr, marker) == (stderr, None)
 
 
-def test_extract_windows_exit_marker_preserves_user_stderr_and_trailing_digits():
+def test_extract_exit_marker_preserves_user_stderr_and_trailing_digits():
     marker = "__REMRUN_EXIT_test__"
     user_spoof = f"before {marker}91; still-user "
     stderr = user_spoof + marker + "7;123 after"
 
-    cleaned, exit_code = _extract_windows_exit_marker(stderr, marker)
+    cleaned, exit_code = _extract_exit_marker(stderr, marker)
 
     assert exit_code == 7
     assert cleaned == user_spoof + "123 after"
 
 
-def test_extract_windows_exit_marker_ignores_other_private_nonce():
+def test_extract_exit_marker_ignores_other_private_nonce():
     stderr = "user __REMRUN_EXIT_other__91; output"
-    assert _extract_windows_exit_marker(stderr, "__REMRUN_EXIT_expected__") == (
+    assert _extract_exit_marker(stderr, "__REMRUN_EXIT_expected__") == (
         stderr,
         None,
     )
@@ -1422,3 +1426,12 @@ def test_legacy_inline_resource_script_exceeds_artificial_2048_boundary():
     )
     del modern
     assert len(legacy) > _PS_CONTROL_SOURCE_LAUNCHER_LIMIT
+
+
+@pytest.mark.parametrize("client_exit", [-15, 0, 1, 255])
+def test_user_command_requires_target_exit_frame(monkeypatch, client_exit):
+    transport = SSHPowerShellTransport(device())
+    transport._address = "example.com"
+    monkeypatch.setattr(transport, "_run", lambda *args, **kwargs: cp(client_exit))
+    with pytest.raises(TransportError):
+        transport.exec(["python", "-V"], cwd="/project")

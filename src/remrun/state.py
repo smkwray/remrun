@@ -15,8 +15,13 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from ._durable_runner import pid_liveness
-from ._stage_owner import started
 from .manifest import FileEntry, Manifest
+
+
+def started(pid: int) -> int | None:
+    from .transport import _checkout_helper
+
+    return _checkout_helper("_stage_owner").started(pid)
 
 
 def default_state_root() -> Path:

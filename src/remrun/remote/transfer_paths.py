@@ -108,7 +108,7 @@ def planned_state(d, leaf, info, plan, incoming=None, size=None):
     return 'conflict'
 
 
-def planned_delete(root, rel, plan, prepare=None, before_unlink=None):
+def planned_delete(root, rel, plan, *, backup=None, origin_absent=None, before_unlink=None):
     """With no plan, only prove absence. Otherwise unlink only the planned version."""
     rel = safe(rel)
     try:
@@ -126,18 +126,23 @@ def planned_delete(root, rel, plan, prepare=None, before_unlink=None):
             return 'absent'
         if plan is None or planned_state(d, leaf, info, plan) != 'matched':
             return 'conflict'
-        if prepare is not None:
-            if not prepare():
-                return 'conflict'
-            # The backup and the origin check may have taken time. Re-read the
+        if backup is not None:
+            backup()
+            # The backup may have taken time. Re-read the
             # named version through the same parent before authorizing its unlink.
             info = os.stat(dst, dir_fd=dst_dir, follow_symlinks=False)
             if planned_state(d, leaf, info, plan) != 'matched':
                 return 'conflict'
+        if origin_absent is None or not origin_absent():
+            return 'conflict'
         if NT:
             parent(root, rel, False)
         if before_unlink is not None:
             before_unlink()
+        # Another writer can change the verified version during the origin probe.
+        now = os.stat(dst, dir_fd=dst_dir, follow_symlinks=False)
+        if ident(now) != ident(info) or now.st_ctime_ns != info.st_ctime_ns:
+            return 'conflict'
         os.unlink(dst, dir_fd=dst_dir)
         return 'deleted'
     except (OSError, ValueError):

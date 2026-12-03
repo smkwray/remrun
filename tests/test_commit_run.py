@@ -1518,7 +1518,8 @@ def test_a_ready_environment_tied_to_a_checkout_is_not_reused(commit_env):
 
 
 @pytest.mark.parametrize(("mode", "interrupt"), [
-    ("commit", "disconnect"), ("commit", "incomplete_guard"), ("bootstrap", "SIGINT"),
+    ("commit", "disconnect"), ("commit", "incomplete_guard"),
+    ("commit", "signal_exit"), ("commit", "unframed_success"), ("commit", "ssh_255"), ("bootstrap", "SIGINT"),
     ("safe", "SIGTERM"), ("commit", "SIGINT"), ("commit", "SIGTERM"),
     *([("commit", "SIGHUP")] if hasattr(signal, "SIGHUP") else []),
 ])
@@ -1557,6 +1558,9 @@ def test_bootstrap_interrupt_keeps_running_helpers_tree_and_grant(
             while not started.exists() and helper.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.02)
             assert started.exists()
+            if interrupt in {"signal_exit", "unframed_success", "ssh_255"}:
+                code = {"signal_exit": -15, "unframed_success": 0, "ssh_255": 255}[interrupt]
+                return ExecResult(code, '{"status":"bootstrapped"}', "")
             if interrupt == "disconnect":
                 raise TransportError("connection lost after the helper started")
             if interrupt == "incomplete_guard":
@@ -2764,10 +2768,12 @@ def test_windows_seeding_uses_native_paths_and_long_path_git(commit_env, monkeyp
     # The real PowerShell construction of that clone: literal tokens, native cwd.
     t = SSHPowerShellTransport(_ps_device())
     t._address = "winbox"
-    calls, run = _recorder(b"")
+    from test_ssh_powershell import Recorder, cp
+
+    run = Recorder(lambda _argv, _input: cp(0))
     monkeypatch.setattr(t, "_run", run)
     t.exec(clone, cwd=clone_cwd)
-    encoded = calls[-1]["argv"][-1].split("-EncodedCommand ", 1)[1].split(";", 1)[0].strip()
+    encoded = run.commands[-1].split("-EncodedCommand ", 1)[1].split(";", 1)[0].strip()
     script = base64.b64decode(encoded).decode("utf-16-le")
     assert f"Set-Location -LiteralPath '{work.path}'" in script
     assert "'clone' '--no-checkout' '-q' '--config' 'core.longpaths=true'" in script

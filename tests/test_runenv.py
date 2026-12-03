@@ -111,6 +111,7 @@ def test_localsim_exec_applies_env_and_path(tmp_path: Path):
 
 
 def test_ssh_posix_exec_exports_env_and_path(monkeypatch):
+    import re
     import subprocess
 
     t = SSHPosixTransport(dev(login_shell=False))
@@ -120,7 +121,8 @@ def test_ssh_posix_exec_exports_env_and_path(monkeypatch):
 
     def fake_run(argv, input_bytes=None, timeout=None, on_stdout=None):
         calls["script"] = argv[-1]
-        return subprocess.CompletedProcess(argv, 0, b"", b"")
+        marker = re.search(r"__REMRUN_EXIT_[0-9a-f]{32}__", argv[-1])[0]
+        return subprocess.CompletedProcess(argv, 0, b"", f"{marker}0;".encode())
 
     monkeypatch.setattr(t, "_run", fake_run)
     t.exec(["python", "x.py"], cwd="/p",
@@ -129,4 +131,4 @@ def test_ssh_posix_exec_exports_env_and_path(monkeypatch):
     # ~ expanded to remote home, venv bin prepended before $PATH.
     assert "export VIRTUAL_ENV=/srv/alice/venvs/foo" in script
     assert 'export PATH=/srv/alice/venvs/foo/bin:"$PATH"' in script
-    assert script.endswith("cd /p && python x.py")
+    assert "cd /p && python x.py" in script

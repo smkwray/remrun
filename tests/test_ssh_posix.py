@@ -5,6 +5,7 @@ import io
 import hashlib
 import json
 import os
+import re
 import stat
 import shlex
 import signal
@@ -60,6 +61,9 @@ class Recorder:
         self.calls.append({"argv": argv, "input": input_bytes, "timeout": timeout,
                            "on_stdout": on_stdout})
         result = self.responder(argv, input_bytes)
+        marker = re.search(r"__REMRUN_EXIT_[0-9a-f]{32}__", argv[-1])
+        if marker and 0 <= result.returncode < 255:
+            result.stderr += f"{marker[0]}{result.returncode};".encode()
         # Mirror the real transport: when the caller asked for live output, feed it
         # the same bytes the buffered path would have returned at exit.
         if on_stdout is not None and getattr(result, "stdout", None):
@@ -402,7 +406,7 @@ def test_exec_builds_cd_and_command(monkeypatch):
     assert res.exit_code == 0
     assert res.stdout == "hi\n"
     script = rec.scripts[-1]
-    assert script == "cd /srv/user/workspace/proj/p/analysis && Rscript do/tmp/test.R"
+    assert script.split(" ); printf ", 1)[0].removeprefix("( ") == "cd /srv/user/workspace/proj/p/analysis && Rscript do/tmp/test.R"
     # user@host target present.
     assert "user@macbox.local" in rec.calls[-1]["argv"]
 
@@ -413,7 +417,7 @@ def test_exec_login_shell_wraps_in_bash_lc(monkeypatch):
     rec = Recorder(lambda a, i: cp(0))
     monkeypatch.setattr(t, "_run", rec)
     t.exec(["Rscript", "a.R"], cwd="/x")
-    assert rec.scripts[-1] == "bash -lc 'cd /x && Rscript a.R'"
+    assert rec.scripts[-1].split(" ); printf ", 1)[0].removeprefix("( ") == "bash -lc 'cd /x && Rscript a.R'"
 
 
 def test_extract_telemetry():
@@ -464,7 +468,7 @@ def test_exec_telemetry_wraps_sampler_and_parses(monkeypatch):
     assert res.telemetry["avg_cpu_pct"] == 150.0
     # Command wrapped in the rusage sampler, inner shell invocation preserved.
     script = rec.scripts[-1]
-    assert script.startswith("python3 -c ")
+    assert script.startswith("( python3 -c ")
     assert " -- bash -lc " in script
     assert "RUSAGE_CHILDREN" in script
 
@@ -535,7 +539,7 @@ def test_exec_detailed_staging_failure_runs_plain_command_with_explicit_unknown(
     )
 
     assert result.exit_code == 3
-    assert rec.scripts[-1] == "cd /project && python3 worker.py"
+    assert rec.scripts[-1].split(" ); printf ", 1)[0].removeprefix("( ") == "cd /project && python3 worker.py"
     assert result.stderr == spoof.decode()
     assert result.telemetry["status"] == "unavailable"
     assert result.telemetry["memory"]["coverage"] == "sampler_failed"
@@ -556,7 +560,7 @@ def test_exec_quotes_paths_with_spaces(monkeypatch):
     rec = Recorder(lambda a, i: cp(0))
     monkeypatch.setattr(t, "_run", rec)
     t.exec(["ls"], cwd="/a b/c")
-    assert rec.scripts[-1] == "cd '/a b/c' && ls"
+    assert rec.scripts[-1].split(" ); printf ", 1)[0].removeprefix("( ") == "cd '/a b/c' && ls"
 
 
 def test_manifest_pipes_runner_and_parses(monkeypatch):
@@ -1363,3 +1367,23 @@ def test_ssh_posix_reservation_refusal_is_structured(monkeypatch):
     assert result.status == "refused"
     assert result.reason == "insufficient_live_memory"
     assert result.reservation is None
+
+
+@pytest.mark.parametrize("client_exit", [-15, 0, 1, 255])
+def test_user_command_requires_target_exit_frame(monkeypatch, client_exit):
+    transport = SSHPosixTransport(device())
+    transport._address = "example.com"
+    monkeypatch.setattr(transport, "_run", lambda *args, **kwargs: cp(client_exit))
+    with pytest.raises(TransportError):
+        transport.exec(["python", "-V"], cwd="/project")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="executes the POSIX target shell")
+def test_target_shell_reports_exact_user_exit(tmp_path, monkeypatch):
+    transport = SSHPosixTransport(device(login_shell=False))
+    transport._address = "example.com"
+    def shell(_address, script, **kwargs):
+        return subprocess.run(["sh", "-c", script], capture_output=True, check=False)
+    monkeypatch.setattr(transport, "_remote", shell)
+    result = transport.exec(["sh", "-c", "printf problem >&2; exit 255"], cwd=str(tmp_path))
+    assert result.exit_code == 255 and result.stderr == "problem"
