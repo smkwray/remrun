@@ -1072,7 +1072,7 @@ class _ScriptedRemote:
     def manifest(self, remote_root, excludes, hash_below_bytes, include_paths=()):  # noqa: ANN001
         return dict(self.post)
 
-    def remote_path_exists(self, path: str) -> bool:
+    def remote_dir_exists(self, path: str) -> bool:
         return True
 
     def remote_join(self, root: str, rel: str) -> str:
@@ -1957,7 +1957,7 @@ def test_pullback_refuses_a_missing_target_root(tmp_path: Path):
     (local / "keep.txt").write_text("unchanged")
     pre = reconcile(local, root, transport, backup)
     shutil.rmtree(root)
-    with pytest.raises(TransportError, match="project root .* is missing; nothing was deleted"):
+    with pytest.raises(TransportError, match="project root .* is missing or not a directory; nothing was deleted"):
         postrun_pullback(
             transport=transport, local_root=local, remote_root=root, excludes=[],
             hash_below_bytes=1000, pre_remote_manifest=pre.remote_manifest,
@@ -2137,3 +2137,26 @@ def test_every_settled_member_is_recorded_when_an_earlier_one_fails_verification
     partial = caught.value.partial
     assert partial.failed == ["out/keep.txt"]
     assert partial.pulled == ["out/part-0000.csv", "out/part-0001.csv"]
+
+
+@pytest.mark.parametrize("backend", ["local-sim", "ssh-posix"])
+def test_pullback_refuses_a_target_root_replaced_by_a_file(tmp_path, backend):
+    """The target's project root became a regular file. Its listing is not an empty
+    tree, and no prior file is mirrored as deleted."""
+    import shutil
+
+    local, root, transport, backup = setup(tmp_path)
+    (local / "keep.txt").write_text("unchanged")
+    pre = reconcile(local, root, transport, backup)
+    shutil.rmtree(root)
+    Path(root).write_text("not a directory")
+    if backend == "ssh-posix":
+        transport = _pipe_transport([])
+    with pytest.raises(TransportError, match="not a directory"):
+        postrun_pullback(
+            transport=transport, local_root=local, remote_root=root, excludes=[],
+            hash_below_bytes=1000, pre_remote_manifest=pre.remote_manifest,
+            pre_local_manifest=pre.local_manifest, backup_root=backup,
+            conflict_remote_root=tmp_path / "conflicts",
+        )
+    assert (local / "keep.txt").read_text() == "unchanged"

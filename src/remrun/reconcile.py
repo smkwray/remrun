@@ -380,7 +380,7 @@ def _remote_root_present(transport: BaseTransport, remote_root: str) -> bool:
     'not present' so the guard errs toward aborting rather than mass-deleting.
     """
     try:
-        return bool(transport.remote_path_exists(remote_root))
+        return bool(transport.remote_dir_exists(remote_root))
     except (TransportError, NotImplementedError, OSError):
         return False
 
@@ -880,12 +880,13 @@ def _require_listed_root(
     transport: BaseTransport, remote_root: str, listing: Manifest, before: Manifest,
 ) -> None:
     """A listing with nothing in it, where files were listed before, may only mean they
-    were deleted when the target confirms the root itself still exists: the manifest
+    were deleted when the target confirms the root is still a directory: the manifest
     runner lists a missing root as empty, and that must never read as every file
     deleted."""
-    if not listing and before and not transport.remote_path_exists(remote_root):
+    if not listing and before and not transport.remote_dir_exists(remote_root):
         raise TransportError(
-            f"the target's project root {remote_root} is missing; nothing was deleted"
+            f"the target's project root {remote_root} is missing or not a directory; "
+            "nothing was deleted"
         )
 
 

@@ -28,7 +28,9 @@ from typing import Any, BinaryIO, Callable, Iterable, Iterator
 from ._durable_runner import MAX_TOKEN_CHARS
 from .frame import decode_file_frame, encode_file_frame
 from .job_observation import JobObservation, RegistryRetirement, observation_warning
-from .manifest import FileEntry, Manifest, build_manifest, sha256_file, stat_identity
+from .manifest import (
+    FileEntry, Manifest, ManifestError, build_manifest, sha256_file, stat_identity,
+)
 from .memory_guard import (
     RESERVATION_TTL_SECONDS,
     MemoryAdmissionResult,
@@ -235,15 +237,18 @@ _PATH_EXISTS = "__REMRUN_EXISTS__"
 _PATH_ABSENT = "__REMRUN_ABSENT__"
 # Absent only when the OS says so (ENOENT, ENOTDIR); a path it cannot inspect, such as
 # one under a directory this user may not search, fails the probe instead.
+# With a second argument ``dir``, only a directory counts as present.
+_PATH_NOT_DIRECTORY = "__REMRUN_NOT_DIRECTORY__"
 _PATH_EXISTS_PROG = (
-    "import errno,os,sys\n"
+    "import errno,os,stat,sys\n"
     "try:\n"
-    " os.stat(sys.argv[1])\n"
+    " info=os.stat(sys.argv[1])\n"
     "except OSError as e:\n"
     " if e.errno not in (errno.ENOENT,errno.ENOTDIR):raise\n"
     f" print({_PATH_ABSENT!r})\n"
     "else:\n"
-    f" print({_PATH_EXISTS!r})\n"
+    f" print({_PATH_NOT_DIRECTORY!r} if sys.argv[2:]==['dir'] and not stat.S_ISDIR(info.st_mode)"
+    f" else {_PATH_EXISTS!r})\n"
 )
 
 
@@ -252,7 +257,8 @@ def _path_exists_result(remote_path: str, proc: subprocess.CompletedProcess) -> 
     connection or inspection failure, or contradictory answers, raise, so a target that
     cannot answer never reads as a missing path."""
     answer = proc.stdout.decode("utf-8", "replace").split() if proc.returncode == 0 else []
-    markers = [token for token in answer if token in (_PATH_EXISTS, _PATH_ABSENT)]
+    markers = [token for token in answer
+               if token in (_PATH_EXISTS, _PATH_ABSENT, _PATH_NOT_DIRECTORY)]
     if len(markers) == 1:
         return markers[0] == _PATH_EXISTS
     detail = proc.stderr.decode("utf-8", "replace").strip() or (
@@ -2595,6 +2601,12 @@ class BaseTransport:
         target that cannot answer raises ``TransportError``."""
         raise NotImplementedError
 
+    def remote_dir_exists(self, remote_path: str) -> bool:
+        """Whether ``remote_path`` is a directory on the remote, as
+        ``remote_path_exists`` answers for any path: a file there is False. The probe
+        that guards a listing, since a root that is not a directory lists as empty."""
+        raise NotImplementedError
+
     def manifest(
         self,
         remote_root: str,
@@ -3071,6 +3083,9 @@ class LocalSimTransport(BaseTransport):
     def remote_path_exists(self, remote_path: str) -> bool:
         return Path(remote_path).exists()
 
+    def remote_dir_exists(self, remote_path: str) -> bool:
+        return Path(remote_path).is_dir()
+
     def resolve_managed_executable(
         self,
         bindir: str,
@@ -3144,13 +3159,16 @@ class LocalSimTransport(BaseTransport):
         include_paths: Iterable[str] = (),
         unhashed: Iterable[str] = (),
     ) -> Manifest:
-        return build_manifest(
-            Path(remote_root),
-            exclude_patterns,
-            hash_below_bytes=hash_below_bytes or None,
-            include_paths=include_paths,
-            unhashed=unhashed,
-        )
+        try:
+            return build_manifest(
+                Path(remote_root),
+                exclude_patterns,
+                hash_below_bytes=hash_below_bytes or None,
+                include_paths=include_paths,
+                unhashed=unhashed,
+            )
+        except ManifestError as exc:
+            raise TransportError(f"remote manifest failed: {exc}") from exc
 
     def hash_entry(self, remote_path: str) -> FileEntry:
         proc = subprocess.run(
@@ -5675,11 +5693,17 @@ class SSHPosixTransport(_SSHCommon):
             )
 
     def remote_path_exists(self, remote_path: str) -> bool:
+        return self._probe_path(remote_path, directory=False)
+
+    def remote_dir_exists(self, remote_path: str) -> bool:
+        return self._probe_path(remote_path, directory=True)
+
+    def _probe_path(self, remote_path: str, *, directory: bool) -> bool:
         address = self._address_or_resolve()
         p = self._expand_remote(remote_path)
-        proc = self._remote(
-            address, shlex.join([self.device.remote_python, "-S", "-c", _PATH_EXISTS_PROG, p])
-        )
+        proc = self._remote(address, shlex.join([
+            self.device.remote_python, "-S", "-c", _PATH_EXISTS_PROG, p, *(["dir"] if directory else []),
+        ]))
         return _path_exists_result(remote_path, proc)
 
     def resolve_managed_executable(
@@ -6758,13 +6782,24 @@ class SSHPowerShellTransport(_SSHCommon):
             raise TransportError(f"delete {remote_path} failed: {detail}")
 
     def remote_path_exists(self, remote_path: str) -> bool:
+        return self._probe_path(remote_path, directory=False)
+
+    def remote_dir_exists(self, remote_path: str) -> bool:
+        return self._probe_path(remote_path, directory=True)
+
+    def _probe_path(self, remote_path: str, *, directory: bool) -> bool:
         address = self._address_or_resolve()
         p = self._expand_remote(remote_path)
+        present = (
+            f"if ($item.PSIsContainer) {{ Write-Output '{_PATH_EXISTS}' }} "
+            f"else {{ Write-Output '{_PATH_NOT_DIRECTORY}' }}"
+            if directory else f"Write-Output '{_PATH_EXISTS}'"
+        )
         # Test-Path answers False for a path it may not inspect; only the provider's
         # not-found error means absent, and any other error fails the probe.
         script = (
-            f"try {{ $null = Get-Item -LiteralPath {_ps_squote(p)} -Force -ErrorAction Stop; "
-            f"Write-Output '{_PATH_EXISTS}' }}\n"
+            f"try {{ $item = Get-Item -LiteralPath {_ps_squote(p)} -Force -ErrorAction Stop; "
+            f"{present} }}\n"
             "catch [System.Management.Automation.ItemNotFoundException] "
             f"{{ Write-Output '{_PATH_ABSENT}' }}\n"
             "catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }"

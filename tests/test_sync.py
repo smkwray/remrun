@@ -390,6 +390,7 @@ class _StubInsensitiveTransport:
     def expand_remote(self, p): return p
     def remote_join(self, root, sub): return root + ("/" + sub if sub else "")
     def remote_path_exists(self, p): return True
+    def remote_dir_exists(self, p): return True
     def manifest(self, *a, **k): return {}
 
 
@@ -406,6 +407,7 @@ class _BatchingLocalTransport:
     def expand_remote(self, p): return p
     def remote_join(self, root, sub): return str(Path(root) / Path(sub)) if sub else str(root)
     def remote_path_exists(self, p): return Path(p).exists()
+    def remote_dir_exists(self, p): return Path(p).is_dir()
 
     def ensure_remote_dir(self, p):
         Path(p).mkdir(parents=True, exist_ok=True)
@@ -450,7 +452,7 @@ def test_sync_refuses_when_the_remote_root_check_cannot_answer(tmp_path: Path, m
     remote.mkdir()
 
     class _NoAnswer(_BatchingLocalTransport):
-        def remote_path_exists(self, p):
+        def remote_dir_exists(self, p):
             raise TransportError("ssh connection failed (exit 255)")
 
         def manifest(self, root, excludes, hash_below_bytes=0):
@@ -596,7 +598,7 @@ def _local_pipe_transport(remote: Path, monkeypatch):
     transport = SSHPosixTransport(_local_sim_device())
     transport._address = "example.com"
     local_backend = _BatchingLocalTransport(remote)
-    for method in ("probe", "manifest", "expand_remote", "remote_join", "remote_path_exists",
+    for method in ("probe", "manifest", "expand_remote", "remote_join", "remote_dir_exists",
                    "ensure_remote_dir"):
         monkeypatch.setattr(transport, method, getattr(local_backend, method))
     command = transport._python_command

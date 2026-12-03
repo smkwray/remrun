@@ -227,6 +227,9 @@ def build_manifest(
     manifest: Manifest = {}
     if not root.exists():
         return manifest
+    if not root.is_dir():
+        # Listed as empty it would read as every file deleted.
+        raise ManifestError(f"{root} exists but is not a directory")
 
     def _abort(err: OSError) -> None:
         # Fail CLOSED: a directory we cannot enumerate must NOT silently vanish from the

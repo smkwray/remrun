@@ -617,7 +617,15 @@ def build_manifest(
     unhashed=(),
 ) -> dict:
     files: dict = {}
-    if not os.path.isdir(root):
+    # A missing root lists as empty, for the caller to judge. One that exists as
+    # anything but a directory is an error: listing it as empty would read as every
+    # file deleted.
+    try:
+        if not stat.S_ISDIR(os.stat(root).st_mode):
+            raise RunnerError(f"project root {root} exists but is not a directory")
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ENOTDIR):
+            raise RunnerError(f"cannot inspect project root {root}: {exc}") from exc
         return files
     excludes = list(excludes)
     # Scratch (a commit run's transfer excludes) is listed without a hash; a directory

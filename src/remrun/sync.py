@@ -322,8 +322,8 @@ def run_sync_result(config: RemrunConfig, *, arg: str, device_name: str,
 
     if direction != "push":  # a wrong/absent remote root otherwise looks like an empty tree
         try:
-            if not transport.remote_path_exists(remote_root):
-                reporter.event("error", message=f"remote root does not exist: {remote_root} "
+            if not transport.remote_dir_exists(remote_root):
+                reporter.event("error", message=f"remote root is not a directory: {remote_root} "
                                "(check [sync_roots]/--remote, or use --push to create it)")
                 result.exit_code = EXIT_INFRA
                 return result

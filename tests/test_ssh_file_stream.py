@@ -752,3 +752,59 @@ def test_a_file_from_before_1970_keeps_its_mtime(tmp_path, direction):
         })
     assert set(outcomes.values()) == {"pushed" if direction == "push" else "pulled"}
     assert (dst / "old.txt").stat().st_mtime_ns == before_1970
+
+
+def _local_pipe_runner(kind: str):
+    """Either SSH backend with a local shell for SSH, running the target runner here."""
+    windows = kind == "ssh-powershell"
+    device = Device.from_mapping("winbox" if windows else "macbox", {
+        "kind": kind, "os": "windows" if windows else "posix",
+        "shell": "pwsh" if windows else "sh", "remote_python": sys.executable,
+    })
+    backend = (SSHPowerShellTransport if windows else SSHPosixTransport)(device)
+    backend._address = "example.com"
+    backend._ssh_base = lambda _address, connect_timeout=None: ["/bin/sh", "-c"]
+    return backend
+
+
+@pytest.mark.parametrize("kind", ["ssh-posix", "ssh-powershell"])
+def test_runner_listing_refuses_a_root_that_is_not_a_directory(tmp_path, kind):
+    """A project root replaced by a regular file is not an empty tree: listing it fails.
+    A missing root and a genuinely empty directory still list as empty."""
+    backend = _local_pipe_runner(kind)
+    (tmp_path / "root").write_text("not a directory")
+    with pytest.raises(TransportError, match="exists but is not a directory"):
+        backend.manifest(str(tmp_path / "root"), [], 0)
+    (tmp_path / "empty").mkdir()
+    assert backend.manifest(str(tmp_path / "empty"), [], 0) == {}
+    assert backend.manifest(str(tmp_path / "absent"), [], 0) == {}
+
+
+def test_directory_probe_says_directory_not_just_exists(tmp_path):
+    backend = _local_pipe_posix()
+    (tmp_path / "file").write_text("x")
+    assert backend.remote_path_exists(str(tmp_path / "file"))
+    assert not backend.remote_dir_exists(str(tmp_path / "file"))
+    assert backend.remote_dir_exists(str(tmp_path))
+    assert not backend.remote_dir_exists(str(tmp_path / "absent"))
+
+
+@pytest.mark.parametrize(("answer", "present"), [
+    ("__REMRUN_EXISTS__", True), ("__REMRUN_NOT_DIRECTORY__", False), ("__REMRUN_ABSENT__", False),
+])
+def test_powershell_directory_probe_asks_for_a_container(answer, present):
+    backend = SSHPowerShellTransport(Device.from_mapping("winbox", {
+        "kind": "ssh-powershell", "os": "windows", "shell": "pwsh",
+    }))
+    backend._address = "example.com"
+    scripts = []
+
+    def remote(_address, script, **_kwargs):
+        scripts.append(script)
+        return subprocess.CompletedProcess([], 0, answer.encode(), b"")
+
+    backend._ps_remote = remote
+    assert backend.remote_dir_exists("C:\\\\work\\\\project") is present
+    assert "PSIsContainer" in scripts[-1]
+    backend.remote_path_exists("C:\\\\work\\\\project")
+    assert "PSIsContainer" not in scripts[-1]

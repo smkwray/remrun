@@ -1201,7 +1201,7 @@ def finalize_commit_outputs(
         )
     try:
         # A vanished tree would read as every file deleted; never attribute that.
-        if not transport.remote_path_exists(work["tree"]):
+        if not transport.remote_dir_exists(work["tree"]):
             raise TransportError(f"the run's private tree {work['tree']} is gone")
         try:
             local_odd = nonregular_paths(plan.project.local_project_root, plan.outputs)
