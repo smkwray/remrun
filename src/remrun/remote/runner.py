@@ -4268,6 +4268,272 @@ def work_tree(request: dict) -> dict:
         return {"status": "refused", "reason": str(exc)}
 
 
+# The target's --input cache: one file per content, ``<state_root>/work/inputs/<sha256>``.
+# A run's tree names the entries it used in ``<id>/input-digests``; the controller
+# streams a missing input to ``<id>/input.upload`` and the cache publishes it from there.
+INPUT_CACHE = "inputs"
+INPUT_STAGED = "input.upload"
+_INPUT_REFS = "input-digests"
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+def _at(directory, name):
+    """``(path, dir_fd)`` for ``name`` in a directory given by handle or by path."""
+    if isinstance(directory, int):
+        return name, directory
+    return os.path.join(directory, name), None
+
+
+def _work_child(root: str, name: str, *, create: bool = False):
+    """``<root>/work/<name>`` checked as ``work_tree`` checks a tree: ``(work, child)`` as
+    handles opened without following links where the platform has them, else as checked
+    paths; ``None`` when absent. ``create`` makes ``<name>`` in a plain ``work``."""
+    if create:
+        work_root = os.path.join(root, "work")
+        os.makedirs(work_root, exist_ok=True)
+        if _linked(os.lstat(work_root)):
+            raise _Refused(f"{work_root} is a link")
+        try:
+            os.mkdir(os.path.join(work_root, name))
+        except FileExistsError:
+            pass
+    if _PINNED:
+        return _pinned_tree(root, name)
+    path = _tree_by_path(root, name)
+    return None if path is None else (os.path.dirname(path), path)
+
+
+def _close(*handles) -> None:
+    for handle in handles:
+        if isinstance(handle, int):
+            os.close(handle)
+
+
+def _open_plain(directory, name, flags):
+    """``name`` in ``directory`` opened as a regular file, never through a link; by path,
+    where opening follows a link, it is looked at first."""
+    path, dir_fd = _at(directory, name)
+    if dir_fd is None:
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            info = None
+            if not flags & os.O_CREAT:
+                raise
+        if info is not None and (_linked(info) or not stat.S_ISREG(info.st_mode)):
+            raise _Refused(f"{name} is a link or not a regular file")
+    try:
+        fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                     0o600, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.EMLINK}:
+            raise _Refused(f"{name} is a link") from exc
+        raise
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise _Refused(f"{name} is not a regular file")
+    return fd
+
+
+def _use_input(request: dict) -> dict:
+    """Copy cache entry ``sha256`` into the run's tree at ``path``: ``materialized``, or
+    ``missing`` or ``corrupt`` (then discarded) when the controller must send it. With
+    ``staged``, the run's just-sent ``input.upload`` is published as the entry first.
+    The run's directory must carry the request's owner marker."""
+    root, work_id, owner = request["state_root"], request["work_id"], request.get("owner")
+    digest, size, rel = request["sha256"], request["bytes"], request["path"]
+    if not isinstance(work_id, str) or not _WORK_TREE_ID.fullmatch(work_id) \
+            or not isinstance(owner, str) or not owner:
+        return {"status": "refused", "reason": "not a work id and owner remrun allocates"}
+    if not isinstance(digest, str) or not _DIGEST.fullmatch(digest) or isinstance(size, bool) \
+            or not isinstance(size, int) or size < 0:
+        return {"status": "refused", "reason": "not an input identity"}
+    tree = os.path.join(root, "work", work_id, "tree")
+    parts = rel.split("/") if isinstance(rel, str) else [""]
+    dest = os.path.join(tree, *parts)
+    try:
+        inside = os.path.commonpath([tree, dest]) == tree
+    except ValueError:
+        inside = False
+    if not inside or any(part in {"", ".", ".."} or "\\" in part for part in parts):
+        return {"status": "refused", "reason": f"{rel!r} is not a path in the run's tree"}
+    handles: list = []
+    try:
+        opened = _work_child(root, work_id)
+        if opened is None:
+            raise _Refused(f"{work_id} is not a work tree on this target")
+        handles.extend(opened)
+        run = opened[1]
+        _owned(_marker(*_at(run, "owner")), owner, False)
+        opened = _work_child(root, INPUT_CACHE, create=True)
+        if opened is None:
+            raise _Refused("the input cache vanished as it was made")
+        handles.extend(opened)
+        cache = opened[1]
+        # Named in the run's directory before the entry is opened, so a prune that reads
+        # the names after this keeps the entry.
+        with os.fdopen(_open_plain(run, _INPUT_REFS, os.O_WRONLY | os.O_CREAT | os.O_APPEND),
+                       "a", encoding="ascii") as refs:
+            refs.write(digest + "\n")
+        entry, entry_fd = _at(cache, digest)
+        if request.get("staged"):
+            staged, staged_fd = _at(run, INPUT_STAGED)
+            try:
+                # POSIX replaces an entry atomically; Windows refuses an existing one,
+                # which another run published, with these same bytes, first.
+                os.rename(staged, entry, src_dir_fd=staged_fd, dst_dir_fd=entry_fd)
+            except FileExistsError:
+                os.unlink(staged, dir_fd=staged_fd)
+        try:
+            source = os.fdopen(_open_plain(cache, digest, os.O_RDONLY), "rb")
+        except FileNotFoundError:
+            return {"status": "missing"}
+        with source:
+            info = os.fstat(source.fileno())
+            # Last used: a prune judges an entry's age by it, again just before removing.
+            os.utime(source.fileno() if os.utime in os.supports_fd else entry)
+            good = info.st_size == size and _copy_hashed(source, dest, size, digest)
+        if not good:
+            try:
+                if os.path.samestat(os.stat(entry, dir_fd=entry_fd, follow_symlinks=False),
+                                    info):
+                    os.unlink(entry, dir_fd=entry_fd)
+            except FileNotFoundError:
+                pass
+            return {"status": "corrupt"}
+        return {"status": "materialized", "bytes": size, "sha256": "sha256:" + digest}
+    except _Refused as exc:
+        return {"status": "refused", "reason": str(exc)}
+    finally:
+        _close(*handles)
+
+
+def _copy_hashed(source, dest: str, size: int, digest: str) -> bool:
+    """Copy ``source`` to a new private file at ``dest`` only if it reads as exactly
+    ``size`` bytes with SHA-256 ``digest``; otherwise leave ``dest`` as it was.
+
+    A plain copy on every OS: a hard link would let the run, its owner, make the cached
+    bytes writable again, and a reflink needs per-filesystem calls the standard library
+    lacks, plus a second read to verify. This read is the verification."""
+    parent = os.path.dirname(dest)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".remrun-input-", suffix=".tmp", dir=parent)
+    seen, count = hashlib.sha256(), 0
+    try:
+        with os.fdopen(fd, "wb") as out:
+            while True:
+                block = source.read(1048576)
+                if not block:
+                    break
+                out.write(block)
+                seen.update(block)
+                count += len(block)
+            out.flush()
+            os.fsync(out.fileno())
+        if count != size or seen.hexdigest() != digest:
+            return False
+        os.replace(tmp, dest)
+        return True
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def _input_refs(work, removing) -> set:
+    """Every cache entry a tree under ``work`` names (a live or kept run's), apart from
+    the trees in ``removing``."""
+    names: set = set()
+    for name, info in _entries(work):
+        if not _WORK_TREE_ID.fullmatch(name) or _linked(info) or not stat.S_ISDIR(info.st_mode) \
+                or name in removing:
+            continue
+        try:
+            with (_BelowFd if isinstance(work, int) else _BelowPath)(work, name) as tree:
+                fd = _open_plain(tree, _INPUT_REFS, os.O_RDONLY)
+        except FileNotFoundError:
+            continue  # no inputs, or removed meanwhile
+        with os.fdopen(fd, "rb") as refs:
+            names.update(refs.read().decode("ascii", "replace").split())
+    return names
+
+
+def _prune_inputs(request: dict) -> dict:
+    """Remove (``prune``) or list (``size``) the cache entries that no tree under ``work``
+    names, ``keep`` does not list, and nothing used for ``max_age_seconds``. A listing
+    leaves out the names of the trees in ``removing``, which its caller would remove
+    first. Each entry is judged again just before it is removed; one that cannot be
+    removed is ``failed``."""
+    root, action = request["state_root"], request["action"]
+    keep, removing = request.get("keep", []), request.get("removing", [])
+    max_age = request.get("max_age_seconds")
+    if isinstance(max_age, bool) or not isinstance(max_age, int) or max_age < 0 \
+            or not isinstance(keep, list) or not isinstance(removing, list):
+        return {"status": "refused", "reason": "no retention, or no lists, to prune by"}
+    answer = {"status": "pruned" if action == "prune" else "measured",
+              "removed": [], "kept": [], "failed": []}
+    opened = None
+    try:
+        opened = _work_child(root, INPUT_CACHE)
+        if opened is None:
+            return answer
+        work, cache = opened
+        referenced = _input_refs(work, removing)
+        cutoff = time.time() - max_age
+        for name, info in _entries(cache):
+            if not _DIGEST.fullmatch(name):
+                continue
+            item = {"sha256": name, "bytes": info.st_size}
+            if _linked(info) or not stat.S_ISREG(info.st_mode):
+                answer["failed"].append({**item, "reason": "not a regular file"})
+                continue
+            reason = ("in-use" if name in keep else "referenced" if name in referenced
+                      else "retention" if info.st_mtime > cutoff else None)
+            if reason is None and action == "prune":
+                try:
+                    # By path, the directories are checked again just before (as for trees).
+                    if not _PINNED and _tree_by_path(root, INPUT_CACHE) is None:
+                        continue
+                    path, dir_fd = _at(cache, name)
+                    now = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+                    if now.st_mtime > cutoff:
+                        reason = "retention"  # used, or published again, meanwhile
+                    elif _linked(now) or not stat.S_ISREG(now.st_mode):
+                        raise _Refused(f"{name} is a link or not a regular file")
+                    else:
+                        os.unlink(path, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    continue
+                except (OSError, _Refused) as exc:
+                    answer["failed"].append({**item, "reason": str(exc)})
+                    continue
+            if reason is None:
+                answer["removed"].append(item)
+            else:
+                answer["kept"].append({**item, "reason": reason})
+        return answer
+    except _Refused as exc:
+        return {"status": "refused", "reason": str(exc)}
+    finally:
+        if opened is not None:
+            _close(*opened)
+
+
+def input_cache(request: dict) -> dict:
+    """The --input cache under ``<state_root>/work/inputs``: ``use`` one entry for a run,
+    or ``prune``/``size`` the cache. ``work`` and ``inputs`` must be plain directories
+    under the state root, as for ``work_tree``; a failure to inspect raises."""
+    root, action = request.get("state_root"), request.get("action")
+    if not isinstance(root, str) or not os.path.isabs(root):
+        return {"status": "refused", "reason": f"state root {root!r} is not absolute"}
+    if action == "use":
+        return _use_input(request)
+    if action in {"prune", "size"}:
+        return _prune_inputs(request)
+    return {"status": "refused", "reason": f"unknown action {action!r}"}
+
+
 def legacy_main() -> int:
     if _LEGACY_REQUEST is None:
         sys.stderr.write("remrun-runner: missing request\n")
@@ -4291,9 +4557,9 @@ def legacy_main() -> int:
     if operation == "nonregular":
         sys.stdout.write(json.dumps({"paths": nonregular_paths(request["root"], request["paths"])}))
         return 0
-    if operation == "work_tree":
+    if operation in {"work_tree", "input_cache"}:
         try:
-            answer = work_tree(request)
+            answer = (work_tree if operation == "work_tree" else input_cache)(request)
         except OSError as exc:
             sys.stderr.write(f"{type(exc).__name__}: {exc}\n")
             return 1

@@ -155,6 +155,39 @@ def _work_tree_result(proc: subprocess.CompletedProcess) -> dict[str, Any]:
     return data
 
 
+def _input_cache_result(proc: subprocess.CompletedProcess) -> dict[str, Any]:
+    """Parse the runner's ``input_cache`` answer; a failure or anything incomplete raises."""
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", "replace").strip() or f"exit {proc.returncode}"
+        raise TransportError(f"target input cache operation failed: {detail}")
+    try:
+        data = json.loads(proc.stdout.decode("utf-8", "replace"))
+    except json.JSONDecodeError as exc:
+        raise TransportError(f"target input cache operation returned invalid JSON: {exc}") \
+            from exc
+    status = data.get("status") if isinstance(data, dict) else None
+
+    def entries(key: str) -> bool:
+        items = data.get(key)
+        return isinstance(items, list) and all(
+            isinstance(item, dict) and isinstance(item.get("sha256"), str)
+            and isinstance(item.get("bytes"), int) and not isinstance(item["bytes"], bool)
+            and item["bytes"] >= 0
+            and (key == "removed" or isinstance(item.get("reason"), str))
+            for item in items
+        )
+
+    if not (
+        status in {"missing", "corrupt"}
+        or status == "refused" and isinstance(data.get("reason"), str)
+        or status == "materialized" and isinstance(data.get("sha256"), str)
+        and isinstance(data.get("bytes"), int)
+        or status in {"pruned", "measured"} and all(map(entries, ("removed", "kept", "failed")))
+    ):
+        raise TransportError("target input cache operation returned no usable answer")
+    return data
+
+
 def _nonregular_result(proc: subprocess.CompletedProcess) -> list[str]:
     """Parse the runner's ``nonregular`` answer; anything else raises."""
     if proc.returncode != 0:
@@ -2167,6 +2200,12 @@ class BaseTransport:
         ``TransportError``."""
         raise NotImplementedError
 
+    def input_cache(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Use or prune the target's ``--input`` cache through the runner's ``input_cache``
+        op (see ``remote/runner.py``), checked there as ``work_tree`` is. A failure
+        raises ``TransportError``."""
+        raise NotImplementedError
+
     # --- diagnostics ------------------------------------------------------
     def probe(self) -> ProbeResult:
         raise NotImplementedError
@@ -2696,6 +2735,13 @@ class LocalSimTransport(BaseTransport):
             capture_output=True, check=False, creationflags=_NO_WINDOW,
         )
         return _work_tree_result(proc)
+
+    def input_cache(self, request: dict[str, Any]) -> dict[str, Any]:
+        proc = subprocess.run(
+            [sys.executable, "-"], input=_runner_program({"op": "input_cache", **request}),
+            capture_output=True, check=False, creationflags=_NO_WINDOW,
+        )
+        return _input_cache_result(proc)
 
     def probe(self) -> ProbeResult:
         return ProbeResult(reachable=True, address="localhost", detail="local-sim", remote_os="posix")
@@ -5202,6 +5248,9 @@ class SSHPosixTransport(_SSHCommon):
             self._runner(_work_tree_request(action, state_root, work_id, owner, unmarked))
         )
 
+    def input_cache(self, request: dict[str, Any]) -> dict[str, Any]:
+        return _input_cache_result(self._runner({"op": "input_cache", **request}))
+
 
 class SSHPowerShellTransport(_SSHCommon):
     """Windows backend over OpenSSH + PowerShell.
@@ -6320,6 +6369,9 @@ class SSHPowerShellTransport(_SSHCommon):
         return _work_tree_result(
             self._runner(_work_tree_request(action, state_root, work_id, owner, unmarked))
         )
+
+    def input_cache(self, request: dict[str, Any]) -> dict[str, Any]:
+        return _input_cache_result(self._runner({"op": "input_cache", **request}))
 
 
 def make_transport(device: Device) -> BaseTransport:

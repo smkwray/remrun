@@ -3,8 +3,10 @@
 The source comes from git, never from the target's synced checkout. A remrun-owned
 bare cache under the target's state root receives a bundle (incremental when the cache
 already holds an ancestor), and each run clones it into ``<state_root>/work/<id>/tree``.
-Only the declared ``--output`` paths return, through the ordinary pullback; the tree is
-removed after a clean, verified pullback and retained otherwise.
+Each ``--input`` is copied into the tree from a content-addressed cache beside it,
+``<state_root>/work/inputs/<sha256>``, and sent only when the cache lacks it. Only the
+declared ``--output`` paths return, through the ordinary pullback; the tree is removed
+after a clean, verified pullback and retained otherwise.
 """
 from __future__ import annotations
 
@@ -42,6 +44,7 @@ from .manifest import (
 from .models import Device, RunPlan
 from .planner import paths_overlap
 from .reconcile import PullbackResult, postrun_pullback
+from .remote.runner import INPUT_STAGED
 from .state import (
     RetentionPolicy,
     UnknownCompletionHazardError,
@@ -349,6 +352,15 @@ def _registry_path(target: str, work_id: str) -> Path:
     return _registry_dir(target) / f"{work_id}.json"
 
 
+# Beside a target's records: this controller has used that target's input cache, so
+# `clean --work` prunes the cache even once no tree record is left.
+_INPUT_CACHE_MARK = "input-cache"
+
+
+def _input_cache_mark(target: str) -> Path:
+    return _registry_dir(target) / _INPUT_CACHE_MARK
+
+
 def record_work(
     plan: RunPlan, run_id: str, work: CommitWork, state: str, reason: str | None = None
 ) -> None:
@@ -542,6 +554,44 @@ def prune_work_trees(
                        outcome=outcome)
 
 
+def prune_input_cache(
+    transport: BaseTransport,
+    target: str,
+    policy: RetentionPolicy,
+    report: Callable[..., None],
+    *,
+    keep: list[str] | tuple[str, ...] = (),
+    dry_run: bool = False,
+    removing: list[str] | tuple[str, ...] = (),
+    kept_events: bool = False,
+) -> dict[str, Any]:
+    """Remove (or, in a dry run, list) the target's cached inputs that no tree under its
+    ``work`` names (a live or kept run's), that ``keep`` does not list, and that no run
+    has used for ``[logging] failed_log_retention_days``. A dry run leaves out the names
+    of the trees in ``removing``, which a real sweep removes first. Each is reported
+    with its bytes as ``input_pruned`` (``input_prunable``), and ``input_prune_failed``
+    when it could not be removed; ``kept_events`` also reports each kept one as
+    ``input_kept`` with its reason. Once the cache is empty, this controller's mark of
+    it goes. Returns the target's answer; a refusal raises ``TransportError``.
+    """
+    answer = transport.input_cache({
+        "action": "size" if dry_run else "prune", "state_root": _state_root(transport),
+        "max_age_seconds": policy.failed_log_days * 86400, "keep": list(keep),
+        "removing": list(removing),
+    })
+    if answer["status"] == "refused":
+        raise TransportError(f"the target's input cache: {answer['reason']}")
+    for item in answer["removed"]:
+        report("input_prunable" if dry_run else "input_pruned", **item)
+    for item in answer["failed"]:
+        report("input_prune_failed", **item)
+    for item in answer["kept"] if kept_events else ():
+        report("input_kept", **item)
+    if not dry_run and not answer["kept"] and not answer["failed"]:
+        _input_cache_mark(target).unlink(missing_ok=True)
+    return answer
+
+
 def _reach(device: Device) -> tuple[BaseTransport | None, str | None]:
     """A transport to ``device`` with its state root resolved, or why there is none."""
     try:
@@ -588,7 +638,8 @@ def clean_work_trees(
     include_unmarked: bool = False,
 ) -> bool:
     """``remrun clean --work``: prune this controller's trees on every target it keeps
-    records for, or only ``target``, by ``_verdict``.
+    records for, or only ``target``, by ``_verdict``, and then the input cache of each
+    such target whose cache it has used (``prune_input_cache``).
 
     Every kept tree is reported with its reason, and each due tree is judged again just
     before it is measured or removed. A tree without an owner marker is kept and
@@ -607,10 +658,11 @@ def clean_work_trees(
             folder: ids for folder, ids in folders.items() if _keeps_records_in(target, folder)
         }
     cutoff = _cutoff(policy)
-    kept = done = failed = measured = 0
+    kept = done = failed = measured = inputs = input_bytes = 0
     failed_targets: list[str] = []
     for folder, ids in folders.items():
-        if not ids:
+        cached = (folder / _INPUT_CACHE_MARK).exists()
+        if not ids and not cached:
             continue
         tell = partial(report, target=folder.name)
         owners = sorted(name for name in devices if _keeps_records_in(name, folder))
@@ -640,8 +692,9 @@ def clean_work_trees(
                 kept += 1
             else:
                 due.append(path)
-        if not due:
+        if not due and not cached:
             continue
+        removing: list[str] = []  # in a dry run, the trees it lists as prunable
         transport, detail = _reach(devices[name])
         if transport is None:
             tell("work_target_failed", detail=detail, work_ids=[path.stem for path in due])
@@ -675,6 +728,7 @@ def clean_work_trees(
                         tell("work_prunable", bytes=size, **fields)
                         measured += size
                         done += 1
+                        removing.append(record["work_id"])
                     continue
                 outcome = remove_work(transport, name, record["work_id"], record["path"], tell,
                                       owner=record.get("owner"), unmarked=include_unmarked)
@@ -697,9 +751,23 @@ def clean_work_trees(
             except (UnknownCompletionHazardError, ValueError, OSError) as exc:
                 tell("work_failed", work_id=path.stem, detail=str(exc))
                 failed += 1
+        else:
+            if not cached:
+                continue
+            try:
+                answer = prune_input_cache(transport, name, policy, tell, dry_run=dry_run,
+                                           removing=removing, kept_events=True)
+            except (ValueError, TransportError, OSError) as exc:
+                tell("input_cache_failed", detail=str(exc))
+                failed_targets.append(folder.name)
+                continue
+            inputs += len(answer["removed"])
+            input_bytes += sum(item["bytes"] for item in answer["removed"])
+            failed += len(answer["failed"])
     report("clean_work", dry_run=dry_run, targets=len(folders), kept=kept, failed=failed,
-           failed_targets=failed_targets,
-           **({"prunable": done, "bytes": measured} if dry_run else {"removed": done}))
+           failed_targets=failed_targets, input_bytes=input_bytes,
+           **({"prunable": done, "bytes": measured, "inputs_prunable": inputs} if dry_run
+              else {"removed": done, "inputs_removed": inputs}))
     return not failed and not failed_targets
 
 
@@ -866,11 +934,22 @@ def seed_commit_tree(
 ) -> None:
     """Build the run's private tree; raise ``CandidateRefusal`` before any target write.
 
-    Order: prune old trees, measure the disk, size the bundle, refuse below the floor;
-    only then write: cache, bundle fetch, clone, checkout, ``--input`` overlay, and the
-    launch manifests the pullback compares against.
+    Order: prune old trees and cached inputs, measure the disk, size the bundle, refuse
+    below the floor; only then write: cache, bundle fetch, clone, checkout, ``--input``
+    overlay (from the target's input cache), and the launch manifests the pullback
+    compares against.
     """
     prune_work_trees(transport, plan, policy, report)
+    cached: dict[str, int] = {}
+    wanted = {item["sha256"]: int(item["bytes"]) for item in source.inputs}
+    if wanted or _input_cache_mark(plan.target.name).exists():
+        try:
+            answer = prune_input_cache(transport, plan.target.name, policy, report,
+                                       keep=sorted(wanted))
+        except (ValueError, TransportError, NotImplementedError, OSError) as exc:
+            report("input_cache_failed", detail=str(exc))
+        else:
+            cached = {item["sha256"]: item["bytes"] for item in answer["kept"]}
     try:
         limit = _remote_memory_limit_mib(config, plan.project_config, None)
         git = _repository_scaled_transport(transport, limit, operation="commit seeding")
@@ -902,7 +981,10 @@ def seed_commit_tree(
         bundle = Path(scratch) / "seed.bundle"
         has_bundle, prerequisites = _local_bundle(local_root, source.commit, bases, bundle)
         bundle_bytes = bundle.stat().st_size if has_bundle else 0
-        input_bytes = sum(int(item["bytes"]) for item in source.inputs)
+        # An input the target's cache lacks is stored twice: cached, and the run's copy.
+        input_bytes = sum(int(item["bytes"]) for item in source.inputs) + sum(
+            size for digest, size in wanted.items() if cached.get(digest) != size
+        )
         needed = source.tree_bytes + input_bytes + bundle_bytes
         floor = work_min_free_fraction(config)
         free, total = int(probe["free_bytes"]), int(probe["total_bytes"])
@@ -946,15 +1028,10 @@ def seed_commit_tree(
     _remote_git_ok(git, work.tree, [
         "-c", "core.longpaths=true", "checkout", "-q", "--detach", source.commit,
     ])
+    if source.inputs:
+        _input_cache_mark(plan.target.name).touch()
     for item in source.inputs:
-        local = local_root.joinpath(*item["path"].split("/"))
-        with local.open("rb") as handle:
-            receipt = transport.materialize_input(
-                handle, transport.remote_join(work.tree, item["path"]),
-                expected_bytes=int(item["bytes"]), expected_sha256=item["sha256"],
-            )
-        if receipt.get("sha256") != "sha256:" + item["sha256"]:
-            raise TransportError(f"--input {item['path']} arrived with a different SHA-256")
+        _place_input(transport, work, local_root, item, report)
     transport.ensure_remote_dir(remote_cwd)
     # Scratch (the project's transfer excludes) is never hashed, here or after the run,
     # and a directory they cover entirely is not walked: only a path outside them
@@ -968,6 +1045,43 @@ def seed_commit_tree(
         local_root, plan.tree_excludes, hash_below_bytes=plan.hash_below_bytes or None,
         include_paths=plan.outputs, within=plan.outputs,
     ))
+
+
+def _place_input(
+    transport: BaseTransport, work: CommitWork, local_root: Path, item: dict[str, Any],
+    report: Callable[..., None],
+) -> None:
+    """Copy one ``--input`` into the run's tree from the target's input cache, which
+    checks the bytes as it copies them. Only when the cache lacks them, or held a
+    corrupt copy (then discarded), are they sent, into the run's directory first and
+    from there into the cache."""
+    request = {
+        "action": "use", "state_root": _state_root(transport), "work_id": work.work_id,
+        "owner": work.owner, "sha256": item["sha256"], "bytes": int(item["bytes"]),
+        "path": item["path"],
+    }
+    answer = transport.input_cache(request)
+    if answer["status"] in {"missing", "corrupt"}:
+        report("input_cache_miss", path=item["path"], bytes=item["bytes"],
+               reason=answer["status"])
+        local = local_root.joinpath(*item["path"].split("/"))
+        with local.open("rb") as handle:
+            receipt = transport.materialize_input(
+                handle, transport.native_join(work.path, INPUT_STAGED),
+                expected_bytes=int(item["bytes"]), expected_sha256=item["sha256"],
+            )
+        if receipt.get("sha256") != "sha256:" + item["sha256"]:
+            raise TransportError(f"--input {item['path']} arrived with a different SHA-256")
+        answer = transport.input_cache({**request, "staged": True})
+    elif answer["status"] == "materialized":
+        report("input_cache_hit", path=item["path"], bytes=item["bytes"])
+    if (answer["status"], answer.get("sha256"), answer.get("bytes")) != (
+        "materialized", "sha256:" + item["sha256"], int(item["bytes"])
+    ):
+        raise TransportError(
+            f"--input {item['path']} was not placed from the target's input cache: "
+            + answer.get("reason", answer["status"])
+        )
 
 
 # --- finalization -----------------------------------------------------------------

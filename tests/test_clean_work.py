@@ -8,6 +8,7 @@ Pruning at a commit launch shares the same rules, so the safety tests run both.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -111,7 +112,8 @@ def _records(root: Path, target: str) -> dict[str, dict]:
 
 def _trees(root: Path, target: str) -> set[str]:
     work = root / target / "work"
-    return {p.name for p in work.iterdir() if p.name != "git"} if work.is_dir() else set()
+    return {p.name for p in work.iterdir() if p.name not in {"git", "inputs"}} \
+        if work.is_dir() else set()
 
 
 def _freed(path: Path) -> int:
@@ -679,3 +681,91 @@ def test_a_tree_under_a_state_root_that_is_gone_is_absent(tmp_path, monkeypatch)
     for pinned in (True, False):
         monkeypatch.setattr(runner, "_PINNED", pinned)
         assert _remove(tmp_path / f"gone-{pinned}") == {"status": "absent"}
+
+
+# --- the targets' --input caches ------------------------------------------------------
+
+
+def _input_run(target: str, data: bytes, *, fail: bool = False) -> str:
+    """A commit run on ``target`` with ``data`` as its --input; the input's digest. A
+    failing run keeps its tree, which goes on naming the input."""
+    (Path.cwd() / "data").mkdir(exist_ok=True)
+    (Path.cwd() / "data" / "in.bin").write_bytes(data)
+    assert main(["run", target, "--transfer", "commit", "--output", "out/",
+                 "--input", "data/in.bin", "--", sys.executable, "-c",
+                 "raise SystemExit(3)" if fail else "print(1)"]) == (3 if fail else EXIT_OK)
+    return hashlib.sha256(data).hexdigest()
+
+
+def _inputs(root: Path, target: str) -> set[str]:
+    cache = root / target / "work" / "inputs"
+    return {p.name for p in cache.iterdir()} if cache.is_dir() else set()
+
+
+def _unused_since_2000(root: Path, target: str, digest: str) -> None:
+    os.utime(root / target / "work" / "inputs" / digest, (946684800, 946684800))
+
+
+def test_cached_inputs_are_pruned_once_no_tree_names_them_and_they_go_unused(fleet, capsys):
+    """A cached --input outlives the runs that used it. `clean --work` frees it once no
+    live or kept tree names it and no run has used it for the retention, also on a
+    target where no tree record is left; a commit launch does the same on its target.
+    One a kept tree still names stays until that tree goes."""
+    kept_by_tree = _input_run("sim_a", b"the kept tree's input", fail=True)
+    unused = _input_run("sim_a", b"a finished run's input")
+    alone = _input_run("sim_b", b"the only input on sim_b")
+    at_launch = _input_run("sim_c", b"pruned by a launch")
+    assert _records(fleet, "sim_b") == {}
+    for target, digest in (("sim_a", kept_by_tree), ("sim_a", unused), ("sim_b", alone),
+                           ("sim_c", at_launch)):
+        _unused_since_2000(fleet, target, digest)
+
+    _launch_prunes("sim_c")
+    assert _inputs(fleet, "sim_c") == set()
+
+    due = {("sim_a", unused, len(b"a finished run's input")),
+           ("sim_b", alone, len(b"the only input on sim_b"))}
+    code, events = _clean(capsys, "--dry-run")
+    assert code == EXIT_OK
+    assert {(e["target"], e["sha256"], e["bytes"]) for e in _named(events, "input_prunable")} \
+        == due
+    assert _inputs(fleet, "sim_a") == {kept_by_tree, unused} and _inputs(fleet, "sim_b")
+    (summary,) = _named(events, "clean_work")
+    assert (summary["inputs_prunable"], summary["input_bytes"]) == (2, sum(s for *_, s in due))
+
+    code, events = _clean(capsys)
+    assert code == EXIT_OK
+    assert _inputs(fleet, "sim_a") == {kept_by_tree} and _inputs(fleet, "sim_b") == set()
+    assert {(e["target"], e["sha256"], e["bytes"]) for e in _named(events, "input_pruned")} \
+        == due
+    assert [(e["sha256"], e["reason"]) for e in _named(events, "input_kept")] \
+        == [(kept_by_tree, "referenced")]
+    assert not (_registry(fleet, "sim_b") / "input-cache").exists()  # nothing left there
+    (summary,) = _named(events, "clean_work")
+    assert (summary["inputs_removed"], summary["input_bytes"]) == (2, sum(s for *_, s in due))
+
+    (work_id,) = _records(fleet, "sim_a")
+    _edit_record(fleet, "sim_a", work_id, created_at="2000-01-01T00:00:00Z")
+    code, events = _clean(capsys, "--dry-run")  # lists the input with the tree naming it
+    assert code == EXIT_OK and _inputs(fleet, "sim_a") == {kept_by_tree}
+    assert [e["work_id"] for e in _named(events, "work_prunable")] == [work_id]
+    assert [e["sha256"] for e in _named(events, "input_prunable")] == [kept_by_tree]
+    assert _clean(capsys)[0] == EXIT_OK
+    assert _trees(fleet, "sim_a") == set() and _inputs(fleet, "sim_a") == set()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks")
+def test_a_linked_input_cache_is_never_pruned(fleet, capsys):
+    """`<state_root>/work/inputs` replaced by a link would carry the removals outside
+    the state root; the target refuses it, for `clean --work` and a launch alike."""
+    digest = _input_run("sim_a", b"cached input")
+    _unused_since_2000(fleet, "sim_a", digest)
+    outside = fleet / "outside-inputs"
+    shutil.move(fleet / "sim_a" / "work" / "inputs", outside)
+    (fleet / "sim_a" / "work" / "inputs").symlink_to(outside, target_is_directory=True)
+    code, events = _clean(capsys)
+    assert code == EXIT_INFRA
+    (failed,) = _named(events, "input_cache_failed")
+    assert failed["target"] == "sim_a" and "link" in failed["detail"]
+    _launch_prunes("sim_a")
+    assert (outside / digest).is_file()

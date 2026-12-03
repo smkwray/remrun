@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -1204,7 +1205,6 @@ def test_floor_is_a_required_config_value(commit_env):
     assert not (env["target_state"] / "work").exists()
 
 
-
 def test_commit_run_returns_many_outputs_in_bounded_batches(commit_env, monkeypatch):
     """Thousands of small outputs must not cost a transfer each: the pullback asks the
     target for whole archives of up to 64 files, and every output still arrives."""
@@ -1672,6 +1672,177 @@ def test_an_environment_named_before_per_setup_folders_is_still_used(commit_env)
 
     assert len(_setups(log)) == 1
     assert not list(env["venvs"].glob("proj1-*"))
+
+
+# --- the target's --input cache ---------------------------------------------------------
+
+_SEED = bytes(range(256)) * 4096  # 1 MiB, standing in for a large batch seed
+_HASH_SEED = (
+    "import hashlib,pathlib; pathlib.Path('out/seed.sha').write_text("
+    "hashlib.sha256(pathlib.Path('data/seed.tar').read_bytes()).hexdigest())"
+)
+
+
+def _seed_file(env: dict, data: bytes = _SEED) -> tuple[Path, str]:
+    """``data/seed.tar`` in the project; its cache entry's path on the target, and digest."""
+    path = env["project"] / "data" / "seed.tar"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    return env["target_state"] / "work" / "inputs" / digest, digest
+
+
+def _seed_run(code: str) -> list[str]:
+    return ["run", "LOCAL_SIM", "--json", "--transfer", "commit", "--output", "out/",
+            "--input", "data/seed.tar", "--", *_py(code)]
+
+
+def _uploads(monkeypatch) -> list[int]:
+    """The size of every streamed --input upload, as the transport reads it."""
+    sent: list[int] = []
+    real = LocalSimTransport.materialize_input
+
+    def counted(self, source, remote_path, **kwargs):  # noqa: ANN001, ANN003
+        data = source.read()
+        sent.append(len(data))
+        return real(self, io.BytesIO(data), remote_path, **kwargs)
+
+    monkeypatch.setattr(LocalSimTransport, "materialize_input", counted)
+    return sent
+
+
+def test_a_second_run_with_the_same_input_sends_no_input_bytes(
+    commit_env, monkeypatch, capsys
+):
+    """A batch seed is the same bytes on every rerun. The target keeps one verified copy
+    per content under its state root, so only the first run sends it and the next
+    copies it from there. The disk check counts the cached copy only while the target
+    has none."""
+    env = commit_env
+    entry, digest = _seed_file(env)
+    sent = _uploads(monkeypatch)
+    assert main(["run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+                 *_py("print(1)")]) == EXIT_OK  # the git cache holds HEAD from now on
+    needed, hits = [], []
+    for _ in range(2):
+        capsys.readouterr()
+        assert main(_seed_run(_HASH_SEED)) == EXIT_OK
+        assert (env["project"] / "out" / "seed.sha").read_text() == digest
+        events = _events(capsys)
+        (disk,) = [e for e in events if e["event"] == "work_disk"]
+        assert disk["bundle"] == "cached"
+        needed.append(disk["needed_bytes"])
+        hits.append([e["path"] for e in events if e["event"] == "input_cache_hit"])
+    assert sent == [len(_SEED)]
+    assert hits == [[], ["data/seed.tar"]]
+    assert needed[0] - needed[1] == len(_SEED)
+    assert hashlib.sha256(entry.read_bytes()).hexdigest() == digest
+
+
+def test_a_run_that_rewrites_its_input_leaves_the_cached_copy_intact(commit_env, monkeypatch):
+    """The run gets its own copy, never a link to the cached one: a command that makes
+    its input writable and rewrites it in place changes only its own tree, and the next
+    run still receives the original bytes from the cache."""
+    env = commit_env
+    entry, digest = _seed_file(env)
+    sent = _uploads(monkeypatch)
+    rewrite = (
+        "import os,pathlib; p=pathlib.Path('data/seed.tar'); os.chmod(p,0o644); "
+        "f=open(p,'r+b'); f.write(b'the run wrote here'); f.close()"
+    )
+    status, run_id = _launch(env["state"], _seed_run(rewrite))
+    assert status == EXIT_CONFLICT  # a write outside --output keeps the tree
+    tree = Path(_summary(env["state"], run_id)["work"]["tree"])
+    assert (tree / "data" / "seed.tar").read_bytes().startswith(b"the run wrote here")
+    assert hashlib.sha256(entry.read_bytes()).hexdigest() == digest
+    assert entry.stat().st_nlink == 1
+    assert main(_seed_run(_HASH_SEED)) == EXIT_OK
+    assert (env["project"] / "out" / "seed.sha").read_text() == digest
+    assert sent == [len(_SEED)]
+
+
+@pytest.mark.parametrize("damage", ["flipped", "truncated"])
+def test_a_corrupted_cache_entry_is_discarded_and_the_input_sent_again(
+    commit_env, monkeypatch, capsys, damage
+):
+    """A cached copy whose bytes no longer match its name is never handed to a run, even
+    when its size and modification time look untouched: the copy into the tree hashes
+    what it reads, the entry is discarded and the input is sent again."""
+    env = commit_env
+    entry, digest = _seed_file(env)
+    sent = _uploads(monkeypatch)
+    assert main(_seed_run(_HASH_SEED)) == EXIT_OK
+    info = entry.stat()
+    data = bytearray(entry.read_bytes())
+    if damage == "flipped":
+        data[len(data) // 2] ^= 0xFF
+    else:
+        del data[-1]
+    entry.write_bytes(bytes(data))
+    os.utime(entry, ns=(info.st_atime_ns, info.st_mtime_ns))
+    capsys.readouterr()
+    assert main(_seed_run(_HASH_SEED)) == EXIT_OK
+    assert (env["project"] / "out" / "seed.sha").read_text() == digest
+    assert sent == [len(_SEED)] * 2
+    assert [e["reason"] for e in _events(capsys) if e["event"] == "input_cache_miss"] \
+        == ["corrupt"]
+    assert hashlib.sha256(entry.read_bytes()).hexdigest() == digest
+
+
+@pytest.mark.parametrize("platform", ["posix", "windows"])
+def test_two_runs_publishing_one_input_at_once_leave_one_valid_entry(
+    tmp_path, monkeypatch, platform
+):
+    """Two runs on one target that both missed the cache send the same input and publish
+    it at the same moment. Each upload is verified in its own run's directory and only
+    then renamed into the cache, so the entry is always one whole, verified file. On
+    POSIX the later rename replaces it atomically. The Windows case is simulated here:
+    the runner takes its by-path checks, and a rename onto an existing entry is refused,
+    as MoveFileEx does, so the later run discards its copy and uses the first."""
+    from remrun.remote import runner
+
+    if platform == "windows":
+        monkeypatch.setattr(runner, "_PINNED", False)
+    root = tmp_path / "st"
+    digest = hashlib.sha256(_SEED).hexdigest()
+    runs = {"0123456789": "o1", "abcdef0123": "o2"}
+    for work_id, owner in runs.items():
+        assert runner.work_tree({"action": "mark", "state_root": str(root),
+                                 "work_id": work_id, "owner": owner}) == {"status": "marked"}
+        (root / "work" / work_id / runner.INPUT_STAGED).write_bytes(_SEED)
+    together, atomic = threading.Barrier(len(runs)), threading.Lock()
+    real_rename = os.rename
+
+    def rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):  # noqa: ANN001
+        together.wait(timeout=30)
+        with atomic:
+            if platform == "windows" and os.path.lexists(dst):
+                raise FileExistsError(17, "Cannot create a file when that file already exists",
+                                      dst)
+            return real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(runner.os, "rename", rename)
+    answers: dict[str, dict] = {}
+
+    def use(work_id: str, owner: str) -> None:
+        answers[work_id] = runner.input_cache({
+            "action": "use", "state_root": str(root), "work_id": work_id, "owner": owner,
+            "sha256": digest, "bytes": len(_SEED), "path": "data/seed.tar", "staged": True,
+        })
+
+    threads = [threading.Thread(target=use, args=item) for item in runs.items()]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert {answer["status"] for answer in answers.values()} == {"materialized"}
+    assert os.listdir(root / "work" / "inputs") == [digest]
+    assert hashlib.sha256((root / "work" / "inputs" / digest).read_bytes()).hexdigest() \
+        == digest
+    for work_id in runs:
+        assert os.listdir(root / "work" / work_id / "tree" / "data") == ["seed.tar"]
+        assert (root / "work" / work_id / "tree" / "data" / "seed.tar").read_bytes() == _SEED
+        assert not (root / "work" / work_id / runner.INPUT_STAGED).exists()
 
 
 # --- leases ------------------------------------------------------------------------------
@@ -2206,3 +2377,83 @@ def test_windows_seeding_uses_native_paths_and_long_path_git(commit_env, monkeyp
     assert f"Set-Location -LiteralPath '{work.path}'" in script
     assert "'clone' '--no-checkout' '-q' '--config' 'core.longpaths=true'" in script
     assert f"'{work.cache}' '{work.tree}'" in script
+
+
+def test_a_windows_target_places_inputs_from_its_cache_by_native_paths(commit_env, monkeypatch):
+    """Simulated Windows target (no Windows host in this suite): the PowerShell transport
+    pipes the runner, carrying its input_cache request, to the target's `python -`,
+    naming the state root in backslash form. A cached input is copied there without any upload; a missing one is
+    streamed to the run's directory, then published from there."""
+    from dataclasses import replace
+
+    from remrun.config import load_config, load_retention
+    from remrun.isolated import commit_source, seed_commit_tree, work_paths
+    from remrun.planner import make_run_plan
+
+    env = commit_env
+    _seed_file(env)
+    (env["project"] / "data" / "other.bin").write_bytes(b"not cached yet")
+    config = load_config()
+    plan = replace(make_run_plan(
+        cwd=env["project"], config=config, target_name="LOCAL_SIM", command=["python", "x"],
+        transfer_mode="commit", outputs=["out/"], inputs=["data/seed.tar", "data/other.bin"],
+    ), target=_ps_device())
+    t = SSHPowerShellTransport(plan.target)
+    t._address = "winbox"
+    source = commit_source(plan)
+    digests = {item["path"]: item["sha256"] for item in source.inputs}
+    requests: list[dict] = []
+    cached = {digests["data/seed.tar"]}
+
+    def target(address, script, input_bytes=None, **kwargs):  # noqa: ANN001, ANN003
+        assert script == "python -"  # the request rides in the piped runner
+        request = _piped_request(input_bytes)
+        assert request.pop("op") == "input_cache"
+        requests.append(request)
+        if request["action"] == "prune":
+            answer = {"status": "pruned", "removed": [], "failed": [], "kept": [
+                {"sha256": digest, "bytes": len(_SEED), "reason": "in-use"}
+                for digest in cached
+            ]}
+        elif request["sha256"] in cached or request.get("staged"):
+            answer = {"status": "materialized", "bytes": request["bytes"],
+                      "sha256": "sha256:" + request["sha256"]}
+        else:
+            answer = {"status": "missing"}
+        return subprocess.CompletedProcess(script, 0, json.dumps(answer).encode(), b"")
+
+    uploads: list[str] = []
+
+    def upload(handle, remote_path, *, expected_bytes, expected_sha256):  # noqa: ANN001
+        uploads.append(remote_path)
+        return {"sha256": "sha256:" + expected_sha256}
+
+    monkeypatch.setattr(t, "_remote", target)
+    monkeypatch.setattr(t, "materialize_input", upload)
+    monkeypatch.setattr(t, "work_probe", lambda path: {
+        "path": path, "exists": False, "free_bytes": 10**12, "total_bytes": 10**12,
+        "git": "C:\\Program Files\\Git\\cmd\\git.exe",
+    })
+    monkeypatch.setattr(t, "exec", lambda *a, **k: ExecResult(0, "", "", None))
+    monkeypatch.setattr(t, "work_tree", lambda *args: {"status": "marked"})
+    for name in ("ensure_remote_dir", "push_file", "delete_remote"):
+        monkeypatch.setattr(t, name, lambda *a, **k: None)
+    monkeypatch.setattr(t, "manifest", lambda *a, **k: {})
+    work = work_paths(t, plan)
+    rdir = env["state"] / "runs" / "r"
+    rdir.mkdir(parents=True)
+    seed_commit_tree(
+        transport=t, plan=plan, config=config, policy=load_retention(config), run_id="r",
+        rdir=rdir, work=work, source=source, remote_cwd=t.remote_join(work.tree, "."),
+        report=lambda *a, **k: None,
+    )
+    assert uploads == [f"D:\\remrun\\state\\work\\{work.work_id}\\input.upload"]
+    assert [(r["action"], r.get("path"), bool(r.get("staged"))) for r in requests] == [
+        ("prune", None, False),
+        ("use", "data/seed.tar", False),
+        ("use", "data/other.bin", False),
+        ("use", "data/other.bin", True),
+    ]
+    assert {r["state_root"] for r in requests} == {"D:\\remrun\\state"}
+    assert all(r["owner"] == work.owner and r["work_id"] == work.work_id
+               for r in requests[1:])

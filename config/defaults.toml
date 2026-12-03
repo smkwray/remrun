@@ -9,7 +9,8 @@
 mode = "safe"
 # --transfer commit refuses a target, before writing anything there, unless the disk
 # holding its state root keeps at least this fraction of its size free after the
-# private tree, its --input files and the git bundle are added.
+# private tree, its --input files (twice for one the target has not cached yet) and
+# the git bundle are added.
 work_min_free_fraction = 0.15
 # Do not use .gitignore as the default remrun ignore list. Many generated project
 # outputs are gitignored but still important and synced.

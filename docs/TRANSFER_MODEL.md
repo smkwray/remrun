@@ -86,6 +86,8 @@ source        -> HEAD, plus each --input file (SHA-256 recorded); dirty tracked 
                  outside --output/--input refuse the run
 seeding       -> a bundle (incremental once the target's cache holds an ancestor) into a
                  bare cache under <state_root>/work/git/, then a local clone and checkout
+inputs        -> copied into the tree from the target's input cache under
+                 <state_root>/work/inputs/; sent only when the cache lacks the file
 the command   -> runs in tree/<relative cwd>; the target's checkout is never read or written
 outputs       -> ordinary pullback, limited to the --output paths; a symlink or special
                  file at or under one (target or local) is held: not pulled, its local
@@ -131,6 +133,7 @@ Refusals of one candidate (exit 2, nothing written to it; `--auto` tries the nex
 disk-unmeasured           -> the target's free space at its state root cannot be measured
 disk-floor                -> tree + inputs + bundle would leave less than
                              [transfer] work_min_free_fraction of that disk free
+                             (an input the target has not cached counts twice)
 git-unavailable           -> git is not on the target's PATH
 git-memory-limit-missing  -> a memory-guarded target has no [git_sync]
                              remote_memory_limit_mib for the git steps
@@ -183,6 +186,21 @@ Linux targets the checks and the removal go through directories opened without f
 links. Windows has no such calls, so there the checks are made by path and repeated just
 before the removal; a process running as the same user with write access to the state root
 could still redirect a removal between them.
+
+Each `--input` is kept on the target in an input cache shared by every commit run there:
+one file per content, at `<state_root>/work/inputs/<sha256>`. A rerun with the same input,
+from any controller, sends nothing; the target copies the cached file into the run's tree.
+That copy is a plain file, never a link to the cached one, so a command that changes its
+input changes only its own tree. The target hashes the bytes as it copies them: a cached
+file whose size or SHA-256 no longer matches its name is deleted and the input is sent
+again. A missing input is streamed into the run's own directory, checked against its
+SHA-256, and only then moved into the cache, so two runs sending the same input at once
+leave one whole, checked file. The disk check counts an input twice while the target has not
+cached it. Each tree records the cache files it used. The next commit run from this
+controller to that target, and `remrun clean --work`, remove a cached input that no live or
+kept tree names and that no run has used for `[logging] failed_log_retention_days`. The
+target checks the cache as it checks a tree: `work` and `inputs` must be plain directories
+under the state root, and only files named by a SHA-256 are removed.
 
 The command runs in `tree/<your relative directory>` with the target's usual virtual
 environment for the project. A declared `[run.bootstrap]` is checked on the target before
