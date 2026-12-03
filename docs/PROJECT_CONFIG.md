@@ -83,38 +83,67 @@ steps = [
 
 Setup runs before the command, where the run's files are: an ordinary run runs it in
 the target's checkout; a `--transfer commit` run runs it in its private copy of the
-commit, from that commit's lock inputs. A `--transfer none` run never runs setup.
-`remrun bootstrap TARGET` runs setup on one target with no command, from `HEAD`'s lock
-inputs in a private copy, and reports readiness; it needs a clean `HEAD` like a commit
-run and leaves nothing behind but the environment and its receipt. Use it before a
-batch of commit runs or before `--transfer none` runs. Because setup can run in a copy
-that is removed afterwards, steps must not tie the environment to the folder they run
-in: install dependencies only (as `--no-install-project` does above), not the project
-itself in editable mode.
+commit, from that commit's lock inputs. A commit run needs every lock input in `HEAD`
+with this checkout's bytes, or passed with `--input`; otherwise it is refused before any
+target. A `--transfer none` run never runs setup. `remrun bootstrap TARGET` runs setup
+on one target with no command, from `HEAD`'s lock inputs in a private copy, and reports
+readiness; it needs a clean `HEAD` like a commit run and leaves nothing behind but the
+environment and its receipt. Run it before a batch of commit runs, and before
+`--transfer none` runs.
 
-The environment is named after the project (or `venv_name`). A clone of the project
-under its `.worktrees/`, `.claude/worktrees/` or `.delegate-worktrees/` folder uses the
-project's environment and receipt, so clones with the same lock inputs share one setup
-and need no checkout on the target. A clone with different lock inputs sets the shared
-environment up again for itself, in place, under any run still using it; give such a
-clone its own `venv_name`.
+Unless the project pins a path, each setup gets its own folder under `venv_root`: the
+project's name plus 12 hex digits that identify the declaration, the lock-input bytes,
+the target's Python and its state root, for example `proj1-3f2a9c41d0be`. A folder
+whose setup completed is never set up again, because runs may be using it: new lock
+inputs make a new folder, and a running command keeps the environment it started with.
+A folder named only after the project, from earlier versions of remrun, is still used
+for the one setup it holds. Superseded folders are not removed automatically, since
+remrun cannot cheaply tell whether a run still uses one; delete them by hand when none
+does (`remrun clean` prunes only this controller's state folder). A pinned path,
+`venv_name` or a `[run.venv]` entry, is one folder: remrun sets it up once and then
+refuses a run whose setup differs instead of rebuilding it; remove the folder to set it
+up again. A completed folder that no longer checks out, such as one whose interpreter
+is gone, is refused the same way.
+
+A clone of the project under its `.worktrees/`, `.claude/worktrees/` or
+`.delegate-worktrees/` folder uses the project's environments, so clones with the same
+lock inputs share one setup and need no checkout on the target; a clone with different
+lock inputs gets its own folder.
+
+An environment is shared by the project's checkout on the target, its clones and its
+commit runs, and a commit run's copy is removed after the run, so the environment must
+not depend on the folder setup ran in. Before marking an environment ready, and again
+before reusing one, remrun reads (and never runs) its `site-packages`: a `.pth` path
+entry or import line, or an editable install's `direct_url.json`, that points into the
+project's checkout on the target, a commit run's copy or the folder setup ran in makes
+setup fail, or the environment unusable, with the entry named. Install dependencies only
+(as `--no-install-project` does above), or install the project non-editable.
 
 `argv = [...]` is the one-step shorthand for `steps = [[...]]`. Supported placeholders
 are `{project_root}` (the folder setup runs in), `{python}`, `{venv}`, `{venv_python}`,
-and `{state_root}`. The project must opt into `[run] use_venv = true` before using the
-virtualenv placeholders. `timeout_seconds` is optional and defaults to 1800 seconds
-(maximum 86400). Unknown keys or a schema other than `1` are unsupported.
+and `{state_root}`. Each placeholder written in a step is expanded once; text a value
+brings in is never expanded again. The project must opt into `[run] use_venv = true`
+before using the virtualenv placeholders. `timeout_seconds` is optional and defaults to
+1800 seconds (maximum 86400). Unknown keys or a schema other than `1` are unsupported.
 The controller fingerprints the canonical declaration, its rendered target paths (all
 but `{project_root}`), and the bytes of every `lock_inputs` path. Those exact paths are
 included in the preflight/postrun manifests even when a configured exclude (such as
-`*.lock`) would otherwise omit them. A matching receipt is retained under the target's
-configured state root, one per environment. Readiness additionally requires the
-external environment directory, its expected interpreter, and an environment-local marker authenticated to the same
-fingerprint and paths; deleting any of these makes the next run bootstrap again. A
-failed receipt may be retried, while an uncertain transport outcome is kept fenced by
-the target receipt and lock. Bootstrap still accepts arbitrary argv arrays: Remrun
-does not sandbox their filesystem writes, so a project should make its steps
-idempotent and avoid mutating declared lock inputs.
+`*.lock`) would otherwise omit them. Readiness requires the environment directory, its
+expected interpreter, and an environment-local marker authenticated to the same
+fingerprint and paths, written only after every step succeeded; deleting the folder or
+its marker makes the next run set it up again. The setup lock and receipt, under the
+target's state root, are keyed by the environment's resolved path, so two spellings of
+one folder (through a symlink, say) never set it up at the same time. A failed setup may
+be retried. When the controller loses a commit run's setup reply, the run's private copy
+is kept and fenced like a command whose completion is unknown, until
+`remrun resolve-unknown`. Bootstrap still accepts arbitrary argv arrays: Remrun does not
+sandbox their filesystem writes, so a project should make its steps idempotent and
+avoid mutating declared lock inputs.
+
+After upgrading remrun, a target sets up an environment once more where the earlier one
+does not match the new rules (for example when a step names `{project_root}`, or an
+editable install ties it to the checkout). Run `remrun bootstrap TARGET` to do that ahead
+of `--transfer none` runs.
 
 ## Placement hints
 

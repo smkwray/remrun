@@ -10,9 +10,13 @@ import base64
 import hashlib
 import json
 import os
+import re
 import subprocess
+import sys
 import time
 from pathlib import Path
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 try:  # POSIX advisory lock; Windows uses msvcrt below.
     import fcntl  # type: ignore
@@ -195,6 +199,25 @@ def _result(status: str, detail: str = "", **extra: object) -> int:
     return 0 if status in {"ready", "bootstrapped"} else 1
 
 
+_PLACEHOLDER = re.compile(r"\{([^{}]+)\}")
+_VALUE_NAMES = ("python", "venv", "venv_python", "state_root")
+
+
+def _render(templates: list, values: dict) -> list:
+    """Expand the declared placeholders of each argv template in one pass.
+
+    Only placeholders written in the declaration are expanded; text a value brings
+    in, such as a path that happens to contain ``{project_root}``, is never rescanned.
+    """
+    def one(match: re.Match) -> str:
+        name = match.group(1)
+        if name not in values:
+            raise ValueError(f"bootstrap step uses an unsupported placeholder {{{name}}}")
+        return values[name]
+
+    return [[_PLACEHOLDER.sub(one, token) for token in step] for step in templates]
+
+
 def _load_payload(encoded: str) -> dict:
     try:
         payload = json.loads(base64.urlsafe_b64decode(encoded.encode("ascii")).decode("utf-8"))
@@ -207,24 +230,25 @@ def _load_payload(encoded: str) -> dict:
     project_id = payload.get("project_id")
     declaration_fingerprint = payload.get("declaration_fingerprint")
     fingerprint = payload.get("fingerprint")
-    steps = payload.get("steps")
+    templates = payload.get("templates")
+    values = payload.get("values")
     lock_digests = payload.get("lock_digests")
     if (
         not isinstance(project_id, str) or not project_id
         or not isinstance(declaration_fingerprint, str)
         or len(declaration_fingerprint) != 64
         or not isinstance(fingerprint, str) or not fingerprint
-        or not isinstance(steps, list) or not steps
+        or not isinstance(templates, list) or not templates
+        or not isinstance(values, dict) or set(values) != set(_VALUE_NAMES)
+        or any(not isinstance(values[name], str) for name in _VALUE_NAMES)
         or not isinstance(lock_digests, list)
     ):
         raise ValueError("bootstrap payload is incomplete")
-    clean_steps = []
-    for index, step in enumerate(steps):
+    for index, step in enumerate(templates):
         if not isinstance(step, list) or not step or any(
             not isinstance(token, str) or not token or "\x00" in token for token in step
         ):
             raise ValueError(f"bootstrap step {index} is not a valid argv array")
-        clean_steps.append(step)
     clean_inputs = []
     for item in lock_digests:
         if not isinstance(item, dict):
@@ -237,7 +261,6 @@ def _load_payload(encoded: str) -> dict:
         ):
             raise ValueError("bootstrap lock digest has an invalid path or digest")
         clean_inputs.append({"path": path, "sha256": digest})
-    payload["steps"] = clean_steps
     payload["lock_digests"] = clean_inputs
     environment = payload.get("environment")
     project_root = payload.get("project_root")
@@ -250,10 +273,13 @@ def _load_payload(encoded: str) -> dict:
         or not project_root
     ):
         raise ValueError("bootstrap payload has an invalid managed environment")
+    # The fingerprint covers the steps with ``{project_root}`` left symbolic: where
+    # setup runs never changes which environment it describes.
+    payload["steps"] = _render(templates, {**values, "project_root": "{project_root}"})
     effective = hashlib.sha256(json.dumps(
         {
             "declaration_fingerprint": declaration_fingerprint,
-            "steps": clean_steps,
+            "steps": payload["steps"],
             "environment": environment,
         },
         sort_keys=True,
@@ -264,36 +290,102 @@ def _load_payload(encoded: str) -> dict:
     return payload
 
 
-def _inspect_existing_bootstrap(
-    payload: dict, *, receipt_path: Path, state_root: Path
-) -> tuple[str, str]:
-    """Check a completed setup without creating or changing target files."""
-    try:
-        receipt_c = receipt_path.resolve(strict=False)
-        state_c = state_root.resolve(strict=False)
-    except OSError as exc:
-        return "unsupported", f"bootstrap state path could not be resolved: {exc}"
-    if not _inside(receipt_c, state_c) or receipt_c == state_c:
-        return "unsupported", "bootstrap receipt path is outside the target state root"
-    if not receipt_path.is_file() or receipt_path.is_symlink():
-        return "bootstrap-needed", "bootstrap receipt is missing"
-    try:
-        if receipt_path.stat().st_size > MAX_RECEIPT_BYTES:
-            return "unsupported", "bootstrap receipt exceeds the size limit"
-        existing = json.loads(receipt_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
-        return "bootstrap-needed", f"bootstrap receipt is malformed: {exc}"
-    if not (
-        isinstance(existing, dict)
-        and existing.get("schema") == SCHEMA
-        and existing.get("version") == VERSION
-        and existing.get("project_id") == payload["project_id"]
-        and existing.get("fingerprint") == payload["fingerprint"]
-        and existing.get("status") == "complete"
-    ):
-        return "bootstrap-needed", "bootstrap receipt is stale or incomplete"
+def _state_paths(payload: dict, state_root: Path) -> tuple[Path, Path]:
+    """The lock and receipt of the environment's physical directory.
+
+    Keyed by the target's resolved path, so two spellings of one directory (a
+    symlink alias, or a case variant where the platform folds case) share one lock.
+    """
+    real = os.path.normcase(os.path.realpath(payload["environment"]["path"]))
+    if sys.platform in {"darwin", "win32"}:
+        real = real.casefold()
+    token = hashlib.sha256(real.encode("utf-8")).hexdigest()
+    directory = state_root / "bootstrap"
+    return directory / f"{token}.lock", directory / f"{token}.json"
+
+
+def _site_packages(venv: Path) -> list[Path]:
+    found = {path for path in venv.glob("lib*/python*/site-packages") if path.is_dir()}
+    if (venv / "Lib" / "site-packages").is_dir():
+        found.add(venv / "Lib" / "site-packages")
+    return sorted(found)
+
+
+def _relocation_problem(payload: dict, roots: list[Path]) -> str:
+    """An environment entry that points into a checkout or a private tree, if any.
+
+    The environment is shared by every checkout and commit run of the project, and a
+    commit run's tree is removed after it, so nothing in it may depend on the folder
+    setup ran in.  Files are only read: nothing in the environment is executed.
+    """
+    venv = Path(payload["environment"]["path"])
+    texts = sorted({str(root) for root in roots} | {str(root.resolve()) for root in roots})
+
+    def into(target: Path) -> Path | None:
+        return next((root for root in roots if _inside(target, root)), None)
+
+    fix = (
+        "install the project non-editable or not at all (for example "
+        "`uv sync --no-install-project`): the environment is shared by every checkout "
+        "and commit run, and a commit run's tree is removed after it"
+    )
+    for site in _site_packages(venv):
+        for pth in sorted(site.glob("*.pth")):
+            try:
+                lines = pth.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError as exc:
+                return f"bootstrap environment file {pth} could not be read: {exc}"
+            for line in lines:
+                entry = line.strip()
+                if not entry or entry.startswith("#"):
+                    continue
+                if entry.startswith(("import ", "import\t")):
+                    hit = next((text for text in texts if text in entry), None)
+                    if hit is not None:
+                        return f"{pth} runs code naming {hit}; {fix}"
+                    continue
+                target = Path(entry) if Path(entry).is_absolute() else site / entry
+                root = into(target)
+                if root is not None:
+                    return f"{pth} adds {entry}, inside {root}; {fix}"
+        for record in sorted(site.glob("*.dist-info/direct_url.json")):
+            try:
+                data = json.loads(record.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                return f"bootstrap environment file {record} could not be read: {exc}"
+            info = data.get("dir_info") if isinstance(data, dict) else None
+            url = data.get("url") if isinstance(data, dict) else None
+            if not (isinstance(info, dict) and info.get("editable") is True):
+                continue
+            if not isinstance(url, str) or not url.startswith("file:"):
+                continue
+            root = into(Path(url2pathname(urlparse(url).path)))
+            if root is not None:
+                return f"{record} is an editable install of {url}, inside {root}; {fix}"
+    return ""
+
+
+def _completion(payload: dict, roots: list[Path]) -> tuple[str, str]:
+    """``absent``, ``ready`` or ``other`` for the environment, with a detail.
+
+    The marker is written only after every step succeeded, so its presence means the
+    environment is complete and may be in use: remrun never sets it up again.
+    """
+    marker = Path(payload["environment"]["marker"])
+    venv = payload["environment"]["path"]
+    if not os.path.lexists(marker):
+        return "absent", f"bootstrap environment {venv} has no completed-setup marker"
     ready, detail = _environment_state(payload, require_ready=True)
-    return ("ready", detail) if ready else ("bootstrap-needed", detail)
+    if ready:
+        problem = _relocation_problem(payload, roots)
+        if not problem:
+            return "ready", detail
+        detail = problem
+    return "other", (
+        f"bootstrap environment {venv} already holds a completed setup that this run "
+        f"cannot use ({detail}); remrun never changes a completed environment that runs "
+        f"may be using: remove {venv} to set it up again"
+    )
 
 
 def _lock(lock) -> None:  # noqa: ANN001
@@ -320,17 +412,15 @@ def _unlock(lock) -> None:  # noqa: ANN001
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="remrun-bootstrap")
     parser.add_argument("--state-root", required=True)
-    parser.add_argument("--lock-path", required=True)
-    parser.add_argument("--receipt-path", required=True)
     parser.add_argument("--payload", required=True)
     parser.add_argument(
         "--check", action="store_true",
-        help="inspect a completed bootstrap without creating or changing files",
+        help="inspect the environment without creating or changing files",
     )
     parser.add_argument(
         "--checkout",
         help="with --check, the target checkout whose lock inputs must match; without "
-             "it only the receipt and environment are inspected",
+             "it only the environment is inspected",
     )
     args = parser.parse_args(argv)
     try:
@@ -341,30 +431,36 @@ def main(argv: list[str] | None = None) -> int:
         if not valid_environment:
             return _result("unsupported", environment_detail)
         state_root = Path(args.state_root).expanduser().resolve()
-        lock_path = Path(args.lock_path).expanduser()
-        receipt_path = Path(args.receipt_path).expanduser()
-        if not state_root.is_absolute() or not _inside(lock_path, state_root) or not _inside(receipt_path, state_root):
-            return _result("unsupported", "bootstrap state paths must stay under the target state root")
+        if not state_root.is_absolute():
+            return _result("unsupported", "bootstrap state root must be absolute")
+        lock_path, receipt_path = _state_paths(payload, state_root)
+        # Nothing in the environment may point into the project's checkout (which
+        # holds every lane's), a commit run's private tree, or where setup ran.
+        roots = [Path(payload["project_root"]), state_root / "work"]
         if args.check:
             # A check runs from the state root: the checkout it names may not exist.
             if args.checkout is not None:
                 checkout = Path(args.checkout).expanduser()
                 if not checkout.is_dir():
                     return _result(
-                        "bootstrap-needed", f"target checkout {args.checkout} is missing"
+                        "bootstrap-needed", f"target checkout {args.checkout} is missing",
+                        checkout="missing",
                     )
                 lock_inputs_valid, lock_detail = _validate_lock_inputs(payload, checkout)
                 if not lock_inputs_valid:
-                    return _result("bootstrap-needed", lock_detail)
-            status, detail = _inspect_existing_bootstrap(
-                payload, receipt_path=receipt_path, state_root=state_root
-            )
+                    return _result(
+                        "bootstrap-needed",
+                        f"target checkout {args.checkout} is behind: {lock_detail}",
+                        checkout="behind",
+                    )
+            state, detail = _completion(payload, roots)
+            status = {"ready": "ready", "absent": "bootstrap-needed"}.get(state, "unsupported")
             return _result(status, detail)
         # Setup runs in its working directory: the target's checkout for an ordinary
         # run, or a commit run's private tree.
         project_root = Path.cwd().resolve()
+        roots.append(project_root)
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        receipt_path.parent.mkdir(parents=True, exist_ok=True)
     except (OSError, ValueError) as exc:
         return _result("unsupported", str(exc))
 
@@ -380,35 +476,18 @@ def main(argv: list[str] | None = None) -> int:
                 return _result("locked", "another bootstrap is running")
             return _result("unsupported", f"cannot acquire bootstrap lock: {exc}")
 
+        receipt = {"receipt_path": str(receipt_path)}
         lock_inputs_valid, lock_detail = _validate_lock_inputs(payload, project_root)
         if not lock_inputs_valid:
-            return _result("unsupported", lock_detail)
+            return _result("unsupported", lock_detail, **receipt)
 
-        # A matching receipt is only reusable after the target bytes have been
-        # rechecked.  An external writer may have changed a lock input since
-        # the prior setup, even though the receipt itself still matches.
-        try:
-            if receipt_path.exists() and receipt_path.stat().st_size > MAX_RECEIPT_BYTES:
-                return _result("unsupported", "bootstrap receipt exceeds the size limit")
-            existing = json.loads(receipt_path.read_text(encoding="utf-8")) if receipt_path.exists() else None
-        except (OSError, ValueError, json.JSONDecodeError):
-            existing = None
-        if (
-            isinstance(existing, dict)
-            and existing.get("schema") == SCHEMA
-            and existing.get("version") == VERSION
-            and existing.get("project_id") == payload["project_id"]
-            and existing.get("fingerprint") == payload["fingerprint"]
-            and existing.get("status") == "complete"
-        ):
-            valid_environment, environment_detail = _environment_state(
-                payload, require_ready=True
-            )
-            if valid_environment:
-                return _result(
-                    "ready",
-                    "matching completed bootstrap receipt and environment marker",
-                )
+        # A completed environment may be in use by runs, so it is only ever reused,
+        # never set up again; one this setup cannot use is refused.
+        state, detail = _completion(payload, roots)
+        if state == "ready":
+            return _result("ready", detail, **receipt)
+        if state == "other":
+            return _result("unsupported", detail, **receipt)
 
         common = {
             "schema": SCHEMA,
@@ -423,37 +502,42 @@ def main(argv: list[str] | None = None) -> int:
             "setup_root": str(project_root),
             "started_at": time.time(),
         }
+
+        def fail(detail: str, **extra: object) -> int:
+            _write_json(receipt_path, {
+                **common, "status": "failed", "detail": detail, **extra,
+                "ended_at": time.time(),
+            })
+            return _result("failed", detail, **receipt, **{
+                key: value for key, value in extra.items() if key == "output"
+            })
+
         _write_json(receipt_path, {**common, "status": "running"})
+        # ``{project_root}`` is the folder setup runs in; every placeholder is
+        # expanded once, from the declaration.
+        steps = _render(
+            payload["templates"], {**payload["values"], "project_root": str(project_root)}
+        )
         output: list[str] = []
-        for index, step in enumerate(payload["steps"]):
-            # ``{project_root}`` is left symbolic in the fingerprinted steps so that
-            # readiness never depends on where setup ran; it names this directory.
-            argv = [token.replace("{project_root}", str(project_root)) for token in step]
+        for index, step in enumerate(steps):
             try:
-                proc = subprocess.run(argv, cwd=str(project_root), capture_output=True, text=True, check=False)
+                proc = subprocess.run(step, cwd=str(project_root), capture_output=True, text=True, check=False)
             except (OSError, ValueError) as exc:
-                detail = f"bootstrap step {index} could not start: {exc}"
-                _write_json(receipt_path, {**common, "status": "failed", "step": index, "detail": detail, "ended_at": time.time()})
-                return _result("failed", detail, receipt_path=str(receipt_path))
+                return fail(f"bootstrap step {index} could not start: {exc}", step=index)
             step_output = "".join([proc.stdout or "", proc.stderr or ""])
             if step_output:
                 output.append(step_output)
             if proc.returncode != 0:
-                detail = f"bootstrap step {index} exited {proc.returncode}"
-                _write_json(receipt_path, {
-                    **common, "status": "failed", "step": index, "exit_code": proc.returncode,
-                    "detail": detail, "output": _short(step_output), "ended_at": time.time(),
-                })
-                return _result("failed", detail, receipt_path=str(receipt_path), output=_short(step_output))
+                return fail(
+                    f"bootstrap step {index} exited {proc.returncode}", step=index,
+                    exit_code=proc.returncode, output=_short(step_output),
+                )
         for item in payload["lock_digests"]:
             candidate = project_root / item["path"]
             if candidate.is_symlink():
-                detail = f"bootstrap step changed a lock input into a symlink: {item['path']}"
-                _write_json(receipt_path, {
-                    **common, "status": "failed", "detail": detail,
-                    "ended_at": time.time(),
-                })
-                return _result("failed", detail, receipt_path=str(receipt_path))
+                return fail(
+                    f"bootstrap step changed a lock input into a symlink: {item['path']}"
+                )
             try:
                 path = candidate.resolve(strict=True)
             except OSError:
@@ -463,22 +547,15 @@ def main(argv: list[str] | None = None) -> int:
                 or not path.is_file()
                 or _digest(path) != item["sha256"]
             ):
-                detail = f"bootstrap step changed a declared lock input: {item['path']}"
-                _write_json(receipt_path, {
-                    **common, "status": "failed", "detail": detail,
-                    "ended_at": time.time(),
-                })
-                return _result("failed", detail, receipt_path=str(receipt_path))
+                return fail(f"bootstrap step changed a declared lock input: {item['path']}")
         valid_environment, environment_detail = _environment_state(
             payload, require_ready=False, require_interpreter=True
         )
         if not valid_environment:
-            detail = environment_detail
-            _write_json(receipt_path, {
-                **common, "status": "failed", "detail": detail,
-                "ended_at": time.time(),
-            })
-            return _result("failed", detail, receipt_path=str(receipt_path))
+            return fail(environment_detail)
+        problem = _relocation_problem(payload, roots)
+        if problem:
+            return fail(problem)
         marker_data = {
             "schema": ENVIRONMENT_MARKER_SCHEMA,
             "version": VERSION,
@@ -489,18 +566,14 @@ def main(argv: list[str] | None = None) -> int:
         try:
             _write_json(Path(payload["environment"]["marker"]), marker_data)
         except OSError as exc:
-            detail = f"bootstrap environment marker could not be written: {exc}"
-            _write_json(receipt_path, {
-                **common, "status": "failed", "detail": detail,
-                "ended_at": time.time(),
-            })
-            return _result("failed", detail, receipt_path=str(receipt_path))
-        detail = "bootstrap completed"
+            return fail(f"bootstrap environment marker could not be written: {exc}")
         _write_json(receipt_path, {
             **common, "status": "complete", "exit_code": 0,
             "output": _short("".join(output)), "ended_at": time.time(),
         })
-        return _result("bootstrapped", detail, receipt_path=str(receipt_path), output=_short("".join(output)))
+        return _result(
+            "bootstrapped", "bootstrap completed", **receipt, output=_short("".join(output))
+        )
     finally:
         try:
             _unlock(lock)

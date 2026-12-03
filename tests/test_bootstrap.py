@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import shutil
 import sys
+import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -10,6 +12,7 @@ import pytest
 
 from remrun.bootstrap import (
     BootstrapConfigError,
+    environment_candidates,
     execute_bootstrap,
     inspect_bootstrap,
     parse_bootstrap,
@@ -18,7 +21,7 @@ from remrun.bootstrap import (
 )
 from remrun import bootstrap as bootstrap_module
 from remrun.models import Device, ProjectContext
-from remrun.runenv import resolve_run_env
+from remrun.runenv import resolve_run_env, with_venv
 from remrun.transport import ExecResult, LocalSimTransport
 
 
@@ -151,7 +154,10 @@ def test_parse_rejects_shell_strings_and_unsafe_lock_paths(tmp_path: Path):
     assert boolean_schema is not None and boolean_schema.status == "unsupported"
 
 
-def test_target_bootstrap_is_locked_idempotent_and_receipted(tmp_path: Path):
+def test_target_bootstrap_is_locked_idempotent_and_receipted(tmp_path: Path, monkeypatch):
+    # `~` must expand to a scratch home: the environment is created on this machine.
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path / "home"))
     project = _project(tmp_path)
     plan = _plan(project)
     assert plan is not None
@@ -203,11 +209,14 @@ def test_target_bootstrap_is_locked_idempotent_and_receipted(tmp_path: Path):
     receipt_data = json.loads(receipt.read_text(encoding="utf-8"))
     receipt_data["status"] = "running"
     receipt.write_text(json.dumps(receipt_data), encoding="utf-8")
+    # The environment's own marker, written only after every step succeeded, decides:
+    # a completed environment may be in use, so setup never runs into it again.
     retried = execute_bootstrap(
         transport, device=device, project=project, plan=plan,
         remote_root=str(remote_root), runenv=runenv,
     )
-    assert retried is not None and retried.status == "bootstrapped"
+    assert retried is not None and retried.status == "ready"
+    assert (remote_root / "booted").read_text(encoding="utf-8") == "yes"
     (remote_root / "uv.lock").write_text("tampered", encoding="utf-8")
     repaired = execute_bootstrap(
         transport, device=device, project=project, plan=plan,
@@ -225,6 +234,7 @@ def test_target_bootstrap_is_locked_idempotent_and_receipted(tmp_path: Path):
     )
     assert inspected is not None and inspected.status == "ready"
     assert not Path(first.receipt_path).is_relative_to(remote_root)
+    assert Path(transport.expand_remote(first.environment)).is_relative_to(tmp_path / "home")
 
 
 def test_receipt_is_bound_to_rendered_target_environment(tmp_path: Path):
@@ -621,8 +631,9 @@ def test_bootstrap_readiness_requires_live_environment_marker_and_interpreter(
         runenv=runenv,
     )
     assert result is not None and result.status == "bootstrapped"
-    marker = Path(runenv.venv) / ".remrun-bootstrap-v1.json"
-    interpreter = Path(runenv.venv) / "bin" / "python"
+    managed = Path(result.environment)
+    marker = managed / ".remrun-bootstrap-v1.json"
+    interpreter = managed / "bin" / "python"
     marker.unlink()
     inspected = inspect_bootstrap(
         transport,
@@ -642,6 +653,8 @@ def test_bootstrap_readiness_requires_live_environment_marker_and_interpreter(
         runenv=runenv,
     )
     assert result is not None and result.status == "bootstrapped"
+    # A damaged environment that holds a completed setup may still be in use, so it is
+    # refused, never set up again in place; removing it allows a fresh setup.
     interpreter.unlink()
     inspected = inspect_bootstrap(
         transport,
@@ -651,7 +664,8 @@ def test_bootstrap_readiness_requires_live_environment_marker_and_interpreter(
         remote_root=str(remote_root),
         runenv=runenv,
     )
-    assert inspected is not None and inspected.status == "bootstrap-needed"
+    assert inspected is not None and inspected.status == "unsupported"
+    assert f"remove {managed}" in inspected.detail
     result = execute_bootstrap(
         transport,
         device=device,
@@ -660,8 +674,9 @@ def test_bootstrap_readiness_requires_live_environment_marker_and_interpreter(
         remote_root=str(remote_root),
         runenv=runenv,
     )
-    assert result is not None and result.status == "bootstrapped"
-    shutil.rmtree(Path(runenv.venv))
+    assert result is not None and result.status == "unsupported"
+    assert not interpreter.exists()
+    shutil.rmtree(managed)
     inspected = inspect_bootstrap(
         transport,
         device=device,
@@ -695,12 +710,15 @@ def test_target_helper_rejects_symlink_escape_from_environment_root(tmp_path: Pa
     venv_root.mkdir()
     escaped = tmp_path / "escaped"
     escaped.mkdir()
-    (venv_root / project.project_id).symlink_to(escaped, target_is_directory=True)
     runenv = resolve_run_env(
         device=device,
         project=project,
         project_config=_valid_bootstrap_config(),
     )
+    (setup_target, _legacy) = environment_candidates(
+        plan, device=device, runenv=runenv, state_root=device.state_root
+    )
+    Path(setup_target).symlink_to(escaped, target_is_directory=True)
 
     result = execute_bootstrap(
         transport,
@@ -782,7 +800,7 @@ def test_controller_rejects_post_bootstrap_environment_symlink_escape(tmp_path: 
         remote_root=str(remote_root), runenv=runenv,
     )
     assert first is not None and first.status == "bootstrapped"
-    managed = Path(runenv.venv)
+    managed = Path(first.environment)
     escaped = tmp_path / "escaped-environment"
     managed.rename(escaped)
     managed.symlink_to(escaped, target_is_directory=True)
@@ -812,7 +830,7 @@ def test_readiness_rejects_nonexecutable_expected_interpreter(tmp_path: Path):
         remote_root=str(remote_root), runenv=runenv,
     )
     assert result is not None and result.status == "bootstrapped"
-    interpreter = Path(runenv.venv) / "bin" / "python"
+    interpreter = Path(result.environment) / "bin" / "python"
     interpreter.unlink()
     interpreter.write_text("not executable", encoding="utf-8")
     interpreter.chmod(0o644)
@@ -821,7 +839,7 @@ def test_readiness_rejects_nonexecutable_expected_interpreter(tmp_path: Path):
         transport, device=device, project=project, plan=plan,
         remote_root=str(remote_root), runenv=runenv,
     )
-    assert inspected is not None and inspected.status == "bootstrap-needed"
+    assert inspected is not None and inspected.status == "unsupported"
     assert "not executable" in inspected.detail
 
 
@@ -881,7 +899,7 @@ def test_standard_environment_interpreter_symlink_remains_usable(tmp_path: Path)
         remote_root=str(remote_root), runenv=runenv,
     )
     assert result is not None and result.status == "bootstrapped"
-    interpreter = Path(runenv.venv) / "bin" / "python"
+    interpreter = Path(result.environment) / "bin" / "python"
     interpreter.unlink()
     interpreter.symlink_to(sys.executable)
     inspected = inspect_bootstrap(
@@ -923,7 +941,8 @@ def test_bootstrap_helper_never_uses_managed_python_path_entry(tmp_path: Path):
     )
     assert first is not None and first.status == "bootstrapped"
 
-    forged = Path(runenv.path_prepend[0]) / "python3"
+    managed = with_venv(runenv, first.environment, windows=False)
+    forged = Path(managed.path_prepend[0]) / "python3"
     forged.write_text(
         "#!/bin/sh\n"
         "printf forged > \"$FORGED_SENTINEL\"\n"
@@ -931,8 +950,8 @@ def test_bootstrap_helper_never_uses_managed_python_path_entry(tmp_path: Path):
         encoding="utf-8",
     )
     forged.chmod(0o700)
-    assert runenv.path_prepend == [str(forged.parent), str(device_path)]
-    Path(runenv.venv, ".remrun-bootstrap-v1.json").unlink()
+    assert managed.path_prepend == [str(forged.parent), str(device_path)]
+    Path(managed.venv, ".remrun-bootstrap-v1.json").unlink()
 
     seen: dict[str, object] = {}
     original_control = transport.exec_control
@@ -964,7 +983,7 @@ def test_bootstrap_helper_never_uses_managed_python_path_entry(tmp_path: Path):
         runenv=runenv,
     )
     assert result is not None and result.status == "bootstrapped"
-    assert Path(runenv.venv, ".remrun-bootstrap-v1.json").is_file()
+    assert Path(managed.venv, ".remrun-bootstrap-v1.json").is_file()
     assert not forged_called.exists()
 
 
@@ -1029,3 +1048,80 @@ def test_windows_bootstrap_helper_keeps_device_path_but_skips_scripts(
     )
     assert inspected is not None and inspected.status == "bootstrap-needed"
     assert transport.path_seen == [r"C:\device-bin"]
+
+
+def test_two_spellings_of_one_environment_share_one_setup_lock(tmp_path: Path):
+    """A symlink alias under the environment root names the same folder. The setup
+    lock is keyed by the target's resolved path, so a second setup through the alias
+    waits its turn instead of writing into the same folder at the same time."""
+    project = _project(tmp_path)
+    log, hold = tmp_path / "setup.log", tmp_path / "hold"
+    step = (
+        "import os,sys,time; from pathlib import Path; v=Path(sys.argv[1]); "
+        "open(sys.argv[2],'a').write(str(v)+'\\n'); end=time.time()+15\n"
+        "while Path(sys.argv[3]).exists() and time.time()<end: time.sleep(0.05)\n"
+        "(v/'bin').mkdir(parents=True,exist_ok=True); "
+        "(v/'bin'/'python').exists() or (v/'bin'/'python').symlink_to(sys.executable)"
+    )
+    config = {"run": {"use_venv": True, "venv_layout": "external", "bootstrap": {
+        "schema": 1, "argv": ["{python}", "-c", step, "{venv}", str(log), str(hold)],
+        "lock_inputs": ["uv.lock"],
+    }}}
+    (project.local_project_root / "uv.lock").write_text("lock-v1", encoding="utf-8")
+    plan = parse_bootstrap(config, project_root=project.local_project_root)
+    device = _device(tmp_path)
+    transport = LocalSimTransport(device)
+    remote_root = Path(transport.remote_project_path(project))
+    remote_root.mkdir(parents=True)
+    (remote_root / "uv.lock").write_text("lock-v1", encoding="utf-8")
+    venvs = Path(device.venv_root)
+    (venvs / "real").mkdir(parents=True)
+    (venvs / "alias").symlink_to(venvs / "real", target_is_directory=True)
+
+    def setup(name: str):  # noqa: ANN202
+        runenv = resolve_run_env(device=device, project=project, project_config={
+            "run": {**config["run"], "venv_name": name},
+        })
+        return execute_bootstrap(
+            transport, device=device, project=project, plan=plan,
+            remote_root=str(remote_root), runenv=runenv,
+        )
+
+    hold.write_text("hold")
+    first: dict[str, object] = {}
+    holder = threading.Thread(target=lambda: first.update(result=setup("real")))
+    holder.start()
+    try:
+        deadline = time.monotonic() + 15
+        while not log.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        second = setup("alias")
+    finally:
+        hold.unlink()
+        holder.join(timeout=30)
+
+    assert second is not None and second.status == "locked"
+    assert log.read_text(encoding="utf-8").splitlines() == [str(venvs / "real")]
+    assert first["result"].status == "bootstrapped"
+
+
+def test_setup_expands_each_declared_placeholder_once():
+    """Rendering on a (simulated) Windows target: values with spaces, backslashes and
+    text that looks like a placeholder are inserted as they are, never rescanned."""
+    from remrun._bootstrap import _render
+
+    values = {
+        "python": r"C:\Program Files\Python313\python.exe",
+        "venv": r"C:\venvs\a {project_root} b\proj1-0123456789ab",
+        "venv_python": r"C:\venvs\a {project_root} b\proj1-0123456789ab\Scripts\python.exe",
+        "state_root": r"C:\remrun state",
+        "project_root": r"C:\remrun state\work\0a1b2c3d4e\tree",
+    }
+    templates = [["{venv_python}", "-m", "pip", "install", "-r", "{project_root}\\req.txt",
+                  "--target={venv}", "{state_root}"]]
+
+    assert _render(templates, values) == [[
+        r"C:\venvs\a {project_root} b\proj1-0123456789ab\Scripts\python.exe", "-m", "pip",
+        "install", "-r", r"C:\remrun state\work\0a1b2c3d4e\tree\req.txt",
+        r"--target=C:\venvs\a {project_root} b\proj1-0123456789ab", r"C:\remrun state",
+    ]]

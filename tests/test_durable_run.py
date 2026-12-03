@@ -388,9 +388,9 @@ def test_durable_managed_command_dispatches_absolute_entrypoint(
     ]) == EXIT_OK
     capsys.readouterr()
     fake = holder["transport"]
-    assert fake.command_seen == [
-        str(venv_root / "proj1" / "bin" / "python"), "-c", "print('ok')"
-    ]
+    # The durable launch runs in the environment setup made, `<project>-<12 hex>`.
+    (managed,) = venv_root.glob("proj1-*")
+    assert fake.command_seen == [str(managed / "bin" / "python"), "-c", "print('ok')"]
 
 
 def test_resume_completes_finalization_checkpoint_without_second_pullback(

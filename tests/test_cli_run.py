@@ -199,7 +199,14 @@ def env(tmp_path: Path, monkeypatch):
     }
 
 
-def configure_managed_bootstrap(env: dict, *, observable_entrypoint: bool = False) -> Path:
+def managed_environment(env: dict) -> Path:
+    """The one environment setup made: ``<project>-<12 hex>`` under the venv root."""
+    (managed,) = env["venv_root"].glob("proj1-*")
+    assert re.fullmatch(r"proj1-[0-9a-f]{12}", managed.name)
+    return managed
+
+
+def configure_managed_bootstrap(env: dict, *, observable_entrypoint: bool = False) -> None:
     """Declare a minimal idempotent external environment for CLI courts."""
     (env["proj"] / "uv.lock").write_text("lock-v1", encoding="utf-8")
     cfgdir = env["proj"] / "do" / "remrun"
@@ -227,7 +234,6 @@ def configure_managed_bootstrap(env: dict, *, observable_entrypoint: bool = Fals
         f"argv = [\"{{python}}\", \"-c\", {json.dumps(step)}, \"{{venv}}\"]\n",
         encoding="utf-8",
     )
-    return env["venv_root"] / "proj1"
 
 
 def test_run_happy_path_pulls_output(env, capsys):
@@ -417,8 +423,9 @@ def test_bootstrap_with_no_lock_inputs_defers_managed_command_validation(env):
 
 
 def test_run_never_reuses_environment_resolving_outside_venv_root(env, capsys):
-    managed = configure_managed_bootstrap(env)
+    configure_managed_bootstrap(env)
     assert main(["run", "LOCAL_SIM", "--", "python", "-c", "pass"]) == EXIT_OK
+    managed = managed_environment(env)
     capsys.readouterr()
     command = [
         "python", "-c",
@@ -434,8 +441,9 @@ def test_run_never_reuses_environment_resolving_outside_venv_root(env, capsys):
 
 
 def test_nonexecutable_managed_entrypoint_never_falls_through(env, capsys):
-    managed = configure_managed_bootstrap(env)
+    configure_managed_bootstrap(env)
     assert main(["run", "LOCAL_SIM", "--", "python", "-c", "pass"]) == EXIT_OK
+    managed = managed_environment(env)
     capsys.readouterr()
     command = [
         "python", "-c",
@@ -445,13 +453,16 @@ def test_nonexecutable_managed_entrypoint_never_falls_through(env, capsys):
     interpreter.unlink()
     interpreter.write_text("not executable", encoding="utf-8")
     interpreter.chmod(0o644)
-    assert main(["run", "LOCAL_SIM", "--", *command]) == EXIT_INFRA
+    # A completed environment may be in use, so a damaged one is refused, never set
+    # up again in place, and the command never falls through to the system PATH.
+    assert main(["run", "LOCAL_SIM", "--", *command]) == EXIT_INTERNAL
     assert not (env["remote_proj"] / "must-not-run-after-nonexec").exists()
-    assert "not executable" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "not executable" in err and f"remove {managed}" in err
 
 
 def test_managed_command_dispatches_absolute_environment_entrypoint(env, capsys):
-    managed = configure_managed_bootstrap(env, observable_entrypoint=True)
+    configure_managed_bootstrap(env, observable_entrypoint=True)
     observed = "managed-executable-path"
     command = [
         "python", "-c",
@@ -460,7 +471,7 @@ def test_managed_command_dispatches_absolute_environment_entrypoint(env, capsys)
     assert main(["run", "LOCAL_SIM", "--", *command]) == EXIT_OK
     capsys.readouterr()
     observed_path = (env["proj"] / observed).read_text(encoding="utf-8")
-    assert observed_path == str(managed / "bin" / "python")
+    assert observed_path == str(managed_environment(env) / "bin" / "python")
     assert Path(observed_path).is_absolute()
 
 
@@ -1829,14 +1840,14 @@ def test_untransferred_run_refuses_unready_bootstrap_without_running_setup(env, 
     so an untransferred run never runs it: on a target that is not ready it refuses
     before the command, and once an ordinary run has set the target up it runs in
     place, only reading that readiness."""
-    managed = configure_managed_bootstrap(env)
+    configure_managed_bootstrap(env)
     env["remote_proj"].mkdir()
     (env["remote_proj"] / "uv.lock").write_text("lock-v1", encoding="utf-8")
     job = ["python", "-c", "from pathlib import Path; Path('ran.txt').write_text('ran')"]
     set_transfer_mode(env, "none")
 
     assert main(["run", "LOCAL_SIM", "--", *job]) == EXIT_CONFLICT
-    assert not managed.exists()
+    assert not env["venv_root"].exists()
     assert not list((env["state"] / "bootstrap").glob("*.json"))
     assert not (env["remote_proj"] / "ran.txt").exists()
     err = capsys.readouterr().err

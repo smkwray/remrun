@@ -55,10 +55,12 @@ target-checkout-missing -> the checkout or the run's directory is absent on the 
 verify-mismatch         -> a --verify file differs on the target
 verify-unavailable      -> the target could not hash a --verify file (fail closed)
 bootstrap-not-ready     -> a declared [run.bootstrap] is not ready; setup never runs here
+target-checkout-behind  -> a [run.bootstrap] lock input differs in the target's checkout;
+                           sync the checkout (setup cannot change it)
 target-busy-ordinary    -> an ordinary run of the project may still hold its lock there
 ```
 
-All five are candidate-local, so `--auto` tries the next candidate. Each untransferred
+All six are candidate-local, so `--auto` tries the next candidate. Each untransferred
 run keeps its own completion fence; it still refuses while an ordinary run of the
 project has unknown completion. An ordinary run refuses a target named by any live
 untransferred fence of the project (`target-busy-untransferred`, candidate-local).
@@ -107,10 +109,12 @@ refused when the run is planned. Paths are compared as prefixes.
 Refusals before the target is chosen (exit 2, nothing written anywhere):
 
 ```text
-source-dirty   -> a tracked file differs from HEAD outside --output/--input
-output-leased  -> another commit run of the project holds an overlapping --output;
-                 for one that has ended and kept its lease, the refusal says how
-                 to release it
+source-dirty               -> a tracked file differs from HEAD outside --output/--input
+output-leased              -> another commit run of the project holds an overlapping --output;
+                              for one that has ended and kept its lease, the refusal says how
+                              to release it
+lock-input-outside-commit  -> a [run.bootstrap] lock input is not in HEAD with this
+                              checkout's bytes; commit it or pass it with --input
 ```
 
 An `--input` that is not a regular file, or has a symlink at or above it in the working
@@ -184,7 +188,10 @@ The command runs in `tree/<your relative directory>` with the target's usual vir
 environment for the project. A declared `[run.bootstrap]` is checked on the target before
 anything is written there; when it is not ready, the run sets it up in its private tree
 from its own commit's lock inputs, then runs (see
-[PROJECT_CONFIG.md](PROJECT_CONFIG.md)). A run from a clone under the project's
+[PROJECT_CONFIG.md](PROJECT_CONFIG.md)). A lock input that git's checkout gives other
+bytes (a `.gitattributes` rule) refuses the run on every target (exit 2,
+`lock-input-changed-by-checkout`). When the controller loses the setup's reply, the tree
+is kept and fenced like a command whose completion is unknown. A run from a clone under the project's
 `.worktrees/` folder uses the project's environment and needs no checkout on the target.
 Code imported through an editable install comes from the folder setup ran in rather than
 the commit; put `src` first on the import path to be sure.

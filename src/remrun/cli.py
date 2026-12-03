@@ -24,6 +24,7 @@ from . import __version__
 from .bootstrap import (
     BootstrapConfigError,
     bootstrap_inputs_match,
+    commit_lock_input_problems,
     execute_bootstrap,
     inspect_bootstrap,
     validate_managed_command,
@@ -87,7 +88,7 @@ from .resource_envelope import (
     parse_device_resource_policy,
 )
 from .resource_probe import probe_target_resources, unavailable_snapshot
-from .runenv import local_command_env, resolve_run_env
+from .runenv import RunEnv, local_command_env, resolve_run_env, with_venv
 from .scopes import configured_scope_names
 from .state import (
     ProjectLock,
@@ -2422,6 +2423,14 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
             reporter.event("source_refused", message=str(exc), paths=len(exc.paths))
             return EXIT_CONFLICT
         leased = lease_conflicts(plan.project.project_id, plan.outputs)
+        if plan.bootstrap is not None and plan.bootstrap.status == "bootstrap-needed":
+            # Whether or not setup runs, the tree must hold the bytes readiness is
+            # keyed to.
+            leased += commit_lock_input_problems(
+                plan.bootstrap, project_root=plan.project.local_project_root,
+                commit=source.commit,
+                inputs={item["path"]: item["sha256"] for item in source.inputs},
+            )
         for item in leased:
             reporter.event("conflict", **item)
         if leased:
@@ -3084,6 +3093,27 @@ def _run_locked(
             return EXIT_TRANSFER
         reporter.event("work_seeded", path=work.tree, commit=source.commit,
                        inputs=len(source.inputs))
+        if plan.bootstrap is not None and plan.bootstrap.status == "bootstrap-needed":
+            for rel, digest in plan.bootstrap.lock_digests:
+                try:
+                    seeded = str(transport.hash_file(transport.remote_join(work.tree, rel)))
+                except (TransportError, NotImplementedError, OSError, ValueError) as exc:
+                    seeded = f"unreadable ({exc})"
+                if seeded.strip().lower() != digest:
+                    # The same commit seeds the same bytes on every target.
+                    _refuse_candidate(
+                        reporter=reporter, plan=plan, run_id=run_id,
+                        summary_path=summary_path, started_at=started_at, phase="seed",
+                        verified=[], retryable=False, conflicts=[{
+                            "path": rel, "state": "lock-input-changed-by-checkout",
+                            "reason": (
+                                f"git's checkout of HEAD gives bootstrap lock input {rel} "
+                                f"other bytes than this checkout has (sha256 {seeded}, "
+                                f"not {digest}); a .gitattributes rule or filter changes "
+                                "it, so the environment would not match the tree"
+                            ),
+                        }],
+                    )
         if reseat:
             if memory_limit_mib is not None:
                 admission = transport.reserve_memory_guard(explicit_limit_mib=memory_limit_mib)
@@ -3288,26 +3318,44 @@ def _run_locked(
             return fail_unsupported_bootstrap(target_bootstrap)
         elif untransferred and target_bootstrap.status != "ready":
             # An untransferred run has pushed no lock inputs to its checkout, so it
-            # never runs setup there.
+            # never runs setup there. A checkout that differs from this one needs
+            # syncing, which setup cannot do; only a stale environment needs setup.
+            if target_bootstrap.checkout is not None:
+                state = f"target-checkout-{target_bootstrap.checkout}"
+                reason = (
+                    f"{target_bootstrap.detail}; --transfer none runs the target's "
+                    "checkout as it is, so bring it up to date (one ordinary run, "
+                    "`--transfer safe`, does), then rerun; `remrun bootstrap` does not "
+                    "change the checkout"
+                )
+            else:
+                state = "bootstrap-not-ready"
+                reason = (
+                    f"the target's declared environment is not ready "
+                    f"({target_bootstrap.detail or target_bootstrap.status}); "
+                    "--transfer none never runs setup: run `remrun bootstrap "
+                    f"{plan.target.name}` first"
+                )
             _refuse_candidate(
                 reporter=reporter, plan=plan, run_id=run_id, summary_path=summary_path,
                 started_at=started_at, phase="bootstrap", verified=verified,
-                conflicts=[{
-                    "path": ".",
-                    "state": "bootstrap-not-ready",
-                    "reason": (
-                        f"the target's declared environment is not ready "
-                        f"({target_bootstrap.detail or target_bootstrap.status}); "
-                        "--transfer none never runs setup: run `remrun bootstrap "
-                        f"{plan.target.name}` first"
-                    ),
-                }],
+                conflicts=[{"path": ".", "state": state, "reason": reason}],
             )
         elif target_bootstrap.status != "ready":
             used_existing_guard = (
                 memory_reservation is not None
                 and getattr(transport, "memory_guard", None) is not None
             )
+            # A commit run's setup runs in its private tree. Fence it as a dispatched
+            # command is fenced, so the tree is kept until the setup is known to have
+            # ended (the helper's reply, or resolve-unknown); prune skips fenced trees.
+            setup_fence = None
+            if commit:
+                setup_fence = _publish_completion_fence(
+                    reporter=reporter, plan=plan, run_id=run_id,
+                    summary_path=summary_path, started_at=started_at, verified=verified,
+                )
+                work.dispatched = True
             try:
                 bootstrap_result = execute_bootstrap(
                     transport, device=plan.target, project=plan.project,
@@ -3324,6 +3372,13 @@ def _run_locked(
                 bootstrap_result = None
                 detail = f"{type(exc).__name__}: {exc}"
                 reporter.event("bootstrap_failed", detail=detail)
+                unknown: dict[str, object] = {}
+                if setup_fence is not None:
+                    unknown["guidance"] = (
+                        f"setup may still be running in {work.tree}, which is kept; "
+                        + _unknown_completion_guidance(setup_fence, per_run=True)
+                    )
+                    reporter.event("completion_unknown", guidance=unknown["guidance"])
                 write_json(summary_path, {
                     "run_id": run_id, "project_id": plan.project.project_id,
                     "target": plan.target.name, "command": plan.command,
@@ -3331,9 +3386,14 @@ def _run_locked(
                     "phase": "bootstrap", "completion_state": "unknown",
                     "command_started": False, "terminal": True, "error": detail,
                     "bootstrap": {"status": "unknown", "detail": detail},
-                    "plan": plan.as_dict(),
+                    **unknown, **verify_fields, "plan": plan.as_dict(),
                 })
                 return EXIT_INFRA
+            if setup_fence is not None:  # the helper replied: setup has ended
+                clear_unknown_completion_hazard(
+                    plan.project.project_id, run_id, per_run=True
+                )
+                work.dispatched = False
             # A transport consumes/releases a supplied lease when its bootstrap
             # helper returns.  Make the holder agree before any pre-dispatch
             # failure can be finalized by the outer cleanup.
@@ -3399,6 +3459,13 @@ def _run_locked(
         elif target_bootstrap.status == "ready":
             bootstrap_result = None
 
+    chosen = (
+        bootstrap_result.environment if bootstrap_result is not None
+        else target_bootstrap.environment if target_bootstrap is not None else None
+    )
+    if chosen:
+        runenv = with_venv(runenv, chosen, windows=plan.target.is_windows)
+
     if setup_only:
         return finish_setup_only(
             bootstrap_result.as_dict() if bootstrap_result is not None
@@ -3432,6 +3499,7 @@ def _run_locked(
             backup_root=backup_root, memory_reservation=memory_reservation,
             bootstrap_result=bootstrap_result, command=dispatch_command,
             verify_fields=verify_fields, work=work, begin_dispatch=begin_dispatch,
+            runenv=runenv,
         )
 
     # --- execute -------------------------------------------------------------
@@ -5410,6 +5478,7 @@ def _run_durable_locked(
     reporter: Reporter,
     plan: RunPlan,
     transport,
+    runenv: RunEnv,
     remote_root: str,
     remote_cwd: str,
     run_id: str,
@@ -5433,9 +5502,6 @@ def _run_durable_locked(
     # Untransferred and commit runs fence only themselves.
     per_run = plan.transfer_mode != "safe"
     verify_fields = verify_fields or {}
-    runenv = resolve_run_env(
-        device=plan.target, project=plan.project, project_config=plan.project_config
-    )
     dispatch_command = list(command if command is not None else plan.command)
     if not untransferred:  # an untransferred run never writes into the target's tree
         transport.ensure_remote_dir(remote_cwd)

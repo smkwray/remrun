@@ -20,6 +20,7 @@ import math
 import ntpath
 import posixpath
 import re
+import subprocess
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -28,7 +29,7 @@ from typing import Any
 from .manifest import sha256_file
 from .models import Device, ProjectContext
 from .profile import profile_project_id
-from .runenv import RunEnv, _safe_venv_name
+from .runenv import RunEnv, _safe_venv_name, with_venv
 from .transport import TransportError
 
 SCHEMA = "remrun.bootstrap"
@@ -57,6 +58,10 @@ class BootstrapPlan:
     lock_digests: tuple[tuple[str, str], ...] = ()
     fingerprint: str | None = None
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    # Set by a target probe: the environment the status describes, and ``missing`` or
+    # ``behind`` when the run's checkout on the target is unusable.
+    environment: str | None = None
+    checkout: str | None = None
 
     @property
     def configured(self) -> bool:
@@ -83,6 +88,8 @@ class BootstrapPlan:
             ],
             "fingerprint": self.fingerprint,
             "timeout_seconds": self.timeout_seconds,
+            "environment": self.environment,
+            "checkout": self.checkout,
         }
         return data
 
@@ -98,6 +105,7 @@ class BootstrapResult:
     output: str = ""
     helper_stdout: str = ""
     helper_stderr: str = ""
+    environment: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -106,6 +114,7 @@ class BootstrapResult:
             "fingerprint": self.fingerprint,
             "receipt_path": self.receipt_path,
             "output": self.output or None,
+            "environment": self.environment,
         }
 
 
@@ -436,30 +445,105 @@ def render_steps(
     if plan.status != "bootstrap-needed" or plan.fingerprint is None:
         raise BootstrapConfigError("bootstrap plan is not executable")
     del project
-    environment = _target_environment(
-        device=device, runenv=runenv, remote_root=remote_root, transport=transport
+    _environment, values = _step_values(
+        device=device, runenv=runenv, remote_root=remote_root, state_root=state_root,
+        transport=transport,
     )
-    target_venv = environment["path"]
-    values = {
-        "project_root": "{project_root}",
-        "python": device.remote_python or ("python" if device.is_windows else "python3"),
-        "venv": target_venv,
-        "venv_python": environment["interpreter"],
-        "state_root": state_root,
-    }
+    values = {**values, "project_root": "{project_root}"}
     return tuple(
         tuple(_replace_token(token, values) for token in step) for step in plan.steps
     )
 
 
+def _python(device: Device) -> str:
+    return device.remote_python or ("python" if device.is_windows else "python3")
+
+
+def _step_values(
+    *, device: Device, runenv: RunEnv, remote_root: str, state_root: str, transport,  # noqa: ANN001
+) -> tuple[dict[str, str], dict[str, str]]:
+    """The environment's identity and every placeholder value but ``{project_root}``."""
+    environment = _target_environment(
+        device=device, runenv=runenv, remote_root=remote_root, transport=transport
+    )
+    return environment, {
+        "python": _python(device),
+        "venv": environment["path"],
+        "venv_python": environment["interpreter"],
+        "state_root": state_root,
+    }
+
+
+def _state_root(transport, device: Device) -> str:  # noqa: ANN001
+    state_root = transport.expand_remote(device.state_root)
+    if not state_root:
+        raise BootstrapConfigError("target state_root is empty")
+    return state_root
+
+
+def environment_candidates(
+    plan: BootstrapPlan, *, device: Device, runenv: RunEnv, state_root: str
+) -> list[str]:
+    """The environments a run may use, the one setup would create first.
+
+    A completed environment may be in use, so it is never set up again. A pinned path
+    (``venv_name`` or ``[run.venv]``) is the only candidate. Otherwise each setup gets
+    its own folder, ``<name>-<12 hex>``, named by the declaration, lock bytes, Python
+    and state root it is built from; the ``<name>`` folder is still used for the one
+    setup it already holds, so an environment made before this naming is not rebuilt.
+    """
+    if runenv.pinned or not runenv.venv:
+        return [runenv.venv] if runenv.venv else []
+    identity = json.dumps(
+        {"declaration_fingerprint": plan.fingerprint, "python": _python(device),
+         "state_root": state_root},
+        sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    suffix = hashlib.sha256(identity).hexdigest()[:12]
+    base = runenv.venv.rstrip("/\\")
+    return [f"{base}-{suffix}", runenv.venv]
+
+
+def commit_lock_input_problems(
+    plan: BootstrapPlan, *, project_root: Path, commit: str, inputs: dict[str, str]
+) -> list[dict[str, str]]:
+    """Lock inputs a commit run's tree would not hold with the fingerprinted bytes.
+
+    A commit run's tree is the commit plus its ``--input`` files, so each lock input
+    must be one of those, byte for byte, whether or not setup will run.
+    """
+    problems: list[dict[str, str]] = []
+    for path, digest in plan.lock_digests:
+        if path in inputs:
+            actual = inputs[path]
+        else:
+            proc = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(project_root), "cat-file", "blob",
+                 f"{commit}:{path}"],
+                capture_output=True, check=False,
+            )
+            actual = hashlib.sha256(proc.stdout).hexdigest() if proc.returncode == 0 else None
+        if actual == digest:
+            continue
+        problems.append({
+            "path": path,
+            "state": "lock-input-outside-commit",
+            "reason": (
+                f"bootstrap lock input {path} is "
+                + ("not in HEAD" if actual is None else "different in HEAD")
+                + "; a commit run sets up and runs from HEAD, so commit it, or pass it "
+                f"with --input {path}"
+            ),
+        })
+    return problems
+
+
 @dataclass(frozen=True)
 class _TargetSetup:
-    """One target's resolved environment, rendered steps and receipt location."""
+    """One candidate environment's identity and the payload that describes it."""
 
     state_root: str
     fingerprint: str
-    receipt_path: str
-    lock_path: str
     helper_path: str
     bootstrap_root: str
     payload: str
@@ -474,29 +558,26 @@ def _target_setup(
     plan: BootstrapPlan,
     runenv: RunEnv,
 ) -> _TargetSetup:
-    """Resolve where one target's setup state lives; nothing is read or written there.
+    """Describe setup into ``runenv.venv``; nothing is read or written on the target.
 
     A lane under a project's worktree folder takes its project's identity (as learned
-    costs do), and the receipt and lock are keyed by the environment they describe, so
-    lanes with identical lock inputs share one environment and one receipt.  The
+    costs do), so lanes with identical lock inputs share one environment.  The
     environment must stay outside the project's checkout on the target, which also
-    holds every lane's.
+    holds every lane's.  The target helper keys the lock and receipt by the
+    environment's resolved path, which only the target can compute.
     """
-    state_root = transport.expand_remote(device.state_root)
-    if not state_root:
-        raise BootstrapConfigError("target state_root is empty")
+    state_root = _state_root(transport, device)
     project_id = profile_project_id(project.project_id)
     checkout = transport.remote_project_path(replace(project, project_id=project_id))
-    environment = _target_environment(
-        device=device, runenv=runenv, remote_root=checkout, transport=transport
+    environment, values = _step_values(
+        device=device, runenv=runenv, remote_root=checkout, state_root=state_root,
+        transport=transport,
     )
     steps = render_steps(
         plan, device=device, project=project, runenv=runenv,
         remote_root=checkout, state_root=state_root, transport=transport,
     )
     fingerprint = _effective_fingerprint(plan, steps, environment)
-    path_fn = ntpath if device.is_windows else posixpath
-    token = hashlib.sha256(path_fn.normcase(environment["path"]).encode("utf-8")).hexdigest()
     bootstrap_root = transport.native_join(state_root, "bootstrap")
     payload = {
         "schema": SCHEMA,
@@ -508,21 +589,20 @@ def _target_setup(
         "lock_digests": [
             {"path": path, "sha256": digest} for path, digest in plan.lock_digests
         ],
-        "steps": [list(step) for step in steps],
+        "templates": [list(step) for step in plan.steps],
+        "values": values,
         "environment": environment,
         "project_root": checkout,
     }
     return _TargetSetup(
         state_root=state_root,
         fingerprint=fingerprint,
-        receipt_path=transport.native_join(bootstrap_root, f"{token}.json"),
-        lock_path=transport.native_join(bootstrap_root, f"{token}.lock"),
         helper_path=transport.native_join(bootstrap_root, "remrun_bootstrap_v1.py"),
         bootstrap_root=bootstrap_root,
         payload=base64.urlsafe_b64encode(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).decode("ascii"),
-        python=device.remote_python or ("python" if device.is_windows else "python3"),
+        python=_python(device),
     )
 
 
@@ -530,8 +610,6 @@ def _helper_argv(target: _TargetSetup) -> list[str]:
     return [
         target.python, "-S", target.helper_path,
         "--state-root", target.state_root,
-        "--lock-path", target.lock_path,
-        "--receipt-path", target.receipt_path,
         "--payload", target.payload,
     ]
 
@@ -583,10 +661,12 @@ def inspect_bootstrap(
     """Read target-authoritative readiness without changing the target.
 
     ``remote_root`` is the target checkout a run will execute in (an ordinary or
-    untransferred run); its lock inputs must match the controller's.  ``None`` reads
-    readiness from the receipt and environment alone, for a commit run, which brings
-    its own tree.  The helper always runs from the target's state root, so a missing
-    checkout is reported as one.
+    untransferred run); its lock inputs must match the controller's, and when they do
+    not the result's ``checkout`` says why.  ``None`` reads readiness from the
+    environment alone, for a commit run, which brings its own tree.  The helper always
+    runs from the target's state root, so a missing checkout is reported as one.  The
+    result names the environment it describes: the first ready candidate, otherwise
+    the one setup would create.
 
     A controller-side ``exists`` probe cannot authenticate a managed
     environment: the environment directory may have been replaced by a
@@ -597,48 +677,86 @@ def inspect_bootstrap(
     if plan is None or plan.status != "bootstrap-needed":
         return plan
     try:
-        target = _target_setup(
-            transport, device=device, project=project, plan=plan, runenv=runenv
+        state_root = _state_root(transport, device)
+        candidates = environment_candidates(
+            plan, device=device, runenv=runenv, state_root=state_root
         )
-    except (BootstrapConfigError, KeyError, ValueError) as exc:
+        if not candidates:
+            raise BootstrapConfigError("[run.bootstrap] requires a configured external virtualenv")
+    except (BootstrapConfigError, ValueError) as exc:
         return replace(plan, status="unsupported", detail=str(exc))
+    # Describe every candidate first: an environment setup could never use is
+    # unsupported whatever the target holds.  An unusable earlier-naming candidate is
+    # only skipped.
+    resolved = []
+    for index, venv in enumerate(candidates):
+        candidate_env = with_venv(runenv, venv, windows=device.is_windows)
+        try:
+            resolved.append((venv, candidate_env, _target_setup(
+                transport, device=device, project=project, plan=plan, runenv=candidate_env,
+            )))
+        except (BootstrapConfigError, KeyError, ValueError) as exc:
+            if index == 0:
+                return replace(plan, status="unsupported", detail=str(exc), environment=venv)
+    helper_path = resolved[0][2].helper_path
     helper_source = Path(__file__).with_name("_bootstrap.py")
     try:
         # Inspection is genuinely read-only.  Setup owns staging the helper;
         # a probe may only use an already-present, byte-identical helper.
-        if not transport.remote_path_exists(target.helper_path):
-            return replace(plan, detail="bootstrap readiness helper is missing")
+        if not transport.remote_path_exists(helper_path):
+            return replace(
+                plan, detail="bootstrap readiness helper is missing", environment=candidates[0]
+            )
         try:
-            if transport.hash_file(target.helper_path) != sha256_file(helper_source):
-                return replace(plan, detail="bootstrap readiness helper is stale")
+            if transport.hash_file(helper_path) != sha256_file(helper_source):
+                return replace(
+                    plan, detail="bootstrap readiness helper is stale",
+                    environment=candidates[0],
+                )
         except Exception as exc:  # transport implementations expose different errors
             return replace(plan, status="unsupported", detail=str(exc))
         checkout = [] if remote_root is None else ["--checkout", remote_root]
-        result = transport.exec_control(
-            [*_helper_argv(target), "--check", *checkout],
-            cwd=target.state_root,
-            env=runenv.env,
-            # The managed bin/Scripts directory must never choose the helper
-            # interpreter itself.  Device-configured paths remain available.
-            path_prepend=runenv.path_prepend[1:],
-            timeout=plan.timeout_seconds,
-        )
-        data = json.loads(result.stdout)
+        first: BootstrapPlan | None = None
+        for venv, candidate_env, target in resolved:
+            result = transport.exec_control(
+                [*_helper_argv(target), "--check", *checkout],
+                cwd=target.state_root,
+                env=candidate_env.env,
+                # The managed bin/Scripts directory must never choose the helper
+                # interpreter itself.  Device-configured paths remain available.
+                path_prepend=candidate_env.path_prepend[1:],
+                timeout=plan.timeout_seconds,
+            )
+            found = _readiness(plan, result, venv)
+            # The checkout is the same for every candidate.
+            if found.status == "ready" or found.checkout is not None:
+                return found
+            first = first or found
+        return first
     except (OSError, TransportError, ValueError, TypeError, json.JSONDecodeError) as exc:
         return replace(plan, status="unsupported", detail=str(exc))
+
+
+def _readiness(plan: BootstrapPlan, result, venv: str) -> BootstrapPlan:  # noqa: ANN001
+    data = json.loads(result.stdout)
     if not isinstance(data, dict):
         return replace(
-            plan, status="unsupported", detail="bootstrap helper returned a non-object"
+            plan, status="unsupported", detail="bootstrap helper returned a non-object",
+            environment=venv,
         )
     status = data.get("status")
     detail = str(data.get("detail") or "")
     if status == "ready" and result.exit_code == 0:
-        return replace(plan, status="ready", detail=detail)
+        return replace(plan, status="ready", detail=detail, environment=venv)
     if status == "bootstrap-needed":
-        return replace(plan, detail=detail)
+        checkout = data.get("checkout")
+        return replace(
+            plan, detail=detail, environment=venv,
+            checkout=checkout if checkout in {"missing", "behind"} else None,
+        )
     return replace(
         plan, status="unsupported",
-        detail=detail or "bootstrap helper returned an invalid status",
+        detail=detail or "bootstrap helper returned an invalid status", environment=venv,
     )
 
 
@@ -655,60 +773,91 @@ def execute_bootstrap(
     """Run target bootstrap under the target-local receipt/lock protocol.
 
     The steps run in ``remote_root``: the target's checkout for an ordinary run, or a
-    commit run's private tree, which holds that commit's lock inputs.
+    commit run's private tree, which holds that commit's lock inputs.  They set up the
+    first of :func:`environment_candidates`, and never one already complete.
     """
     if plan is None or plan.status == "disabled":
         return None
     if plan.status != "bootstrap-needed" or not plan.fingerprint:
         raise BootstrapConfigError(plan.detail or "bootstrap declaration is unsupported")
     try:
+        state_root = _state_root(transport, device)
+        candidates = environment_candidates(
+            plan, device=device, runenv=runenv, state_root=state_root
+        )
+        if not candidates:
+            raise BootstrapConfigError("[run.bootstrap] requires a configured external virtualenv")
+        venv = candidates[0]
+        setup_env = with_venv(runenv, venv, windows=device.is_windows)
         target = _target_setup(
-            transport, device=device, project=project, plan=plan, runenv=runenv
+            transport, device=device, project=project, plan=plan, runenv=setup_env
         )
     except (KeyError, ValueError) as exc:
         raise BootstrapConfigError(str(exc)) from exc
     transport.ensure_remote_dir(target.bootstrap_root)
     transport.push_file(Path(__file__).with_name("_bootstrap.py"), target.helper_path)
+    # A probe could not look at the earlier-named environment while the helper was
+    # missing or stale; now that it is current, use that environment if it holds
+    # this setup rather than build another.
+    for earlier in candidates[1:]:
+        earlier_env = with_venv(runenv, earlier, windows=device.is_windows)
+        try:
+            check = _target_setup(
+                transport, device=device, project=project, plan=plan, runenv=earlier_env
+            )
+        except (BootstrapConfigError, KeyError, ValueError):
+            continue
+        probe = transport.exec_control(
+            [*_helper_argv(check), "--check"], cwd=check.state_root, env=earlier_env.env,
+            path_prepend=earlier_env.path_prepend[1:], timeout=plan.timeout_seconds,
+        )
+        try:
+            if _readiness(plan, probe, earlier).status == "ready":
+                return BootstrapResult(
+                    status="ready", detail="an earlier-named environment holds this setup",
+                    fingerprint=check.fingerprint, environment=earlier,
+                )
+        except (TypeError, ValueError):
+            continue
     exec_kwargs: dict[str, Any] = {
-        "env": runenv.env,
+        "env": setup_env.env,
         # The helper is controller-owned setup code.  Do not let a managed
         # environment entry (for example a forged ``bin/python3``) counterfeit
         # setup or receipt reuse; retain only device-configured PATH entries.
-        "path_prepend": runenv.path_prepend[1:],
+        "path_prepend": setup_env.path_prepend[1:],
         "timeout": plan.timeout_seconds,
     }
     if memory_reservation is not None:
         exec_kwargs["memory_reservation"] = memory_reservation
     execute = transport.exec_control if device.is_windows else transport.exec
     result = execute(_helper_argv(target), cwd=remote_root, **exec_kwargs)
-    diagnostics = {"helper_stdout": result.stdout, "helper_stderr": result.stderr}
-    fingerprint, receipt_path = target.fingerprint, target.receipt_path
+    common = {
+        "fingerprint": target.fingerprint, "environment": venv,
+        "helper_stdout": result.stdout, "helper_stderr": result.stderr,
+    }
     try:
         data = json.loads(result.stdout)
     except (TypeError, json.JSONDecodeError) as exc:
         return BootstrapResult(
             status="unsupported", detail=f"bootstrap helper returned malformed JSON: {exc}",
-            fingerprint=fingerprint, receipt_path=receipt_path,
-            **diagnostics,
+            **common,
         )
     if not isinstance(data, dict):
         return BootstrapResult(
-            status="unsupported", detail="bootstrap helper returned a non-object",
-            fingerprint=fingerprint, receipt_path=receipt_path,
-            **diagnostics,
+            status="unsupported", detail="bootstrap helper returned a non-object", **common,
         )
     status = str(data.get("status", "unsupported"))
     if result.exit_code != 0 and status in {"ready", "bootstrapped"}:
         status = "failed"
     if result.exit_code != 0 and status not in {"failed", "unsupported", "locked"}:
         status = "failed"
+    receipt_path = data.get("receipt_path")
     return BootstrapResult(
         status=status,
         detail=str(data.get("detail") or ""),
-        fingerprint=fingerprint,
-        receipt_path=receipt_path,
+        receipt_path=receipt_path if isinstance(receipt_path, str) else None,
         output=str(data.get("output") or ""),
-        **diagnostics,
+        **common,
     )
 
 

@@ -12,6 +12,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -1237,22 +1239,32 @@ _SETUP_STEP = (
 )
 
 
-def _declare_bootstrap(root: Path, extra: str = "") -> None:
+# A real virtual environment, for tests where what the interpreter imports matters.
+_REAL_VENV = ["{python}", "-m", "venv", "--without-pip", "{venv}"]
+
+
+def _declare_bootstrap(
+    root: Path, extra: str = "", steps: list[list[str]] | None = None
+) -> None:
     cfgdir = root / "do" / "remrun"
     cfgdir.mkdir(parents=True, exist_ok=True)
+    steps = steps or [["{python}", "-c", _SETUP_STEP, "{venv}"]]
     (cfgdir / "remrun.toml").write_text(
         '[run]\nuse_venv = true\nvenv_layout = "external"\n'
         '[run.bootstrap]\nschema = 1\nlock_inputs = ["uv.lock"]\n'
-        f'argv = ["{{python}}", "-c", {json.dumps(_SETUP_STEP)}, "{{venv}}"]\n' + extra,
+        f"steps = {json.dumps(steps)}\n" + extra,
         encoding="utf-8",
     )
 
 
-def _bootstrap_project(env: dict, *, venv_root: Path | None = None, extra: str = "") -> Path:
+def _bootstrap_project(
+    env: dict, *, venv_root: Path | None = None, extra: str = "",
+    steps: list[list[str]] | None = None,
+) -> Path:
     """Give LOCAL_SIM an environment root, exclude lanes, and commit a lock input.
 
     Returns the setup log."""
-    venvs = venv_root or env["project"].parents[1] / "venvs"
+    venvs = env["venvs"] = venv_root or env["project"].parents[1] / "venvs"
     devices = env["defaults"].with_name("devices.toml")
     devices.write_text(devices.read_text(encoding="utf-8").replace(
         "[devices.LOCAL_SIM]\n",
@@ -1261,7 +1273,7 @@ def _bootstrap_project(env: dict, *, venv_root: Path | None = None, extra: str =
     env["defaults"].write_text(env["defaults"].read_text(encoding="utf-8").replace(
         '"__pycache__/**"', '"__pycache__/**", "**/.worktrees/**"',
     ), encoding="utf-8")
-    _declare_bootstrap(env["project"], extra)
+    _declare_bootstrap(env["project"], extra, steps)
     (env["project"] / "uv.lock").write_text("lock-v1", encoding="utf-8")
     _git(env["project"], "add", "uv.lock")
     _git(env["project"], "commit", "-qm", "lock")
@@ -1386,6 +1398,280 @@ def test_commit_run_checks_readiness_before_seeding(commit_env, capsys):
     assert not (env["target_state"] / "work").exists()
     assert not env["remote_project"].exists()
     assert "outside the target's project checkout" in _summary(env["state"], run_id)["error"]
+
+
+def _lane(env: dict, name: str, steps: list[list[str]] | None = None) -> Path:
+    lane = env["project"] / ".worktrees" / name
+    _git(env["project"], "clone", "-q", str(env["project"]), str(lane))
+    _declare_bootstrap(lane, steps=steps)
+    return lane
+
+
+def _remrun_subprocess(argv: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    """remrun in its own process, for a second controller working at the same time."""
+    src = Path(cli.__file__).parents[1]
+    return subprocess.run(
+        [sys.executable, "-m", "remrun.cli", *argv], cwd=cwd, capture_output=True,
+        text=True, timeout=120, env={**os.environ, "PYTHONPATH": str(src)},
+    )
+
+
+def test_a_running_command_never_sees_its_environment_set_up_again(
+    commit_env, monkeypatch, tmp_path
+):
+    """Lane A's command runs while lane B, with different lock inputs, sets up the
+    shared project environment. A completed environment may be in use, so B gets its
+    own; A's interpreter reads the same environment before and after B's setup."""
+    env = commit_env
+    record_lock = (
+        "import pathlib,sys; "
+        "pathlib.Path(sys.prefix, 'lock-seen').write_text(pathlib.Path('uv.lock').read_text())"
+    )
+    steps = [_REAL_VENV, ["{venv_python}", "-c", record_lock]]
+    _bootstrap_project(env, steps=steps)
+    lane_a = _lane(env, "a", steps)
+    lane_b = _lane(env, "b", steps)
+    (lane_b / "uv.lock").write_text("lock-v2", encoding="utf-8")
+    _git(lane_b, "commit", "-qam", "lock v2")
+    started, go = tmp_path / "a-started", tmp_path / "a-go"
+    reader = (
+        "import pathlib,sys,time; seen=lambda: pathlib.Path(sys.prefix,'lock-seen').read_text(); "
+        f"first=seen(); pathlib.Path({str(started)!r}).write_text('x'); end=time.time()+60\n"
+        f"while not pathlib.Path({str(go)!r}).exists() and time.time()<end: time.sleep(0.05)\n"
+        "pathlib.Path('out').mkdir(exist_ok=True); "
+        "pathlib.Path('out/seen.txt').write_text(first+'|'+seen())"
+    )
+    monkeypatch.chdir(lane_a)
+    outcome: dict[str, int] = {}
+    lane_a_run = threading.Thread(target=lambda: outcome.update(code=main([
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+        "python", "-c", reader,
+    ])))
+    lane_a_run.start()
+    try:
+        deadline = time.monotonic() + 60
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert started.exists(), "lane A's command did not start"
+        lane_b_setup = _remrun_subprocess(["bootstrap", "LOCAL_SIM"], lane_b)
+    finally:
+        go.write_text("go")
+        lane_a_run.join(timeout=120)
+    assert lane_b_setup.returncode == EXIT_OK, lane_b_setup.stderr
+    assert outcome["code"] == EXIT_OK
+    assert (lane_a / "out" / "seen.txt").read_text(encoding="utf-8") == "lock-v1|lock-v1"
+    environments = sorted(p.name for p in (env["venvs"]).glob("proj1-*"))
+    assert len(environments) == 2
+
+
+_EDITABLE_PTH = (
+    "import os,pathlib,sysconfig; site=pathlib.Path(sysconfig.get_paths()['purelib']); "
+    "(site/'_proj1_editable.pth').write_text(os.path.join(os.getcwd(),'src')+'\\n')"
+)
+_EDITABLE_DIRECT_URL = (
+    "import json,os,pathlib,sysconfig; site=pathlib.Path(sysconfig.get_paths()['purelib']); "
+    "d=site/'proj1-0.0.dist-info'; d.mkdir(); (d/'direct_url.json').write_text(json.dumps("
+    "dict(url=pathlib.Path(os.getcwd()).as_uri(), dir_info=dict(editable=True))))"
+)
+
+
+@pytest.mark.parametrize(("editable", "entry"), [
+    (_EDITABLE_PTH, "_proj1_editable.pth"), (_EDITABLE_DIRECT_URL, "direct_url.json"),
+])
+def test_setup_that_ties_the_environment_to_its_tree_is_refused(commit_env, editable, entry):
+    """An editable install made during a commit run's setup points into the private
+    tree, which is removed afterwards. Readiness is never published for it."""
+    env = commit_env
+    _bootstrap_project(env, steps=[_REAL_VENV, ["{venv_python}", "-c", editable]])
+
+    status, run_id = _commit_run(env, "out/x.txt", "x")
+
+    assert status == EXIT_INFRA
+    error = _summary(env["state"], run_id)["error"]
+    assert entry in error and "--no-install-project" in error
+    assert str((env["target_state"] / "work").resolve()) in error
+    assert not list(env["venvs"].glob("proj1-*/.remrun-bootstrap-v1.json"))
+    assert _work_dirs(env) == set()
+
+
+def test_a_ready_environment_tied_to_a_checkout_is_not_reused(commit_env):
+    """An environment that already depends on the project's checkout on the target (an
+    editable install from an earlier setup) is not shared with a commit run."""
+    env = commit_env
+    _bootstrap_project(env, steps=[_REAL_VENV])
+    assert main(["bootstrap", "LOCAL_SIM"]) == EXIT_OK
+    (site,) = env["venvs"].glob("proj1*/lib/python*/site-packages")
+    (site / "_proj1_editable.pth").write_text(
+        str(env["remote_project"] / "src") + "\n", encoding="utf-8"
+    )
+
+    status, run_id = _commit_run(env, "out/x.txt", "x")
+
+    assert status == EXIT_INTERNAL
+    error = _summary(env["state"], run_id)["error"]
+    assert "_proj1_editable.pth" in error and str(env["remote_project"]) in error
+    assert not (env["project"] / "out" / "x.txt").exists()
+
+
+def test_setup_with_a_lost_reply_keeps_its_tree_fenced(commit_env, monkeypatch):
+    """When the controller loses the setup helper's reply, setup may still be running
+    in the private tree: the tree is kept and fenced until resolve-unknown."""
+    env = commit_env
+    slow = (
+        "import pathlib,sys,time; time.sleep(1.5); v=pathlib.Path(sys.argv[1]); "
+        "(v/'bin').mkdir(parents=True,exist_ok=True); "
+        "(v/'bin'/'python').symlink_to(sys.executable); "
+        "(v/'lock-seen').write_text(pathlib.Path('uv.lock').read_text())"
+    )
+    _bootstrap_project(env, steps=[["{python}", "-c", slow, "{venv}"]])
+    helpers: list[subprocess.Popen] = []
+    real_exec = LocalSimTransport.exec
+
+    def lost_reply(self, command, cwd, **kwargs):  # noqa: ANN001, ANN003
+        if str(command[2]).endswith("remrun_bootstrap_v1.py"):
+            helpers.append(subprocess.Popen(
+                command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env={**os.environ, **(kwargs.get("env") or {})},
+            ))
+            raise TransportError("connection lost after the helper started")
+        return real_exec(self, command, cwd, **kwargs)
+
+    monkeypatch.setattr(LocalSimTransport, "exec", lost_reply)
+    status, run_id = _commit_run(env, "out/x.txt", "x")
+    (helper,) = helpers
+    stdout, _stderr = helper.communicate(timeout=60)
+
+    assert status == EXIT_INFRA
+    summary = _summary(env["state"], run_id)
+    assert summary["completion_state"] == "unknown"
+    (kept,) = _work_dirs(env)
+    assert (env["target_state"] / "work" / kept / "tree" / "uv.lock").is_file()
+    assert json.loads(stdout)["status"] == "bootstrapped"  # it outlived the controller
+    assert f"remrun resolve-unknown {run_id} --confirmed-ended" in summary["guidance"]
+    assert run_id in _lease_fences(env)
+    assert main(["resolve-unknown", run_id, "--confirmed-ended"]) == EXIT_OK
+    assert run_id not in _lease_fences(env)
+
+
+def test_lock_inputs_must_be_in_the_commit_ready_or_not(commit_env):
+    """A commit run runs HEAD. A lock input that is not in HEAD would be missing from
+    its tree, so the run is refused before any target whether or not setup would run;
+    passing the file with --input brings it along."""
+    env = commit_env
+    log = _bootstrap_project(env)
+    assert main(["bootstrap", "LOCAL_SIM"]) == EXIT_OK  # ready for lock-v1
+    _git(env["project"], "rm", "-q", "--cached", "uv.lock")
+    _git(env["project"], "commit", "-qm", "untrack the lock")
+    assert (env["project"] / "uv.lock").read_text(encoding="utf-8") == "lock-v1"
+
+    status, run_id = _commit_run(env, "out/x.txt", "x")
+
+    assert (status, run_id) == (EXIT_CONFLICT, None)
+    assert _work_dirs(env) == set() and len(_setups(log)) == 1
+    status, _run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--input", "uv.lock",
+        "--", *_py(_write("out/x.txt", "with input")),
+    ])
+    assert status == EXIT_OK
+    assert (env["project"] / "out" / "x.txt").read_text(encoding="utf-8") == "with input"
+
+
+def test_seeded_lock_input_bytes_are_verified(commit_env, capsys):
+    """git's checkout can change bytes (here a line-ending rule), so a ready
+    environment is used only when the seeded lock input is the fingerprinted one."""
+    env = commit_env
+    _bootstrap_project(env)
+    (env["project"] / ".gitattributes").write_text("uv.lock text eol=crlf\n", encoding="utf-8")
+    (env["project"] / "uv.lock").write_text("lock-v1\n", encoding="utf-8")
+    _git(env["project"], "add", ".gitattributes", "uv.lock")
+    _git(env["project"], "commit", "-qm", "crlf on checkout")
+    assert main(["run", "LOCAL_SIM", "--", *_py("pass")]) == EXIT_OK  # ready, from LF bytes
+    capsys.readouterr()
+
+    status, run_id = _commit_run(env, "out/x.txt", "x")
+
+    assert status == EXIT_CONFLICT
+    assert "state=lock-input-changed-by-checkout" in capsys.readouterr().err
+    assert not (env["project"] / "out" / "x.txt").exists()
+    assert _work_dirs(env) == set()
+
+
+def test_untransferred_refusal_names_a_checkout_that_is_behind(commit_env, capsys):
+    """After `remrun bootstrap` from a newer HEAD the environment is ready, but the
+    target's checkout still has the old lock input. That needs syncing, which setup
+    cannot do, so the refusal says so instead of asking for setup again."""
+    env = commit_env
+    _bootstrap_project(env)
+    assert main(["run", "LOCAL_SIM", "--", *_py("pass")]) == EXIT_OK  # checkout at v1
+    (env["project"] / "uv.lock").write_text("lock-v2", encoding="utf-8")
+    _git(env["project"], "commit", "-qam", "lock v2")
+    assert main(["bootstrap", "LOCAL_SIM"]) == EXIT_OK
+    capsys.readouterr()
+
+    assert main(["run", "LOCAL_SIM", "--transfer", "none", "--", *_py("pass")]) == EXIT_CONFLICT
+
+    err = capsys.readouterr().err
+    assert "state=target-checkout-behind" in err and "remrun bootstrap" in err
+    assert "run `remrun bootstrap LOCAL_SIM` first" not in err
+    assert main(["run", "LOCAL_SIM", "--", *_py("pass")]) == EXIT_OK  # syncs the checkout
+    assert main(["run", "LOCAL_SIM", "--transfer", "none", "--", *_py("pass")]) == EXIT_OK
+
+
+def test_placeholders_in_configured_paths_are_never_expanded_again(commit_env):
+    """A configured path may contain spaces or text that looks like a placeholder; only
+    placeholders written in the declaration are expanded, once."""
+    env = commit_env
+    venvs = env["project"].parents[1] / "venv root {project_root} x"
+    log = _bootstrap_project(env, venv_root=venvs)
+
+    status, run_id = _commit_run(env, "out/x.txt", "x")
+
+    assert status == EXIT_OK, _summary(env["state"], run_id).get("error")
+    assert len(_setups(log)) == 1
+    assert list(venvs.glob("proj1-*/bin/python"))
+
+
+def test_a_pinned_environment_is_never_set_up_again_for_new_lock_inputs(commit_env):
+    """A pinned path (`venv_name`) is one folder that runs may be using. New lock
+    inputs refuse, before anything is written to the target, rather than rebuild it."""
+    env = commit_env
+    log = _bootstrap_project(env, extra="")
+    config = env["project"] / "do" / "remrun" / "remrun.toml"
+    config.write_text(config.read_text(encoding="utf-8").replace(
+        'venv_layout = "external"\n', 'venv_layout = "external"\nvenv_name = "pinned"\n'
+    ), encoding="utf-8")
+    assert main(["bootstrap", "LOCAL_SIM"]) == EXIT_OK
+    (env["project"] / "uv.lock").write_text("lock-v2", encoding="utf-8")
+    _git(env["project"], "commit", "-qam", "lock v2")
+
+    status, run_id = _commit_run(env, "out/x.txt", "x")
+
+    assert status == EXIT_INTERNAL
+    assert f"remove {env['venvs'] / 'pinned'}" in _summary(env["state"], run_id)["error"]
+    assert len(_setups(log)) == 1 and _work_dirs(env) == set()
+
+
+def test_an_environment_named_before_per_setup_folders_is_still_used(commit_env):
+    """`<project>` from before per-setup folders keeps the one setup it holds, so an
+    upgrade does not rebuild an environment that is already ready."""
+    env = commit_env
+    log = _bootstrap_project(env)
+    config = env["project"] / "do" / "remrun" / "remrun.toml"
+    declared = config.read_text(encoding="utf-8")
+    config.write_text(declared.replace(
+        'venv_layout = "external"\n', 'venv_layout = "external"\nvenv_name = "proj1"\n'
+    ), encoding="utf-8")
+    assert main(["bootstrap", "LOCAL_SIM"]) == EXIT_OK  # sets up `proj1` itself
+    config.write_text(declared, encoding="utf-8")
+
+    assert _commit_run(env, "out/x.txt", "x")[0] == EXIT_OK
+    # Also after an upgrade replaced the target's helper, when only setup can look.
+    (helper,) = (env["target_state"] / "bootstrap").glob("remrun_bootstrap_v1.py")
+    helper.write_text(helper.read_text(encoding="utf-8") + "\n# older\n", encoding="utf-8")
+    assert _commit_run(env, "out/y.txt", "y")[0] == EXIT_OK
+
+    assert len(_setups(log)) == 1
+    assert not list(env["venvs"].glob("proj1-*"))
 
 
 # --- leases ------------------------------------------------------------------------------

@@ -4,7 +4,7 @@ import ntpath
 import os
 import posixpath
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .models import Device, ProjectContext
@@ -71,6 +71,20 @@ class RunEnv:
     # a target-local ``~`` has been expanded.
     venv_root: str | None = None
     managed: bool = False
+    # A managed environment whose path the project chose (``venv_name`` or a
+    # ``[run.venv]`` entry): bootstrap uses that one folder and never another.
+    pinned: bool = False
+
+
+def with_venv(runenv: RunEnv, venv: str, *, windows: bool) -> RunEnv:
+    """The same settings with the managed environment at ``venv`` instead."""
+    if not runenv.venv or venv == runenv.venv:
+        return runenv
+    env = dict(runenv.env)
+    if env.get("VIRTUAL_ENV") == runenv.venv:
+        env["VIRTUAL_ENV"] = venv
+    bindir = _native_join(venv, "Scripts" if windows else "bin", windows=windows)
+    return replace(runenv, venv=venv, env=env, path_prepend=[bindir, *runenv.path_prepend[1:]])
 
 
 def _native_join(base: str, *parts: str, windows: bool) -> str:
@@ -120,8 +134,11 @@ def _path_is_strictly_under(path: str, root: str, *, windows: bool) -> bool:
 
 def _external_venv(
     *, device: Device, project: ProjectContext, run_cfg: dict[str, Any]
-) -> tuple[str, str]:
-    """Resolve and confine a bootstrap environment before target mutation."""
+) -> tuple[str, str, bool]:
+    """Resolve and confine a bootstrap environment before target mutation.
+
+    Returns the root, the environment, and whether the project pinned that path.
+    """
     root = _canonical_config_path(
         device.venv_root, windows=device.is_windows, label="device.venv_root"
     )
@@ -132,12 +149,14 @@ def _external_venv(
             override, windows=device.is_windows,
             label=f"[run.venv].{device.name}",
         )
+        pinned = True
     else:
         if run_cfg.get("venv_layout") != "external":
             raise ValueError(
                 "[run.bootstrap] requires venv_layout = 'external' or a confined device override"
             )
         name = run_cfg.get("venv_name")
+        pinned = name is not None
         if name is None:
             # A lane under the project's worktree folder shares the project's environment.
             project_id = profile_project_id(project.project_id)
@@ -147,7 +166,7 @@ def _external_venv(
         )
     if not _path_is_strictly_under(venv, root, windows=device.is_windows):
         raise ValueError("bootstrap virtualenv must be strictly under device.venv_root")
-    return root, venv
+    return root, venv, pinned
 
 
 def resolve_run_env(
@@ -187,12 +206,13 @@ def resolve_run_env(
     venv: str | None = None
     venv_root: str | None = None
     managed = False
+    pinned = False
     explicit = run_cfg.get("venv", {})
     bootstrap_declared = "bootstrap" in run_cfg and run_cfg.get("bootstrap") is not None
     if bootstrap_declared:
         if run_cfg.get("use_venv") is not True:
             raise ValueError("[run.bootstrap] requires [run] use_venv = true")
-        venv_root, venv = _external_venv(
+        venv_root, venv, pinned = _external_venv(
             device=device, project=project, run_cfg=run_cfg
         )
         managed = True
@@ -224,4 +244,5 @@ def resolve_run_env(
         venv=venv,
         venv_root=venv_root,
         managed=managed,
+        pinned=pinned,
     )
