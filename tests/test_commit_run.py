@@ -901,10 +901,10 @@ def test_an_overlap_while_the_holder_saves_a_conflict_says_to_wait(
     real_pull = LocalSimTransport.pull_file
     seen: list[str] = []
 
-    def pull(self, remote_path, local_path):  # noqa: ANN001
+    def pull(self, remote_path, local_path, **kwargs):  # noqa: ANN001, ANN003
         if "conflicts" in Path(local_path).parts and not seen:
             seen.append(_overlapping_refusal(env, capsys))
-        return real_pull(self, remote_path, local_path)
+        return real_pull(self, remote_path, local_path, **kwargs)
 
     monkeypatch.setattr(LocalSimTransport, "pull_file", pull)
     code = (
@@ -927,7 +927,7 @@ def test_an_overlap_with_an_ended_holder_says_how_to_release_its_lease(
     """An ended run's kept lease never clears by itself: waiting would wait forever."""
     env = commit_env
 
-    def broken_pull(self, remote_path, local_path):  # noqa: ANN001
+    def broken_pull(self, remote_path, local_path, **kwargs):  # noqa: ANN001, ANN003
         raise TransportError("injected pull failure")
 
     monkeypatch.setattr(LocalSimTransport, "pull_file", broken_pull)
@@ -1416,7 +1416,7 @@ def test_durable_commit_pullback_failure_records_the_process_exit(
     transports["TEST"].unreachable = False
     transports["TEST"].finish(run_id)
 
-    def broken_pull(self, remote_path, local_path):  # noqa: ANN001
+    def broken_pull(self, remote_path, local_path, **kwargs):  # noqa: ANN001, ANN003
         raise TransportError("injected pull failure")
 
     monkeypatch.setattr(LocalSimTransport, "pull_file", broken_pull)
