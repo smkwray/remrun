@@ -1710,28 +1710,91 @@ class PullDestination:
         return "conflict"
 
 
+def _reparse_or_file(path: Path) -> bool:
+    info = path.lstat()
+    return not stat.S_ISDIR(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
 def make_local_parents(
     root: Path, rel: str, verify: Callable[[], None] | None = None,
 ) -> None:
-    """Create ``rel``'s missing parent directories one level at a time under ``root``.
+    """Create ``rel``'s missing parent directories one level at a time under ``root``,
+    never through a link.
 
     ``verify`` runs before each one. Never ``mkdir -p``: a ``root`` that vanished is not
-    recreated, since the first level then fails instead.
+    recreated, since the walk then fails instead. On POSIX each level is held open by
+    descriptor (``O_NOFOLLOW``) and the next one made relative to it, so a component
+    swapped for a symlink is refused, never followed out of the tree. Windows has no
+    directory descriptors: each component is checked for a junction or other reparse
+    point right before each directory is made, and one swapped in between that check
+    and the mkdir can still redirect it.
     """
-    parent = Path(root)
-    for part in PurePosixPath(rel).parts[:-1]:
-        parent = parent / part
-        if parent.is_dir():
-            continue
+    root, parts = Path(root), PurePosixPath(rel).parts[:-1]
+
+    def refused(where: Path, exc: BaseException | None = None) -> TransportError:
         if verify is not None:
             verify()
-        try:
-            parent.mkdir()
-        except OSError as exc:
-            if not parent.is_dir():
+        detail = f"{where} crosses a link" if exc is None else f"cannot create {where}: {exc}"
+        return TransportError(f"local directory {detail}; nothing was written")
+
+    if os.name == "nt":
+        current = root
+        for part in parts:
+            current = current / part
+            if not current.exists():
                 if verify is not None:
                     verify()
-                raise TransportError(f"cannot create local directory {parent}: {exc}") from exc
+                checked = root
+                for name in current.relative_to(root).parts[:-1]:
+                    checked = checked / name
+                    if _reparse_or_file(checked):
+                        raise refused(checked)
+                try:
+                    current.mkdir()
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    raise refused(current, exc) from exc
+            if _reparse_or_file(current):
+                raise refused(current)
+        return
+    try:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as exc:
+        raise refused(root, exc) from exc
+    current = root
+
+    def enter(part: str) -> int:
+        try:
+            return os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            if stat.S_ISLNK(os.stat(part, dir_fd=fd, follow_symlinks=False).st_mode):
+                raise refused(current / part) from None
+            raise refused(current / part, exc) from exc
+
+    try:
+        for part in parts:
+            try:
+                step = enter(part)
+            except FileNotFoundError:
+                if verify is not None:
+                    verify()
+                try:
+                    os.mkdir(part, 0o777, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    raise refused(current / part, exc) from exc
+                try:
+                    step = enter(part)
+                except FileNotFoundError as exc:
+                    raise refused(current / part, exc) from exc
+            os.close(fd)
+            fd, current = step, current / part
+    finally:
+        os.close(fd)
 
 
 def _install_pulled(

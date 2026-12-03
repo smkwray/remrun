@@ -2043,3 +2043,42 @@ def test_preflight_never_pulls_a_large_file_replaced_after_listing(tmp_path, mon
     with pytest.raises(TransportError, match="changed after it was listed"):
         reconcile(local, root, transport, backup, first.local_manifest, first.remote_manifest)
     assert (local / "big.bin").read_bytes() == b"A" * 2_000_000
+
+
+def test_making_parents_never_follows_a_link_out_of_the_tree(tmp_path: Path):
+    """``out`` became a link before a pull needs ``out/new/``: the new directory must
+    not be created where the link points."""
+    from remrun.transport import make_local_parents
+
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    (root / "out").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(TransportError, match="crosses a link"):
+        make_local_parents(root, "out/new/result.txt")
+    assert list(outside.iterdir()) == []
+    make_local_parents(root, "kept/new/result.txt")
+    assert (root / "kept" / "new").is_dir()
+
+
+def test_pullback_never_creates_an_output_directory_through_a_link(tmp_path: Path):
+    """The local ``out`` is replaced by a link after the run: the pullback of a new
+    ``out/new/result.txt`` stops instead of making ``new`` where the link points."""
+    local, root, transport, backup = setup(tmp_path)
+    (local / "out").mkdir()
+    (local / "out" / "keep.txt").write_text("k")
+    pre = reconcile(local, root, transport, backup)
+    (Path(root) / "out" / "new").mkdir()
+    (Path(root) / "out" / "new" / "result.txt").write_text("remote result")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (local / "out").rename(tmp_path / "moved-out")
+    (local / "out").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(TransportError):
+        postrun_pullback(
+            transport=transport, local_root=local, remote_root=root, excludes=[],
+            hash_below_bytes=1000, pre_remote_manifest=pre.remote_manifest,
+            pre_local_manifest=pre.local_manifest, backup_root=backup,
+            conflict_remote_root=tmp_path / "conflicts",
+        )
+    assert list(outside.iterdir()) == []
