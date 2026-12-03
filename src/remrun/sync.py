@@ -445,6 +445,12 @@ def run_sync_result(config: RemrunConfig, *, arg: str, device_name: str,
                         saved.parent.mkdir(parents=True, exist_ok=True)
                         transport.pull_file(remote_path, saved)
                     result.conflicts.append(item.path)
+            if pulls and not mapping.local_root.is_dir():
+                # Recreating a missing root would pull a whole tree into a directory
+                # that merely has the old path: refuse instead.
+                raise TransportError(
+                    f"local root {mapping.local_root} is missing; nothing was pulled"
+                )
             for batch in transfer_batches([p.path for p in pulls], remote_m):
                 destinations = {
                     rel: PullDestination(local_m.get(rel), conflict_root / rel,

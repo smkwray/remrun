@@ -150,7 +150,7 @@ Each run records `peak_rss_mb` and `avg_cpu_pct` for the command's whole process
 
 ## Folders outside a project (`sync`)
 
-`remrun sync` converges a folder outside any project tree with one device. Name trees in `[sync_roots]` in `config/devices.toml` and pass `<tree>/<subpath>`, or give any folder with `--remote <path>`. It assumes the remote side is usually the producer: remote-newer files win, local-newer files are pushed, and unclear conflicts are saved aside in the state folder without overwriting either side. It keeps no baseline, so it adds and updates files but never deletes.
+`remrun sync` converges a folder outside any project tree with one device. Name trees in `[sync_roots]` in `config/devices.toml` and pass `<tree>/<subpath>`, or give any folder with `--remote <path>`. It assumes the remote side is usually the producer: remote-newer files win, local-newer files are pushed, and unclear conflicts are saved aside in the state folder without overwriting either side. It keeps no baseline, so it adds and updates files but never deletes. The local folder must already exist: a pull never creates it.
 
 Options: `--pull`, `--push` or `--both` (default), `--exclude PATTERN`, `--dry-run`, `--json`. Large files stream individually over SSH. If a local edit arrives during a pull, sync keeps it and saves the incoming version in the conflict folder. An identical delivery is reported as skipped. Likewise, a batched push leaves a target file that changed after sync listed it and reports a conflict. A push reports `push_verified` only after a fresh remote listing shows every pushed file with the expected size and SHA-256; otherwise it exits `3`. Named trees use only the global excludes from `config/defaults.toml`.
 

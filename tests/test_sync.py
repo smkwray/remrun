@@ -637,3 +637,18 @@ def test_sync_batch_preserves_edits_during_download(tmp_path, monkeypatch):
     assert result.pulled == [] and result.skipped == ["delivered"] and result.conflicts == ["edited"]
     assert (local / "edited").read_text() == "local edit"
     assert (Path(result.backup_dir) / "remote" / "edited").read_text() == "incoming"
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_pull_never_creates_a_missing_local_root(tmp_path: Path, monkeypatch, batched):
+    # The local root is gone (unmounted, moved, a typo): pulling the remote tree must
+    # not recreate it at that path, through single-file pulls or a batched archive.
+    local, remote = tmp_path / "L", tmp_path / "R"
+    remote.mkdir()
+    (remote / "a.txt").write_text("A")
+    (remote / "sub").mkdir()
+    (remote / "sub" / "b.txt").write_text("B")
+    if batched:
+        monkeypatch.setattr("remrun.sync.make_transport", lambda d: _BatchingLocalTransport(remote))
+    assert _run(local, remote, direction="pull") != EXIT_OK
+    assert not local.exists()

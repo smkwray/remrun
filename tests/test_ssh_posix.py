@@ -656,6 +656,24 @@ def test_pull_files_extracts_tar_archive(monkeypatch, tmp_path: Path):
         assert (out / "sub" / "b.txt").stat().st_mode & 0o777 == 0o755
 
 
+def test_pull_files_never_creates_the_destination_root(monkeypatch, tmp_path: Path):
+    # The batched receiver installs through the same point as a single pull: a root
+    # that is gone stays gone, and nothing is written for any member.
+    t = SSHPosixTransport(device())
+    t._address = "h"
+    archive = tmp_path / "remote.tar"
+    with tarfile.open(archive, "w") as tf:
+        for name in ("a.txt", "b.txt"):
+            info = tarfile.TarInfo(name)
+            info.size = 1
+            tf.addfile(info, io.BytesIO(b"x"))
+    monkeypatch.setattr(t, "_run", Recorder(lambda a, i: cp(0, archive.read_bytes())))
+    out = tmp_path / "out"
+    with pytest.raises(TransportError, match="is missing"):
+        t.pull_files("/root/out", out, ["a.txt", "b.txt"])
+    assert not out.exists()
+
+
 def test_delete_and_mkdir(monkeypatch):
     t = SSHPosixTransport(device())
     t._address = "h"
