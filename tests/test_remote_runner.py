@@ -31,8 +31,8 @@ def _pipe(request: dict) -> dict:
 
 
 def run_runner(root: Path, exclude, hash_below):
-    result = _pipe({"op": "manifest", "root": str(root), "exclude": list(exclude),
-                  "hash_below_bytes": hash_below})
+    result = _pipe({"op": "manifest", "reply_version": 2, "root": str(root),
+                    "exclude": list(exclude), "hash_below_bytes": hash_below})
     assert result["version"] == 2
     return manifest_from_json(result)
 
@@ -86,6 +86,23 @@ def test_runner_serves_a_request_passed_the_way_older_controllers_pass_it(tmp_pa
         [sys.executable, "-", request], input=source, capture_output=True, check=True,
     )
     assert set(manifest_from_json(json.loads(proc.stdout))) == {"a.txt"}
+
+
+def test_manifest_reply_is_version_2_only_when_the_controller_asks_for_it(tmp_path: Path):
+    """A controller that predates version-2 manifests (file sync delivers a checkout file by
+    file, so it can meet this runner) gets the version-1 map it reads; a current
+    controller asks for version 2 and gets it."""
+    (tmp_path / "a.txt").write_text("a", encoding="utf-8")
+    request = {"op": "manifest", "root": str(tmp_path), "exclude": [], "hash_below_bytes": 1 << 20}
+
+    old = _pipe(request)
+    assert old["version"] == 1 and isinstance(old["files"], dict)
+    entry = old["files"]["a.txt"]
+    assert (entry["kind"], entry["size"]) == ("file", 1) and isinstance(entry["mtime_ns"], int)
+    assert entry["sha256"]
+
+    new = _pipe({**request, "reply_version": 2})
+    assert new["version"] == 2 and [r["path"] for r in new["files"]] == ["a.txt"]
 
 
 def test_a_transport_beside_an_older_runner_says_the_checkout_is_mid_update(monkeypatch):

@@ -4787,8 +4787,13 @@ def legacy_main(argv=()) -> int:
             int(request.get("hash_below_bytes", 0)), bool(request.get("always_hash", False)),
             request.get("include_paths", []), request.get("unhashed", []),
         )
-        records = [{"path": path, **entry} for path, entry in files.items()]
-        sys.stdout.write(json.dumps({"version": 2, "files": records}))
+        if request.get("reply_version") == 2:
+            records = [{"path": path, **entry} for path, entry in files.items()]
+            sys.stdout.write(json.dumps({"version": 2, "files": records}))
+        else:
+            # A controller that does not ask for version 2 predates it (file sync delivers
+            # a new checkout file by file): answer in the version-1 map it can read.
+            sys.stdout.write(json.dumps({"version": 1, "files": files}))
         return 0
     if operation == "hash_file":
         sys.stdout.write(json.dumps(observed_sha256(request["path"])))

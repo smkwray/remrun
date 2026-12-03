@@ -5707,6 +5707,7 @@ class SSHPosixTransport(_SSHCommon):
     ) -> Manifest:  # noqa: ANN001
         proc = self._runner({
             "op": "manifest",
+            "reply_version": 2,
             "root": remote_root,
             "exclude": list(exclude_patterns),
             "hash_below_bytes": int(hash_below_bytes),
@@ -6828,6 +6829,7 @@ class SSHPowerShellTransport(_SSHCommon):
     ) -> Manifest:  # noqa: ANN001
         proc = self._runner({
             "op": "manifest",
+            "reply_version": 2,
             "root": remote_root,
             "exclude": list(exclude_patterns),
             "hash_below_bytes": int(hash_below_bytes),
