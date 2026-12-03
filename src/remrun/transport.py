@@ -2524,8 +2524,12 @@ class BaseTransport:
                     f"pull refused: {rel} has neither a listed hash nor a listed identity"
                 )
         argv, env = self._program_process()
+        # The sender re-checks identity only for a member without a listed hash: a hash
+        # is verified on arrival and proves the content, whereas inode or ctime can move
+        # for identical bytes (a chmod, extended attributes, cloud-file hydration).
         prefix = _program_bytes(_TAR_CREATE_PROG) + _stdin_header({"root": remote_root, "paths": [
-            [rel, None if entry is None or entry.identity is None else list(entry.identity)]
+            [rel, None if entry is None or entry.sha256 is not None or entry.identity is None
+             else list(entry.identity)]
             for rel, entry in listed.items()
         ]})
         posix_modes = not self.device.is_windows and os.name == "posix"
@@ -4819,7 +4823,8 @@ if done != set(items):
 
 # Pull sender: archives exactly the requested regular files, refusing links, with each
 # file's exact mtime and full mode for the controller to check against its listing. A
-# file the request lists with an identity streams only while it still has it.
+# file the request lists with an identity (one listed without a hash) streams only
+# while it still has it.
 _TAR_CREATE_PROG = _TRANSFER_LIB + r"""
 req = header()
 with tarfile.open(fileobj=sys.stdout.buffer, mode='w|', format=tarfile.PAX_FORMAT) as tf:

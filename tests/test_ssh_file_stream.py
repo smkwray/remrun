@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -812,3 +813,39 @@ def test_powershell_directory_probe_asks_for_a_container(answer, present):
     assert "PSIsContainer" in scripts[-1]
     backend.remote_path_exists("C:\\\\work\\\\project")
     assert "PSIsContainer" not in scripts[-1]
+
+
+@pytest.mark.parametrize("change", ["chmod to the same mode", "same bytes renamed over"])
+def test_a_hashed_member_is_not_refused_for_an_unstable_identity(tmp_path, change):
+    """Inode and ctime can move for identical bytes. For a member listed with a hash,
+    the hash proves the content on arrival, so such a change is not a refusal; an
+    unhashed member is still held to its identity."""
+    from remrun.manifest import build_manifest
+    from remrun.transport import PullDestination
+
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    for name in ("hashed.txt", "unhashed.bin"):
+        (src / name).write_bytes(b"x" * (10 if name == "hashed.txt" else 4096))
+    listed = build_manifest(src, [], hash_below_bytes=100)
+    assert listed["hashed.txt"].sha256 and listed["unhashed.bin"].sha256 is None
+    for name in ("hashed.txt", "unhashed.bin"):
+        path = src / name
+        if change == "chmod to the same mode":
+            path.chmod(stat.S_IMODE(path.stat().st_mode))
+        else:
+            mtime = path.stat().st_mtime_ns
+            (src / "copy").write_bytes(path.read_bytes())
+            os.utime(src / "copy", ns=(mtime, mtime))
+            (src / "copy").replace(path)
+
+    def pull(name):
+        return _local_pipe_posix().pull_files(str(src), dst, [name], destinations={
+            name: PullDestination(None, incoming=listed[name]),
+        })
+
+    assert pull("hashed.txt") == {"hashed.txt": "pulled"}
+    assert (dst / "hashed.txt").read_bytes() == b"x" * 10
+    with pytest.raises(TransportError, match="changed after it was listed"):
+        pull("unhashed.bin")

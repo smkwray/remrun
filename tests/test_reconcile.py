@@ -1648,7 +1648,7 @@ def test_batched_member_that_disagrees_with_the_manifest_is_refused(tmp_path: Pa
         return result
 
     transport.manifest = then_rewrite
-    with pytest.raises(TransportError, match="part-0001.csv changed after it was listed"):
+    with pytest.raises(TransportError, match="part-0001.csv: the target's file changed after"):
         pullback(transport)
     assert not (local / "out" / "part-0001.csv").exists()
     assert not list((local / "out").glob(".remrun-tmp-*"))
