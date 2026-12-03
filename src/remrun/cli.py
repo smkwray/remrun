@@ -2799,7 +2799,9 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
                 "ended_at": utc_now_iso(),
             })
             completion_state = checkpoint.get("completion_state")
-            if not dispatch_begun:
+            if checkpoint.get("phase") == "bootstrap" and completion_state == "unknown":
+                reporter.event("completion_unknown", guidance=checkpoint["guidance"])
+            elif not dispatch_begun:
                 clear_unknown_completion_hazard(plan.project.project_id, run_id,
                                                 per_run=plan.transfer_mode != "safe")
                 _durable_record_path(rdir).unlink(missing_ok=True)
@@ -3383,20 +3385,44 @@ def _run_locked(
                 memory_reservation is not None
                 and getattr(transport, "memory_guard", None) is not None
             )
-            # A commit run's setup runs in its private tree. Fence it as a dispatched
-            # command is fenced, so the tree is kept until the setup is known to have
-            # ended (the helper's reply, or resolve-unknown); prune skips fenced trees.
-            setup_fence = None
-            if commit:
-                setup_fence = _publish_completion_fence(
+            # Only the setup helper needs this fence. Preparing or probing the helper
+            # cannot start setup, and a later user command has its own dispatch fence.
+            setup_checkpoint = {
+                "run_id": run_id, "project_id": plan.project.project_id,
+                "target": plan.target.name, "command": plan.command, "started_at": started_at,
+                "phase": "bootstrap", "completion_state": "not_started", "command_started": False,
+                "terminal": False, **verify_fields, "plan": plan.as_dict(),
+            }
+
+            def dispatch_setup(invoke: Callable[[], ExecResult]) -> ExecResult:
+                fence = _publish_completion_fence(
                     reporter=reporter, plan=plan, run_id=run_id,
                     summary_path=summary_path, started_at=started_at, verified=verified,
                 )
-                work.dispatched = True
+                guidance = _unknown_completion_guidance(fence, per_run=commit)
+                if work is not None:
+                    work.dispatched = True
+                    guidance = f"setup may still be running in {work.tree}, which is kept; " + guidance
+                setup_checkpoint.update(completion_state="unknown", guidance=guidance)
+                write_json(summary_path, setup_checkpoint)
+
+                result = invoke()
+                if not _command_end_proven(result.exit_code, True, result.memory_guard):
+                    raise TransportError("target result could not confirm bootstrap completion")
+                # A later interrupt before the user command starts can now discard its tree.
+                setup_checkpoint.update(completion_state="not_started")
+                del setup_checkpoint["guidance"]
+                write_json(summary_path, setup_checkpoint)
+                clear_unknown_completion_hazard(plan.project.project_id, run_id, per_run=commit)
+                if work is not None:
+                    work.dispatched = False
+                return result
+
             try:
                 bootstrap_result = execute_bootstrap(
                     transport, device=plan.target, project=plan.project,
                     plan=target_bootstrap, remote_root=remote_root, runenv=runenv,
+                    dispatch_setup=dispatch_setup,
                     memory_reservation=memory_reservation if used_existing_guard else None,
                 )
             except (
@@ -3406,31 +3432,17 @@ def _run_locked(
                 ValueError,
                 subprocess.TimeoutExpired,
             ) as exc:
-                bootstrap_result = None
                 detail = f"{type(exc).__name__}: {exc}"
                 reporter.event("bootstrap_failed", detail=detail)
-                unknown: dict[str, object] = {}
-                if setup_fence is not None:
-                    unknown["guidance"] = (
-                        f"setup may still be running in {work.tree}, which is kept; "
-                        + _unknown_completion_guidance(setup_fence, per_run=True)
-                    )
-                    reporter.event("completion_unknown", guidance=unknown["guidance"])
-                write_json(summary_path, {
-                    "run_id": run_id, "project_id": plan.project.project_id,
-                    "target": plan.target.name, "command": plan.command,
-                    "started_at": started_at, "ended_at": utc_now_iso(),
-                    "phase": "bootstrap", "completion_state": "unknown",
-                    "command_started": False, "terminal": True, "error": detail,
-                    "bootstrap": {"status": "unknown", "detail": detail},
-                    **unknown, **verify_fields, "plan": plan.as_dict(),
-                })
-                return EXIT_INFRA
-            if setup_fence is not None:  # the helper replied: setup has ended
-                clear_unknown_completion_hazard(
-                    plan.project.project_id, run_id, per_run=True
+                in_flight = setup_checkpoint["completion_state"] == "unknown"
+                if in_flight:
+                    reporter.event("completion_unknown", guidance=setup_checkpoint["guidance"])
+                setup_checkpoint.update(
+                    ended_at=utc_now_iso(), terminal=True, error=detail,
+                    bootstrap={"status": "unknown" if in_flight else "failed", "detail": detail},
                 )
-                work.dispatched = False
+                write_json(summary_path, setup_checkpoint)
+                return EXIT_INFRA
             # A transport consumes/releases a supplied lease when its bootstrap
             # helper returns.  Make the holder agree before any pre-dispatch
             # failure can be finalized by the outer cleanup.

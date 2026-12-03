@@ -22,7 +22,9 @@ import posixpath
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +32,7 @@ from .manifest import sha256_file
 from .models import Device, ProjectContext
 from .profile import profile_project_id
 from .runenv import RunEnv, _safe_venv_name, with_venv
-from .transport import TransportError
+from .transport import ExecResult, TransportError
 
 SCHEMA = "remrun.bootstrap"
 VERSION = 1
@@ -769,6 +771,7 @@ def execute_bootstrap(
     remote_root: str,
     runenv: RunEnv,
     memory_reservation=None,  # noqa: ANN001
+    dispatch_setup: Callable[[Callable[[], ExecResult]], ExecResult] | None = None,
 ) -> BootstrapResult | None:
     """Run target bootstrap under the target-local receipt/lock protocol.
 
@@ -830,7 +833,8 @@ def execute_bootstrap(
     if memory_reservation is not None:
         exec_kwargs["memory_reservation"] = memory_reservation
     execute = transport.exec_control if device.is_windows else transport.exec
-    result = execute(_helper_argv(target), cwd=remote_root, **exec_kwargs)
+    invoke = partial(execute, _helper_argv(target), cwd=remote_root, **exec_kwargs)
+    result = dispatch_setup(invoke) if dispatch_setup is not None else invoke()
     common = {
         "fingerprint": target.fingerprint, "environment": venv,
         "helper_stdout": result.stdout, "helper_stderr": result.stderr,

@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -20,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+import remrun.admission as admission
 import remrun.cli as cli
 from remrun.cli import EXIT_CONFLICT, EXIT_INFRA, EXIT_INTERNAL, EXIT_OK, main
 from remrun.models import Device
@@ -1515,44 +1517,110 @@ def test_a_ready_environment_tied_to_a_checkout_is_not_reused(commit_env):
     assert not (env["project"] / "out" / "x.txt").exists()
 
 
-def test_setup_with_a_lost_reply_keeps_its_tree_fenced(commit_env, monkeypatch):
-    """When the controller loses the setup helper's reply, setup may still be running
-    in the private tree: the tree is kept and fenced until resolve-unknown."""
+@pytest.mark.parametrize(("mode", "interrupt"), [
+    ("commit", "disconnect"), ("commit", "incomplete_guard"), ("bootstrap", "SIGINT"),
+    ("safe", "SIGTERM"), ("commit", "SIGINT"), ("commit", "SIGTERM"),
+    *([("commit", "SIGHUP")] if hasattr(signal, "SIGHUP") else []),
+])
+def test_bootstrap_interrupt_keeps_running_helpers_tree_and_grant(
+    commit_env, monkeypatch, tmp_path, mode, interrupt,
+):
     env = commit_env
-    slow = (
-        "import pathlib,sys,time; time.sleep(1.5); v=pathlib.Path(sys.argv[1]); "
-        "(v/'bin').mkdir(parents=True,exist_ok=True); "
-        "(v/'bin'/'python').symlink_to(sys.executable); "
-        "(v/'lock-seen').write_text(pathlib.Path('uv.lock').read_text())"
+    started, finish, seen = (tmp_path / name for name in ("started", "finish", "seen"))
+    wait_for_controller = (
+        "import sys,time; from pathlib import Path; "
+        "started,finish,seen=map(Path,sys.argv[1:]); started.touch(); end=time.monotonic()+60\n"
+        "while not finish.exists() and time.monotonic()<end: time.sleep(0.02)\n"
+        "assert finish.exists(); seen.write_text(Path('uv.lock').read_text())"
     )
-    _bootstrap_project(env, steps=[["{python}", "-c", slow, "{venv}"]])
+    _bootstrap_project(env, steps=[
+        ["{python}", "-c", wait_for_controller, str(started), str(finish), str(seen)],
+        ["{python}", "-c", _SETUP_STEP, "{venv}"],
+    ])
+    with env["defaults"].open("a", encoding="utf-8") as config:
+        config.write('[admission]\nsettle_seconds = 60\nwait_ttl_seconds = 300\n'
+                     'run_wait_seconds = 0\ncoordinator = ""\n')
+    monkeypatch.setattr(admission, "probe_device_facts", lambda device: admission.DeviceFacts(
+        device.name, time.time(), 8, 16384, 8, 16384,
+    ))
     helpers: list[subprocess.Popen] = []
     real_exec = LocalSimTransport.exec
 
-    def lost_reply(self, command, cwd, **kwargs):  # noqa: ANN001, ANN003
+    def interrupted(self, command, cwd, **kwargs):  # noqa: ANN001, ANN003
         if str(command[2]).endswith("remrun_bootstrap_v1.py"):
-            helpers.append(subprocess.Popen(
+            helper = subprocess.Popen(
                 command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, env={**os.environ, **(kwargs.get("env") or {})},
-            ))
-            raise TransportError("connection lost after the helper started")
+            )
+            helpers.append(helper)
+            deadline = time.monotonic() + 30
+            while not started.exists() and helper.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert started.exists()
+            if interrupt == "disconnect":
+                raise TransportError("connection lost after the helper started")
+            if interrupt == "incomplete_guard":
+                return ExecResult(125, "", "", memory_guard={"command_started": True,
+                                                            "cleanup_complete": False})
+            signal.raise_signal(getattr(signal, interrupt))
+            pytest.fail("the controller ignored the interrupt")
         return real_exec(self, command, cwd, **kwargs)
 
-    monkeypatch.setattr(LocalSimTransport, "exec", lost_reply)
-    status, run_id = _commit_run(env, "out/x.txt", "x")
-    (helper,) = helpers
-    stdout, _stderr = helper.communicate(timeout=60)
+    monkeypatch.setattr(LocalSimTransport, "exec", interrupted)
+    argv = ["bootstrap", "LOCAL_SIM"]
+    if mode != "bootstrap":
+        outputs = ["--output", "out/"] if mode == "commit" else []
+        argv = ["run", "LOCAL_SIM", "--transfer", mode, *outputs, "--cpu", "1",
+                "--", *_py(_write("out/x.txt", "ran"))]
+    try:
+        status, run_id = _launch(env["state"], argv)
+        assert status == (cli.EXIT_CANCELLED if interrupt.startswith("SIG") else EXIT_INFRA)
+        assert helpers[0].poll() is None
+        summary = _summary(env["state"], run_id)
+        assert (summary["phase"], summary["completion_state"]) == ("bootstrap", "unknown")
+        assert summary["terminal"] and summary["command_started"] is False
+        assert f"remrun resolve-unknown {run_id} --confirmed-ended" in summary["guidance"]
+        if mode == "safe":
+            assert cli.read_unknown_completion_hazard("proj1")["run_id"] == run_id
+        else:
+            assert run_id in _lease_fences(env)
+            (kept,) = _work_dirs(env)
+            assert _registry(env)[kept]["run_id"] == run_id
+            tree = env["target_state"] / "work" / kept / "tree"
+            assert (tree / "uv.lock").read_text() == "lock-v1"
+        if mode != "bootstrap":
+            client = admission.AdmissionClient.for_config(cli.load_config())
+            grant = summary["plan"]["admission"]["request_id"]
+            assert client.status(grant)["state"] == "granted"
+    finally:
+        finish.touch()
+        for helper in helpers:
+            stdout, _stderr = helper.communicate(timeout=60)
 
-    assert status == EXIT_INFRA
-    summary = _summary(env["state"], run_id)
-    assert summary["completion_state"] == "unknown"
-    (kept,) = _work_dirs(env)
-    assert (env["target_state"] / "work" / kept / "tree" / "uv.lock").is_file()
-    assert json.loads(stdout)["status"] == "bootstrapped"  # it outlived the controller
-    assert f"remrun resolve-unknown {run_id} --confirmed-ended" in summary["guidance"]
-    assert run_id in _lease_fences(env)
+    assert json.loads(stdout)["status"] == "bootstrapped"
+    assert seen.read_text() == "lock-v1"
+    assert not (env["project"] / "out" / "x.txt").exists()
     assert main(["resolve-unknown", run_id, "--confirmed-ended"]) == EXIT_OK
-    assert run_id not in _lease_fences(env)
+    assert run_id not in _lease_fences(env) and cli.read_unknown_completion_hazard("proj1") is None
+    if mode != "bootstrap":
+        assert client.status(grant)["state"] == "released"
+
+
+def test_interrupt_before_command_after_bootstrap_cleans_up(commit_env, monkeypatch):
+    log = _bootstrap_project(commit_env)
+    publish = cli._publish_completion_fence
+
+    def interrupt_after_setup(**kwargs):
+        fence = publish(**kwargs)
+        if log.exists():
+            raise KeyboardInterrupt
+        return fence
+
+    monkeypatch.setattr(cli, "_publish_completion_fence", interrupt_after_setup)
+    status, run_id = _commit_run(commit_env, "out/x.txt", "ran")
+    assert status == cli.EXIT_CANCELLED and len(_setups(log)) == 1
+    assert _summary(commit_env["state"], run_id)["completion_state"] == "cancelled"
+    assert not _lease_fences(commit_env) and not _work_dirs(commit_env)
 
 
 def test_lock_inputs_must_be_in_the_commit_ready_or_not(commit_env):
