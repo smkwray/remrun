@@ -5,6 +5,7 @@ import os
 import struct
 import sys
 
+PROTOCOL = 1
 NT = os.name == 'nt'
 
 

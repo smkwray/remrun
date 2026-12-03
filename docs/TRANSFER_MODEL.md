@@ -254,7 +254,10 @@ Listings record each file's device and inode beside its size and modification ti
 on POSIX its ctime, which no program can set back; a file above the hash threshold is
 identified by these, so a same-size replacement that keeps the modification time is
 still caught. Windows has no such change stamp: there a file is identified by its file
-index, size and modification time only.
+index, size and modification time only. When the listing carries a hash, remrun
+rechecks it on Windows immediately before replacing or deleting the destination.
+An in-place edit that preserves size and modification time can go undetected on
+Windows when the file was listed without a hash.
 
 Changes since launch are checked against each side's own listing. A POSIX permission
 change can trigger a comparison above the hash threshold because it changes ctime.
@@ -372,10 +375,11 @@ hash smaller or suspicious files
 hash conflicted same-path files before declaring conflict
 ```
 
-A baseline or durable launch manifest written before file identities were recorded
-may contain entries with neither a hash nor an identity. Remrun compares each such
+A version-1 baseline or durable launch manifest may contain entries with neither
+a hash nor an identity. Remrun compares each such
 entry to the same side by type, size and modification time. An edit that preserves
 those fields can go undetected until a fresh baseline records the file identity.
+Version-2 records require a hash or a file identity to verify a mirrored deletion.
 
 Store manifests outside the project tree. Previous manifests allow safe delete detection and smarter remote-newer classification.
 

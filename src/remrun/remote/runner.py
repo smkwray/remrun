@@ -574,6 +574,8 @@ def file_identity(info) -> dict:
     """Where a file version lives, beside its size and mtime: device and inode (the file
     index on Windows) and, on POSIX, ctime, which no writer can set back. Windows has
     no such stamp, so there a version is its file index, size and mtime."""
+    if not info.st_ino:
+        return {}
     return {"dev": info.st_dev, "ino": info.st_ino,
             "ctime_ns": None if os.name == "nt" else info.st_ctime_ns}
 
@@ -4785,7 +4787,8 @@ def legacy_main(argv=()) -> int:
             int(request.get("hash_below_bytes", 0)), bool(request.get("always_hash", False)),
             request.get("include_paths", []), request.get("unhashed", []),
         )
-        sys.stdout.write(json.dumps({"version": 1, "files": files}))
+        records = [{"path": path, **entry} for path, entry in files.items()]
+        sys.stdout.write(json.dumps({"version": 2, "files": records}))
         return 0
     if operation == "hash_file":
         sys.stdout.write(json.dumps(observed_sha256(request["path"])))

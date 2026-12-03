@@ -121,7 +121,7 @@ from .state import (
 )
 from .transport import (
     CommandCancelledError, CommandNotStartedError, DurablePrestartError, DurableStateError, ExecResult, TelemetryRequest,
-    TransportError, _guard_command_start_evidence, finalize_durable_result, make_transport,
+    GuardFinalizationError, TransportError, _guard_command_start_evidence, finalize_durable_result, make_transport,
 )
 
 KNOWN_COMMANDS = {
@@ -3407,16 +3407,23 @@ def _run_locked(
                 setup_checkpoint.update(completion_state="unknown", guidance=guidance)
                 write_json(summary_path, setup_checkpoint)
 
-                result = invoke()
+                def clear_setup_fence() -> None:
+                    setup_checkpoint.update(completion_state="not_started")
+                    del setup_checkpoint["guidance"]
+                    write_json(summary_path, setup_checkpoint)
+                    clear_unknown_completion_hazard(plan.project.project_id, run_id, per_run=commit)
+                    if work is not None:
+                        work.dispatched = False
+
+                try:
+                    result = invoke()
+                except GuardFinalizationError as exc:
+                    if exc.command_started is False:
+                        clear_setup_fence()
+                    raise
                 if not _command_end_proven(result.exit_code, True, result.memory_guard):
                     raise TransportError("target result could not confirm bootstrap completion")
-                # A later interrupt before the user command starts can now discard its tree.
-                setup_checkpoint.update(completion_state="not_started")
-                del setup_checkpoint["guidance"]
-                write_json(summary_path, setup_checkpoint)
-                clear_unknown_completion_hazard(plan.project.project_id, run_id, per_run=commit)
-                if work is not None:
-                    work.dispatched = False
+                clear_setup_fence()
                 return result
 
             try:

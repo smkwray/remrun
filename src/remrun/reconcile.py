@@ -1204,8 +1204,7 @@ def postrun_pullback(
         for rel in deleted:
             local_path = local_root / rel
             pre_local_entry = pre_local_manifest.get(rel)
-            if (pre_local_entry is not None and pre_local_entry.sha256 is None
-                    and pre_local_entry.identity is None):
+            if pre_local_entry is not None and pre_local_entry.legacy_metadata:
                 # Compare the old launch record using the evidence it actually held.
                 # Pin the current version for the subsequent backup and unlink.
                 current = cur_local.get(rel)
@@ -1242,7 +1241,7 @@ def postrun_pullback(
         # still belong to the next preflight.
         for baseline, fresh in ((next_local, result.local_manifest_after), (next_remote, post_remote)):
             for rel, saved in baseline.items():
-                if saved.identity is None and saved.sha256 is None:
+                if saved.legacy_metadata:
                     current = fresh.get(rel)
                     if current is not None and not _changed_since(saved, current):
                         baseline[rel] = current

@@ -3,6 +3,7 @@ import hashlib
 import os
 import stat
 
+PROTOCOL = 1
 NT = os.name == 'nt'
 BINARY = getattr(os, 'O_BINARY', 0)
 NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
@@ -108,6 +109,20 @@ def planned_state(d, leaf, info, plan, incoming=None, size=None):
     return 'conflict'
 
 
+def still_matches(d, leaf, info, plan):
+    """Recheck after authorization. Windows ctime cannot distinguish in-place edits."""
+    dst, dst_dir = at(d, leaf)
+    try:
+        now = os.stat(dst, dir_fd=dst_dir, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if ident(now) != ident(info) or now.st_ctime_ns != info.st_ctime_ns:
+        return False
+    if NT and plan[2]:
+        return planned_state(d, leaf, now, plan) == 'matched'
+    return True
+
+
 def planned_delete(root, rel, plan, *, backup=None, origin_absent=None, before_unlink=None):
     """With no plan, only prove absence. Otherwise unlink only the planned version."""
     rel = safe(rel)
@@ -140,8 +155,7 @@ def planned_delete(root, rel, plan, *, backup=None, origin_absent=None, before_u
         if before_unlink is not None:
             before_unlink()
         # Another writer can change the verified version during the origin probe.
-        now = os.stat(dst, dir_fd=dst_dir, follow_symlinks=False)
-        if ident(now) != ident(info) or now.st_ctime_ns != info.st_ctime_ns:
+        if not still_matches(d, leaf, info, plan):
             return 'conflict'
         os.unlink(dst, dir_fd=dst_dir)
         return 'deleted'

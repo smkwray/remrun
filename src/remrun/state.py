@@ -155,9 +155,10 @@ def conflict_dir(run_id: str, state_root: Path | None = None) -> Path:
 
 def manifest_to_json(manifest: Manifest) -> dict[str, Any]:
     return {
-        "version": 1,
-        "files": {
-            path: {
+        "version": 2,
+        "files": [
+            {
+                "path": path,
                 "kind": entry.kind,
                 "size": entry.size,
                 "mtime_ns": entry.mtime_ns,
@@ -166,7 +167,7 @@ def manifest_to_json(manifest: Manifest) -> dict[str, Any]:
                 **_identity_fields(entry.identity),
             }
             for path, entry in sorted(manifest.items())
-        },
+        ],
     }
 
 
@@ -178,7 +179,7 @@ def _identity_fields(identity: tuple[int, ...] | None) -> dict[str, int | None]:
 
 
 class ManifestFormatError(ValueError):
-    """A manifest record that is not a complete, typed version-1 manifest."""
+    """A manifest record that is not a complete, typed manifest."""
 
 
 def _whole(value: object) -> bool:
@@ -186,16 +187,26 @@ def _whole(value: object) -> bool:
 
 
 def manifest_from_json(data: object) -> Manifest:
-    """Parse a version-1 manifest record, as stored or as a target reports it.
+    """Parse a manifest record, as stored or as a target reports it.
 
     Anything short of a known version, a ``files`` map and fully typed entries raises
     ``ManifestFormatError``: an empty or partial manifest would read as files deleted.
     """
-    if (not isinstance(data, dict) or not _whole(data.get("version")) or data["version"] != 1
-            or not isinstance(data.get("files"), dict)):
-        raise ManifestFormatError("not a version-1 manifest with a files map")
+    if not isinstance(data, dict) or not _whole(data.get("version")):
+        raise ManifestFormatError("missing manifest version")
+    version, files = data["version"], data.get("files")
+    if version == 1 and isinstance(files, dict):
+        entries = files.items()
+    elif version == 2 and isinstance(files, list):
+        # Earlier readers assume files is a map and cannot mistake these records
+        # for legacy entries, even when this manifest is empty.
+        if not all(isinstance(raw, dict) for raw in files):
+            raise ManifestFormatError("manifest contains a non-record entry")
+        entries = ((raw.get("path"), raw) for raw in files)
+    else:
+        raise ManifestFormatError("unsupported manifest version or files format")
     out: Manifest = {}
-    for path, raw in data["files"].items():
+    for path, raw in entries:
         if not isinstance(raw, dict):
             raise ManifestFormatError(f"manifest entry {path!r} is not a record")
         size, mtime_ns, digest, mode = (
@@ -204,7 +215,7 @@ def manifest_from_json(data: object) -> Manifest:
         # Identity is optional, so manifests recorded before it still load.
         dev, ino, ctime_ns = raw.get("dev"), raw.get("ino"), raw.get("ctime_ns")
         if not (
-            isinstance(path, str) and path and raw.get("kind") == "file"
+            isinstance(path, str) and path and path not in out and raw.get("kind") == "file"
             and _whole(size) and size >= 0 and _whole(mtime_ns)
             and (digest is None or isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest))
             and (mode is None or _whole(mode) and 0 <= mode <= 0o7777)
@@ -213,10 +224,11 @@ def manifest_from_json(data: object) -> Manifest:
             and (ctime_ns is None or _whole(ctime_ns) and dev is not None)
         ):
             raise ManifestFormatError(f"manifest entry {path!r} is malformed")
-        identity = None if dev is None else (
+        identity = None if not ino else (
             dev, ino, size, mtime_ns, *(() if ctime_ns is None else (ctime_ns,))
         )
-        out[path] = FileEntry(path, "file", size, mtime_ns, digest, mode, identity)
+        out[path] = FileEntry(path, "file", size, mtime_ns, digest, mode, identity,
+                              legacy_metadata=version == 1 and dev is None and digest is None)
     return out
 
 
@@ -259,8 +271,11 @@ def read_baseline(
     if not (d / "baseline.json").exists():
         return None, None
     data = _read_record(d / "baseline.json")
-    if not isinstance(data, dict):
-        raise ManifestFormatError(f"baseline {d / 'baseline.json'} is not a record")
+    if (not isinstance(data, dict) or not _whole(data.get("version"))
+            or data["version"] not in (1, 2)
+            or any(not isinstance(data.get(side), dict) or data[side].get("version") != data["version"]
+                   for side in ("local", "remote"))):
+        raise ManifestFormatError(f"baseline {d / 'baseline.json'} has invalid manifest versions")
     return manifest_from_json(data.get("local")), manifest_from_json(data.get("remote"))
 
 
@@ -276,7 +291,7 @@ def write_baseline(
     (which the 'neither changed since baseline' branch would then wrongly bless)."""
     d = baseline_dir(target, project_id, state_root)
     write_json(d / "baseline.json", {
-        "version": 1,
+        "version": 2,
         "local": manifest_to_json(local_manifest),
         "remote": manifest_to_json(remote_manifest),
     })

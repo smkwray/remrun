@@ -28,6 +28,9 @@ class FileEntry:
     # replaces or delivers an unhashed file only while it still has this identity.
     identity: tuple[int, ...] | None = field(default=None, compare=False, repr=False)
 
+    # Only a version-1 record without identity or hash permits metadata-only comparison.
+    legacy_metadata: bool = field(default=False, compare=False, repr=False)
+
     def comparable_tuple(self) -> tuple[str, int, int, str | None]:
         return (self.kind, self.size, self.mtime_ns, self.sha256)
 
@@ -35,9 +38,11 @@ class FileEntry:
 Manifest = dict[str, FileEntry]
 
 
-def stat_identity(info: os.stat_result) -> tuple[int, ...]:
+def stat_identity(info: os.stat_result) -> tuple[int, ...] | None:
     """A file's device, inode, size and mtime, plus its ctime on POSIX, which a writer
     cannot set back: an edit that restores size and mtime still changes this."""
+    if not info.st_ino:
+        return None
     ctime = (info.st_ctime_ns,) if os.name == "posix" else ()
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, *ctime)
 

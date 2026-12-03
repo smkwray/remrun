@@ -12,7 +12,8 @@ from remrun.transfer_plan import (
 
 
 def e(path: str, mtime: int, size: int = 1, sha: str | None = None):
-    return FileEntry(path=path, kind="file", size=size, mtime_ns=mtime, sha256=sha)
+    return FileEntry(path=path, kind="file", size=size, mtime_ns=mtime, sha256=sha,
+                     identity=(1, 1, size, mtime, mtime))
 
 
 def only(plan):

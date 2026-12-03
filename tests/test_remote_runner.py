@@ -18,7 +18,7 @@ import pytest
 from remrun.config import global_excludes, load_config
 from remrun.manifest import build_manifest
 from remrun.remote import runner as remote_runner
-from remrun.state import manifest_to_json
+from remrun.state import manifest_from_json
 from remrun.transport import _runner_program
 
 def _pipe(request: dict) -> dict:
@@ -31,8 +31,10 @@ def _pipe(request: dict) -> dict:
 
 
 def run_runner(root: Path, exclude, hash_below):
-    return _pipe({"op": "manifest", "root": str(root), "exclude": list(exclude),
+    result = _pipe({"op": "manifest", "root": str(root), "exclude": list(exclude),
                   "hash_below_bytes": hash_below})
+    assert result["version"] == 2
+    return manifest_from_json(result)
 
 
 def test_runner_exclude_matcher_preserves_codex_project_policy():
@@ -61,15 +63,10 @@ def test_runner_manifest_matches_local_builder(tmp_path: Path):
 
     excludes = ["node_modules/**"]
     remote = run_runner(tmp_path, excludes, 1_000_000)
-    local = manifest_to_json(build_manifest(tmp_path, excludes, hash_below_bytes=1_000_000))
-
-    assert remote["files"].keys() == local["files"].keys()
-    assert set(remote["files"]) == {"a.txt", "sub/b.bin"}
-    # Same content -> same size and sha256 on both sides.
-    for path, entry in remote["files"].items():
-        assert entry["size"] == local["files"][path]["size"]
-        assert entry["sha256"] == local["files"][path]["sha256"]
-        assert entry["sha256"] is not None
+    local = build_manifest(tmp_path, excludes, hash_below_bytes=1_000_000)
+    assert remote == local
+    assert set(remote) == {"a.txt", "sub/b.bin"}
+    assert all(entry.sha256 is not None for entry in remote.values())
 
 
 def test_runner_probe():
@@ -88,7 +85,7 @@ def test_runner_serves_a_request_passed_the_way_older_controllers_pass_it(tmp_pa
     proc = subprocess.run(
         [sys.executable, "-", request], input=source, capture_output=True, check=True,
     )
-    assert set(json.loads(proc.stdout)["files"]) == {"a.txt"}
+    assert set(manifest_from_json(json.loads(proc.stdout))) == {"a.txt"}
 
 
 def test_a_transport_beside_an_older_runner_says_the_checkout_is_mid_update(monkeypatch):
@@ -101,7 +98,7 @@ def test_a_transport_beside_an_older_runner_says_the_checkout_is_mid_update(monk
 
 def test_runner_missing_root_is_empty(tmp_path: Path):
     out = run_runner(tmp_path / "does-not-exist", [], 0)
-    assert out["files"] == {}
+    assert out == {}
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX directory-symlink coverage; Windows uses junction test")
@@ -116,7 +113,7 @@ def test_runner_manifest_prunes_directory_symlinks(tmp_path: Path):
 
     out = run_runner(root, [], 1024)
 
-    assert "linked/outside.txt" not in out["files"]
+    assert "linked/outside.txt" not in out
 
 
 def test_runner_manifest_prunes_directory_reported_as_junction(tmp_path: Path, monkeypatch):
@@ -155,7 +152,7 @@ def test_local_and_runner_manifests_prune_windows_junctions(tmp_path: Path):
     remote = run_runner(root, [], 1024)
 
     assert "junction/outside.txt" not in local
-    assert "junction/outside.txt" not in remote["files"]
+    assert "junction/outside.txt" not in remote
 
 
 @pytest.mark.parametrize("missing", ["_stage_owner.py", "remote/transfer_paths.py"])
@@ -192,3 +189,37 @@ for operation in (exercise_controller, lambda: transport.push_files(Path.cwd(), 
         raise AssertionError('missing helper accepted')
 """
     subprocess.run([sys.executable, "-c", probe, missing], cwd=tmp_path, env=env, check=True)
+
+
+@pytest.mark.parametrize("helper", ["_stage_owner.py", "remote/transfer_paths.py"])
+@pytest.mark.parametrize("change", ["old", "after-load"])
+def test_transfer_uses_one_compatible_helper_snapshot(tmp_path, helper, change):
+    import shutil
+
+    package = tmp_path / "remrun"
+    shutil.copytree(Path(remote_runner.__file__).parents[1], package)
+    probe = """
+from pathlib import Path
+import sys
+from remrun import transport
+
+path = Path('remrun') / sys.argv[1]
+name = sys.argv[1][:-3].replace('/', '.')
+if sys.argv[2] == 'old':
+    with path.open('a') as f:
+        f.write('\\nPROTOCOL = 0\\n')
+    for load in (lambda: transport._checkout_helper(name), lambda: transport._transfer_program('')):
+        try:
+            load()
+        except transport.TransportError as exc:
+            assert 'mid-update' in str(exc)
+        else:
+            raise AssertionError('incompatible helper accepted')
+else:
+    transport._checkout_helper(name)
+    with path.open('a') as f:
+        f.write('\\nraise RuntimeError("changed on disk")\\n')
+    exec(transport._transfer_program(''), {})
+"""
+    subprocess.run([sys.executable, "-c", probe, helper, change], cwd=tmp_path, check=True,
+                   env={**os.environ, "PYTHONPATH": str(tmp_path)})

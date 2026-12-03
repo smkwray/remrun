@@ -684,8 +684,9 @@ def test_sync_delete_rechecks_planned_state(tmp_path, monkeypatch, destination):
 @pytest.mark.parametrize("destination", ["remote", "local"])
 def test_recreated_origin_during_delete_validation(tmp_path, monkeypatch, entry_point, destination):
     from remrun.reconcile import preflight_reconcile
-    from remrun.remote import transfer_paths
-    from remrun.transport import LocalSimTransport
+    from remrun.transport import LocalSimTransport, _checkout_helper
+
+    transfer_paths = _checkout_helper("remote.transfer_paths")
 
     local, remote = tmp_path / "local", tmp_path / "remote"
     for root in (local, remote):

@@ -32,7 +32,7 @@ from .manifest import sha256_file
 from .models import Device, ProjectContext
 from .profile import profile_project_id
 from .runenv import RunEnv, _safe_venv_name, with_venv
-from .transport import ExecResult, TransportError
+from .transport import ExecResult, TransportError, _guard_command_start_evidence
 
 SCHEMA = "remrun.bootstrap"
 VERSION = 1
@@ -838,6 +838,8 @@ def execute_bootstrap(
     def invoke() -> ExecResult:
         result = execute([*_helper_argv(target), "--exit-marker", marker],
                          cwd=remote_root, **exec_kwargs)
+        if result.memory_guard and _guard_command_start_evidence(result.memory_guard) is False:
+            return result
         receipt = f"{marker}{result.exit_code};"
         if result.exit_code not in (0, 1) or receipt not in result.stderr:
             raise TransportError("target result could not confirm bootstrap completion")
@@ -848,6 +850,9 @@ def execute_bootstrap(
         "fingerprint": target.fingerprint, "environment": venv,
         "helper_stdout": result.stdout, "helper_stderr": result.stderr,
     }
+    if result.memory_guard and _guard_command_start_evidence(result.memory_guard) is False:
+        detail = result.memory_guard.get("reason") or "target memory guard refused setup before launch"
+        return BootstrapResult(status="refused", detail=str(detail), **common)
     try:
         data = json.loads(result.stdout)
     except (TypeError, json.JSONDecodeError) as exc:

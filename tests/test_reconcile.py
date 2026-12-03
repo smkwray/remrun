@@ -2304,6 +2304,7 @@ def test_legacy_unhashed_baseline_preserves_delete_and_pullback(tmp_path, phase)
             (folder / name).write_bytes(b"before")
     def legacy(folder):
         raw = state_module.manifest_to_json(build_manifest(folder, [], hash_below_bytes=1))
+        raw = {"version": 1, "files": {entry.pop("path"): entry for entry in raw["files"]}}
         for entry in raw["files"].values():
             assert entry["sha256"] is None
             for key in ("dev", "ino", "ctime_ns"):
@@ -2328,3 +2329,85 @@ def test_legacy_unhashed_baseline_preserves_delete_and_pullback(tmp_path, phase)
         assert result.conflicts == []
         assert result.local_manifest["unchanged"].identity is not None
     assert not (local / "deleted").exists() and not (remote / "deleted").exists()
+
+
+@pytest.mark.parametrize("phase", ["preflight-local", "preflight-remote", "pullback"])
+def test_identityless_new_manifest_preserves_same_size_edit(tmp_path, phase):
+    local, root, transport, backup = setup(tmp_path)
+    remote = Path(root)
+    remote.mkdir(parents=True, exist_ok=True)
+    for folder in (local, remote):
+        (folder / "report").write_bytes(b"before")
+
+    def stripped(folder):
+        raw = state_module.manifest_to_json(build_manifest(folder, [], hash_below_bytes=1))
+        assert raw["version"] == 2
+        for entry in raw["files"]:
+            for key in ("dev", "ino", "ctime_ns"):
+                entry.pop(key)
+        return state_module.manifest_from_json(raw)
+
+    left, right = stripped(local), stripped(remote)
+    origin, dest = (local, remote) if phase == "preflight-remote" else (remote, local)
+    (origin / "report").unlink()
+    _replace_keeping_size_and_mtime(dest / "report", b"edited", "in place")
+    opts = dict(transport=transport, local_root=local, remote_root=root, excludes=[],
+                hash_below_bytes=1, backup_root=backup, conflict_remote_root=backup.parent / "remote")
+    if phase == "pullback":
+        result = postrun_pullback(**opts, pre_local_manifest=left, pre_remote_manifest=right)
+        assert result.conflicts == ["report"] and result.next_baseline is None
+    else:
+        result = preflight_reconcile(**opts, prev_local=left, prev_remote=right)
+        assert [item.path for item in result.conflicts] == ["report"]
+    assert (dest / "report").read_bytes() == b"edited"
+
+
+def test_hashed_windows_delete_rechecks_after_origin_authorization(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from remrun.transport import _checkout_helper
+
+    local, remote, transport, _ = setup(tmp_path)
+    Path(remote).mkdir()
+    target = local / "report"
+    target.write_bytes(b"before")
+    planned = build_manifest(local, [], hash_below_bytes=100)[target.name]
+    paths = _checkout_helper("remote.transfer_paths")
+    monkeypatch.setattr(paths, "NT", True)
+
+    # Match Windows' creation-time semantics even on a POSIX test host.
+    class WindowsOS:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def stat(self, *args, **kwargs):
+            info = os.stat(*args, **kwargs)
+            return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino,
+                                   st_size=info.st_size, st_mtime_ns=info.st_mtime_ns,
+                                   st_ctime_ns=0)
+
+    monkeypatch.setattr(paths, "os", WindowsOS())
+    result = transport.mirror_delete(
+        local, remote, target.name, expected=planned, delete_local=True,
+        before_unlink=lambda: _replace_keeping_size_and_mtime(target, b"edited", "in place"),
+    )
+    assert result == "conflict" and target.read_bytes() == b"edited"
+
+
+def test_hashed_pull_rechecks_after_checkout_authorization(tmp_path):
+    from remrun.transport import PullDestination
+
+    local, remote, transport, backup = setup(tmp_path)
+    Path(remote).mkdir()
+    target = local / "report"
+    target.write_bytes(b"before")
+    (Path(remote) / target.name).write_bytes(b"remote")
+    listed = build_manifest(Path(remote), [], hash_below_bytes=100)[target.name]
+    destination = PullDestination(
+        expected=build_manifest(local, [], hash_below_bytes=100)[target.name],
+        incoming=listed, conflict_copy=backup / target.name,
+        before_install=lambda: _replace_keeping_size_and_mtime(target, b"edited", "in place"),
+    )
+    outcomes = transport.pull_files(remote, local, [target.name], destinations={target.name: destination})
+    assert outcomes == {target.name: "conflict"} and target.read_bytes() == b"edited"
+    assert destination.conflict_copy.read_bytes() == b"remote"

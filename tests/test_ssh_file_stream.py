@@ -924,3 +924,32 @@ def test_add_retry_rechecks_destination_parent(tmp_path, monkeypatch):
             rel: PullDestination(None, incoming=listed[rel]),
         })
     assert moved.is_dir() and not (moved / "new.txt").exists()
+
+
+def test_hashed_push_rechecks_before_replacement(tmp_path, monkeypatch):
+    import remrun.transport as transport
+    from remrun.manifest import build_manifest
+
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+    (local / "report").write_bytes(b"incoming")
+    target = remote / "report"
+    target.write_bytes(b"before")
+    expected = build_manifest(remote, [], hash_below_bytes=100)
+    # Inject the concurrent write immediately after the receiver's first content check.
+    edit = """
+original_state = planned_state
+def planned_state(*args):
+    result = original_state(*args)
+    if result == 'matched':
+        path = os.path.join(root, 'report')
+        mtime = os.stat(path).st_mtime_ns
+        with open(path, 'wb') as changed:
+            changed.write(b'edited')
+        os.utime(path, ns=(mtime, mtime))
+    return result
+"""
+    monkeypatch.setattr(transport, "_TAR_EXTRACT_PROG", edit + transport._TAR_EXTRACT_PROG)
+    outcomes = _local_pipe_posix().push_files(local, str(remote), ["report"], expected=expected)
+    assert outcomes == {"report": "conflict"} and target.read_bytes() == b"edited"

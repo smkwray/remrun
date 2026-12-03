@@ -381,7 +381,7 @@ def _project_excludes(env: dict, *patterns: str) -> None:
 
 def _post_manifest(env: dict, run_id: str) -> dict[str, dict]:
     path = env["state"] / "runs" / run_id / "post_remote_manifest.json"
-    return json.loads(path.read_text(encoding="utf-8"))["files"]
+    return {entry["path"]: entry for entry in json.loads(path.read_text(encoding="utf-8"))["files"]}
 
 
 def test_scratch_under_project_excludes_is_discarded(commit_env):
@@ -2768,12 +2768,10 @@ def test_windows_seeding_uses_native_paths_and_long_path_git(commit_env, monkeyp
     # The real PowerShell construction of that clone: literal tokens, native cwd.
     t = SSHPowerShellTransport(_ps_device())
     t._address = "winbox"
-    from test_ssh_powershell import Recorder, cp
-
-    run = Recorder(lambda _argv, _input: cp(0))
+    calls, run = _recorder(b"")
     monkeypatch.setattr(t, "_run", run)
     t.exec(clone, cwd=clone_cwd)
-    encoded = run.commands[-1].split("-EncodedCommand ", 1)[1].split(";", 1)[0].strip()
+    encoded = calls[-1]["argv"][-1].split("-EncodedCommand ", 1)[1].split(";", 1)[0].strip()
     script = base64.b64decode(encoded).decode("utf-16-le")
     assert f"Set-Location -LiteralPath '{work.path}'" in script
     assert "'clone' '--no-checkout' '-q' '--config' 'core.longpaths=true'" in script
@@ -2903,3 +2901,29 @@ def test_restored_checkout_receives_retained_durable_commit_outputs(commit_env, 
     assert (project / "out" / "result.txt").read_text() == "result"
     assert _lease_fences(env) == {}
     assert _summary(env["state"], run_id)["durable_cleanup_complete"] is True
+
+
+@pytest.mark.parametrize("finalization_error", [False, True])
+def test_bootstrap_memory_refusal_clears_fence_and_tree(commit_env, monkeypatch, finalization_error):
+    from remrun.transport import GuardFinalizationError
+
+    log = _bootstrap_project(commit_env)
+    execute = LocalSimTransport.exec
+
+    def refuse_setup(self, command, cwd, **kwargs):
+        if "--exit-marker" in command:
+            guard = {"status": "refused", "command_started": False, "reason": "insufficient memory"}
+            if finalization_error:
+                raise GuardFinalizationError("insufficient memory; guard helper exit mismatch",
+                                             command_started=False, memory_guard=guard)
+            return ExecResult(125, "", "", memory_guard=guard)
+        return execute(self, command, cwd, **kwargs)
+
+    monkeypatch.setattr(LocalSimTransport, "exec", refuse_setup)
+    status, run_id = _commit_run(commit_env, "out/x.txt", "ran")
+    summary = _summary(commit_env["state"], run_id)
+    assert status == EXIT_INFRA
+    assert (summary["phase"], summary["completion_state"]) == ("bootstrap", "not_started")
+    assert "insufficient memory" in summary["error"]
+    assert not _lease_fences(commit_env) and not _work_dirs(commit_env)
+    assert not log.exists() and not (commit_env["project"] / "out/x.txt").exists()
