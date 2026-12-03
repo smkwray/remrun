@@ -179,7 +179,7 @@ def _input_cache_result(proc: subprocess.CompletedProcess) -> dict[str, Any]:
 
     if not (
         status in {"missing", "corrupt"}
-        or status == "refused" and isinstance(data.get("reason"), str)
+        or status in {"refused", "busy"} and isinstance(data.get("reason"), str)
         or status == "materialized" and isinstance(data.get("sha256"), str)
         and isinstance(data.get("bytes"), int)
         or status in {"pruned", "measured"} and all(map(entries, ("removed", "kept", "failed")))

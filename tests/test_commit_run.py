@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -2092,6 +2093,84 @@ def test_a_prune_never_follows_a_cache_swapped_for_a_link(tmp_path, monkeypatch,
     else:
         assert [item["sha256"] for item in answer["removed"]] == [entry.name]
         assert not moved.exists()
+
+
+def _hold_lock(path: Path, seconds: float) -> subprocess.Popen:
+    """Another process holding ``path``'s lock for ``seconds``, as a stuck run would."""
+    holder = subprocess.Popen(
+        [sys.executable, "-c",
+         "import fcntl,os,sys,time\n"
+         "fd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT,0o600)\n"
+         "fcntl.flock(fd,fcntl.LOCK_EX)\n"
+         "print('held',flush=True)\n"
+         "time.sleep(float(sys.argv[2]))\n", str(path), str(seconds)],
+        stdout=subprocess.PIPE, text=True,
+    )
+    assert holder.stdout.readline().strip() == "held"
+    return holder
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the holder takes a POSIX flock")
+def test_a_run_never_waits_on_a_stuck_holder_of_its_cached_input(
+    commit_env, monkeypatch, capsys
+):
+    """A process that holds a cached input's lock and never lets go (a stuck target
+    process) must not block every later run of that input. Past the bound, here cut to
+    one second in the runner program the target receives, the run leaves the cache alone,
+    sends its own copy straight into its tree, and reports the bypass."""
+    import remrun.transport as transport_module
+
+    env = commit_env
+    entry, digest = _seed_file(env)
+    sent = _uploads(monkeypatch)
+    assert main(_seed_run(_HASH_SEED)) == EXIT_OK
+    shortened = re.sub(rb"\n_INPUT_LOCK_WAIT_SECONDS = [0-9]+\n",
+                       b"\n_INPUT_LOCK_WAIT_SECONDS = 1\n", transport_module._runner_source())
+    monkeypatch.setattr(transport_module, "_RUNNER_SOURCE", shortened.decode("utf-8"))
+    holder = _hold_lock(entry.parent / ".locks" / digest, 20)
+    try:
+        capsys.readouterr()
+        started = time.monotonic()
+        assert main(_seed_run(_HASH_SEED)) == EXIT_OK
+        assert time.monotonic() - started < 15  # long before the holder lets go
+        assert holder.poll() is None
+    finally:
+        holder.kill()
+        holder.wait()
+    assert (env["project"] / "out" / "seed.sha").read_text() == digest
+    (bypassed,) = [e for e in _events(capsys) if e["event"] == "input_cache_bypassed"]
+    assert bypassed["sha256"] == digest and "1 s" in bypassed["reason"]
+    assert sent == [len(_SEED)] * 2
+    assert hashlib.sha256(entry.read_bytes()).hexdigest() == digest  # the cache untouched
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the holder takes a POSIX flock")
+def test_a_sent_upload_is_copied_into_the_tree_when_the_cache_stays_busy(
+    tmp_path, monkeypatch
+):
+    """The lock can stay held after the run has already sent its input; then the runner
+    copies that upload into the tree itself, checked as it is read, and publishes
+    nothing. Asked before sending, it answers busy so the controller sends the input."""
+    from remrun.remote import runner
+
+    monkeypatch.setattr(runner, "_INPUT_LOCK_WAIT_SECONDS", 0.3, raising=False)
+    root = tmp_path / "st"
+    _mark_runs(runner, root, "0123456789")
+    locks = root / "work" / "inputs" / ".locks"
+    locks.mkdir(parents=True)
+    holder = _hold_lock(locks / hashlib.sha256(_SEED).hexdigest(), 5)
+    try:
+        busy = _use(runner, root, "0123456789", "o0")
+        (root / "work" / "0123456789" / runner.INPUT_STAGED).write_bytes(_SEED)
+        placed = _use(runner, root, "0123456789", "o0", staged=True)
+        assert holder.poll() is None
+    finally:
+        holder.kill()
+        holder.wait()
+    assert busy["status"] == "busy" and "0.3 s" in busy["reason"]
+    assert placed["status"] == "materialized" and "0.3 s" in placed["bypassed"]
+    assert (root / "work" / "0123456789" / "tree" / "data" / "seed.tar").read_bytes() == _SEED
+    assert _cache_entries(root) == []
 
 # --- leases ------------------------------------------------------------------------------
 

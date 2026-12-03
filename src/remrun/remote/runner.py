@@ -4282,6 +4282,9 @@ _INPUT_LOCKS = ".locks"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 # Windows refuses to replace or delete a file another process holds open.
 _REPLACE_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4, 0.8)
+# Copying even a multi-gigabyte input holds a lock for seconds; a holder this long is
+# stuck, so a waiting run stops waiting and places its own copy without the cache.
+_INPUT_LOCK_WAIT_SECONDS = 180
 
 
 def _at(directory, name):
@@ -4370,34 +4373,32 @@ def _lock_dir(cache):
     return path
 
 
-def _try_lock(fd: int, wait: bool) -> bool:
-    """Lock the open lock file ``fd`` exclusively, waiting while ``wait``; ``False`` when
-    another process holds it and ``wait`` is false."""
+def _try_lock(fd: int) -> bool:
+    """Lock the open lock file ``fd`` exclusively, without waiting; ``False`` when another
+    process holds it."""
     if os.name == "nt":
         import msvcrt
-        while True:
-            os.lseek(fd, 0, os.SEEK_SET)
-            try:
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                return True
-            except OSError as exc:
-                if exc.errno not in {errno.EACCES, getattr(errno, "EDEADLOCK", errno.EDEADLK)}:
-                    raise
-                if not wait:
-                    return False
-                time.sleep(0.05)
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            if exc.errno not in {errno.EACCES, getattr(errno, "EDEADLOCK", errno.EDEADLK)}:
+                raise
+            return False
+        return True
     import fcntl
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return False
     return True
 
 
-def _digest_lock(locks, digest: str, *, wait: bool = True):
+def _digest_lock(locks, digest: str, *, wait: float):
     """Hold ``digest``'s lock: the open lock file, for ``_release``; ``None`` when another
-    process holds it and ``wait`` is false. A lock file a prune removed after it was
-    opened is never trusted: the lock is taken again on the one now at that name."""
+    process still holds it after ``wait`` seconds. A lock file a prune removed after it
+    was opened is never trusted: the lock is taken again on the one now at that name."""
+    deadline = time.monotonic() + wait
     raced = 0
     while True:
         try:
@@ -4413,9 +4414,11 @@ def _digest_lock(locks, digest: str, *, wait: bool = True):
             time.sleep(0.01)
             continue
         try:
-            if not _try_lock(fd, wait):
-                os.close(fd)
-                return None
+            while not _try_lock(fd):
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    return None
+                time.sleep(0.05)
             path, dir_fd = _at(locks, digest)
             try:
                 current = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
@@ -4471,11 +4474,15 @@ def _evict(root: str, cache, digest: str, expect=None):
     return None
 
 
-def _publish(root: str, run, cache, digest: str):
+def _publish(root: str, run, cache, digest: str, size: int):
     """Move the run's verified upload over the entry ``digest`` (its lock held), whatever
-    is there: the same bytes, a corrupt file or a link. ``None``, or why the entry could
-    not be replaced; then the upload stays in the run's directory."""
+    is there: the same bytes, a corrupt file or a link; an upload that is not a regular
+    file of ``size`` bytes is refused. ``None``, or why the entry could not be replaced;
+    then the upload stays in the run's directory."""
     staged, staged_fd = _at(run, INPUT_STAGED)
+    info = os.stat(staged, dir_fd=staged_fd, follow_symlinks=False)
+    if _linked(info) or not stat.S_ISREG(info.st_mode) or info.st_size != size:
+        raise _Refused(f"{INPUT_STAGED} is not a regular file of the sent size")
     entry, entry_fd = _at(cache, digest)
     for delay in (*_REPLACE_RETRY_DELAYS, None):
         try:
@@ -4490,13 +4497,22 @@ def _publish(root: str, run, cache, digest: str):
             time.sleep(delay)
 
 
+def _copy_staged(run, dest: str, size: int, digest: str) -> None:
+    """Copy the run's own upload into its tree, checked as it is read."""
+    with os.fdopen(_open_plain(run, INPUT_STAGED, os.O_RDONLY), "rb") as source:
+        if not _copy_hashed(source, dest, size, digest):
+            raise _Refused(f"{INPUT_STAGED} changed after it was sent")
+
+
 def _use_input(request: dict) -> dict:
     """Copy cache entry ``sha256`` into the run's tree at ``path``: ``materialized``, or
     ``missing`` or ``corrupt`` (then removed) when the controller must send it. With
     ``staged``, the run's just-sent ``input.upload`` replaces the entry first; when the
     entry cannot be replaced, the run copies its upload instead. Either answer carries
-    ``stuck`` when a bad entry stays. The run's directory must carry the request's owner
-    marker."""
+    ``stuck`` when a bad entry stays. When another process holds the entry's lock past
+    ``_INPUT_LOCK_WAIT_SECONDS``, the cache is left alone: ``busy`` asks the controller
+    to send the input into the tree, and with ``staged`` the run copies its upload
+    (``bypassed``). The run's directory must carry the request's owner marker."""
     root, work_id, owner = request["state_root"], request["work_id"], request.get("owner")
     digest, size, rel = request["sha256"], request["bytes"], request["path"]
     if not isinstance(work_id, str) or not _WORK_TREE_ID.fullmatch(work_id) \
@@ -4530,23 +4546,24 @@ def _use_input(request: dict) -> dict:
         cache = opened[1]
         locks = _lock_dir(cache)
         handles.append(locks)
-        lock = _digest_lock(locks, digest)
+        done = {"status": "materialized", "bytes": size, "sha256": "sha256:" + digest}
+        lock = _digest_lock(locks, digest, wait=_INPUT_LOCK_WAIT_SECONDS)
+        if lock is None:
+            busy = (f"another process has held this input's cache lock for over "
+                    f"{_INPUT_LOCK_WAIT_SECONDS} s")
+            if not request.get("staged"):
+                return {"status": "busy", "reason": busy}
+            _copy_staged(run, dest, size, digest)
+            return {**done, "bypassed": busy}
         # Named in the run's directory under the lock, so a prune that judges the entry
         # after this keeps it.
         with os.fdopen(_open_plain(run, _INPUT_REFS, os.O_WRONLY | os.O_CREAT | os.O_APPEND),
                        "a", encoding="ascii") as refs:
             refs.write(digest + "\n")
-        done = {"status": "materialized", "bytes": size, "sha256": "sha256:" + digest}
         if request.get("staged"):
-            staged, staged_fd = _at(run, INPUT_STAGED)
-            info = os.stat(staged, dir_fd=staged_fd, follow_symlinks=False)
-            if _linked(info) or not stat.S_ISREG(info.st_mode) or info.st_size != size:
-                raise _Refused(f"{INPUT_STAGED} is not a regular file of the sent size")
-            stuck = _publish(root, run, cache, digest)
+            stuck = _publish(root, run, cache, digest, size)
             if stuck is not None:
-                with os.fdopen(_open_plain(run, INPUT_STAGED, os.O_RDONLY), "rb") as source:
-                    if not _copy_hashed(source, dest, size, digest):
-                        raise _Refused(f"{INPUT_STAGED} changed after it was sent")
+                _copy_staged(run, dest, size, digest)
                 return {**done, "stuck": stuck}
         try:
             source = os.fdopen(_open_plain(cache, digest, os.O_RDONLY), "rb")
@@ -4667,7 +4684,7 @@ def _prune_inputs(request: dict) -> dict:
             reason = due(name, info, referenced)
             if reason is None and action == "prune":
                 try:
-                    lock = _digest_lock(locks, name, wait=False)
+                    lock = _digest_lock(locks, name, wait=0)
                 except _Refused as exc:
                     answer["failed"].append({**item, "reason": str(exc)})
                     continue

@@ -1089,34 +1089,46 @@ def _place_input(
     checks the bytes as it copies them. Only when the cache lacks them, or held a
     corrupt copy (then removed), are they sent, into the run's directory first and from
     there into the cache; ``before_send`` runs first. A bad cached copy the target could
-    not replace is reported (``input_cache_stuck``); the run then uses its upload."""
+    not replace is reported (``input_cache_stuck``); the run then uses its upload. When
+    another process holds the cached copy's lock too long, the run leaves the cache
+    alone and places its own copy (``input_cache_bypassed``): never waiting forever,
+    never failing because the cache is busy."""
     request = {
         "action": "use", "state_root": _state_root(transport), "work_id": work.work_id,
         "owner": work.owner, "sha256": item["sha256"], "bytes": int(item["bytes"]),
         "path": item["path"],
     }
 
-    def stuck(answer: dict[str, Any]) -> dict[str, Any]:
+    def noted(answer: dict[str, Any]) -> dict[str, Any]:
         if answer.get("stuck"):
             report("input_cache_stuck", path=item["path"], sha256=item["sha256"],
                    reason=answer["stuck"])
+        if answer.get("bypassed") or answer["status"] == "busy":
+            report("input_cache_bypassed", path=item["path"], sha256=item["sha256"],
+                   reason=answer.get("bypassed") or answer["reason"])
         return answer
 
-    answer = stuck(transport.input_cache(request))
+    def send(remote_path: str) -> None:
+        local = local_root.joinpath(*item["path"].split("/"))
+        with local.open("rb") as handle:
+            receipt = transport.materialize_input(
+                handle, remote_path,
+                expected_bytes=int(item["bytes"]), expected_sha256=item["sha256"],
+            )
+        if receipt.get("sha256") != "sha256:" + item["sha256"]:
+            raise TransportError(f"--input {item['path']} arrived with a different SHA-256")
+
+    answer = noted(transport.input_cache(request))
+    if answer["status"] == "busy":  # within the budget: the run's copy, once
+        send(transport.remote_join(work.tree, item["path"]))
+        return
     if answer["status"] in {"missing", "corrupt"}:
         report("input_cache_miss", path=item["path"], bytes=item["bytes"],
                reason=answer["status"])
         if before_send is not None:
             before_send()
-        local = local_root.joinpath(*item["path"].split("/"))
-        with local.open("rb") as handle:
-            receipt = transport.materialize_input(
-                handle, transport.native_join(work.path, INPUT_STAGED),
-                expected_bytes=int(item["bytes"]), expected_sha256=item["sha256"],
-            )
-        if receipt.get("sha256") != "sha256:" + item["sha256"]:
-            raise TransportError(f"--input {item['path']} arrived with a different SHA-256")
-        answer = stuck(transport.input_cache({**request, "staged": True}))
+        send(transport.native_join(work.path, INPUT_STAGED))
+        answer = noted(transport.input_cache({**request, "staged": True}))
     elif answer["status"] == "materialized":
         report("input_cache_hit", path=item["path"], bytes=item["bytes"])
     if (answer["status"], answer.get("sha256"), answer.get("bytes")) != (
