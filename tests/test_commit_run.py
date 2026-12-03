@@ -26,6 +26,7 @@ import remrun.cli as cli
 from remrun.cli import EXIT_CONFLICT, EXIT_INFRA, EXIT_INTERNAL, EXIT_OK, EXIT_TRANSFER, main
 from remrun.models import Device
 from remrun.profile import command_key, load_profiles
+import remrun.state as cli_state
 from remrun.state import (
     ProjectLock, clear_unknown_completion_hazard, write_unknown_completion_hazard,
 )
@@ -1290,7 +1291,7 @@ def test_a_live_commit_runs_expired_lease_is_kept(commit_env, monkeypatch, capsy
     assert status == EXIT_OK
     (err,) = seen
     assert f"commit run {holder} on LOCAL_SIM holds --output out/" in err
-    assert "stale_run_kept" in err and "still holds its lock" in err
+    assert "stale_run_kept" in err and "its lock is held" in err
     assert "stale_run_abandoned" not in err
     assert (env["project"] / "out" / "live.txt").read_text() == "delivered"
     assert _summary(env["state"], holder)["completion_state"] == "complete"
@@ -1307,6 +1308,9 @@ def test_a_crashed_commit_runs_expired_lease_is_abandoned(commit_env, capsys):
         "proj1", "LOCAL_SIM", crashed, per_run=True, outputs=["out/"],
         created_at="2026-01-01T00:00:00Z",
     )
+    summary = env["state"] / "runs" / crashed / "summary.json"
+    summary.parent.mkdir(parents=True)
+    summary.write_text(json.dumps({"run_id": crashed, "completion_state": "unknown"}))
     lock = ProjectLock(
         cli._run_lock_key("proj1", "commit", crashed), "LOCAL_SIM", run_id=crashed
     ).acquire()
@@ -1355,6 +1359,91 @@ def test_an_interrupted_commit_run_releases_its_run_lock(commit_env, monkeypatch
     ]) == cli.EXIT_CANCELLED
     assert where == "command" or len(calls) == 2
     assert not list((env["state"] / "locks").rglob("*.lock"))
+
+
+def test_a_lease_whose_holder_cannot_be_proved_gone_is_kept(commit_env, monkeypatch, capsys):
+    """Settling owns the run first. When the pid holding the run's lock can be neither
+    proved running nor gone, the expired lease stays and an overlapping run waits."""
+    env = commit_env
+    holder = "20260101T000000Z-LOCAL_SIM-proj1-dddddd"
+    write_unknown_completion_hazard("proj1", "LOCAL_SIM", holder, per_run=True,
+                                    outputs=["out/"], created_at="2026-01-01T00:00:00Z")
+    lock = ProjectLock(f"proj1 commit run {holder}", "LOCAL_SIM", run_id=holder).acquire()
+    info = json.loads((lock.path / "info.json").read_text(encoding="utf-8"))
+    info.update(pid=4242, start=None)
+    (lock.path / "info.json").write_text(json.dumps(info), encoding="utf-8")
+    real = cli_state.pid_liveness
+    monkeypatch.setattr(cli_state, "pid_liveness", lambda p: None if p == 4242 else real(p))
+
+    err = _overlapping_refusal(env, capsys)
+
+    assert f"commit run {holder} on LOCAL_SIM holds --output out/" in err
+    assert "stale_run_kept" in err and "stale_run_abandoned" not in err
+
+
+def test_a_fence_saved_under_another_runs_name_never_releases_that_runs_lease(
+    commit_env, capsys
+):
+    """A per-run fence file whose record names another run is malformed: reading it
+    raises and nothing is settled, so it can never clear the other run's real lease."""
+    env = commit_env
+    fresh = "20261201T000000Z-LOCAL_SIM-proj1-eeeeee"
+    write_unknown_completion_hazard("proj1", "LOCAL_SIM", fresh, per_run=True,
+                                    outputs=["out/"])
+    (real,) = (env["state"] / "hazards" / "project").glob("*/runs/*.json")
+    impostor = real.with_name("20260101T000000Z-LOCAL_SIM-proj1-ffffff.json")
+    impostor.write_text(json.dumps({
+        **json.loads(real.read_text(encoding="utf-8")),
+        "created_at": "2026-01-01T00:00:00Z",
+    }), encoding="utf-8")
+    real_bytes, impostor_bytes = real.read_bytes(), impostor.read_bytes()
+
+    assert main([
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+        *_py("print(1)"),
+    ]) == EXIT_INTERNAL
+
+    assert "stored under another name" in capsys.readouterr().err
+    assert (real.read_bytes(), impostor.read_bytes()) == (real_bytes, impostor_bytes)
+
+
+def test_a_tree_abandoned_before_its_target_confirmed_the_end_is_kept(
+    commit_env, monkeypatch
+):
+    """A durable commit run abandoned because its target stayed unreachable may still be
+    writing its private tree, so pruning keeps that tree until the target confirms the
+    job ended; it then ages from the abandonment, not from its creation weeks ago."""
+    env = commit_env
+    transports = _detached_commit_transport(monkeypatch)
+    _, run_id = _launch(env["state"], [
+        "run", "--durable", "TEST", "--transfer", "commit", "--output", "out/", "--",
+        *_py(_write("out/r.txt", "durable")),
+    ])
+    fake = transports["TEST"]  # unreachable since it detached
+    monkeypatch.setattr("remrun.isolated.make_transport", lambda device: transports[device.name])
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()  # the controller that seeded the tree has since exited
+    long_ago = "2026-01-01T00:00:00Z"
+    for path in [*(env["state"] / "hazards" / "project").glob("*/runs/*.json"),
+                 *(env["state"] / "commit-work").glob("*/*.json")]:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record["created_at"] = long_ago
+        if "pid" in record:
+            record["pid"] = gone.pid
+        path.write_text(json.dumps(record), encoding="utf-8")
+
+    assert main(["clean"]) == EXIT_OK
+    assert main(["clean", "--work"]) == EXIT_OK
+    assert len(_work_dirs(env)) == 1
+    resolution = _summary(env["state"], run_id)["unknown_resolution"]
+    assert (resolution["end"], resolution["pending"]) == ("unconfirmed", ["confirm_end"])
+
+    fake.unreachable = False
+    fake.finish(run_id)
+    assert main(["clean"]) == EXIT_OK
+    assert _summary(env["state"], run_id)["unknown_resolution"]["end"] == "confirmed"
+    assert main(["clean", "--work"]) == EXIT_OK
+    assert len(_work_dirs(env)) == 1  # it ages from the abandonment, which is recent
 
 
 def test_retained_trees_are_pruned_after_the_failed_log_retention(commit_env):

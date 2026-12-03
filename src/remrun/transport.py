@@ -2371,6 +2371,15 @@ class BaseTransport:
             f"durable ordinary runs are unsupported by transport {type(self).__name__}"
         )
 
+    def durable_peek(self, run_id: str, resume_token: str) -> dict[str, object]:
+        """The run's durable state, read without changing it on the target:
+        ``{"present": False}``, or ``present`` with its ``status`` and
+        ``supervisor_alive``. Any failure raises ``TransportError``."""
+        del run_id, resume_token
+        raise TransportError(
+            f"durable ordinary runs are unsupported by transport {type(self).__name__}"
+        )
+
     def durable_cleanup(self, run_id: str, resume_token: str) -> dict[str, object]:
         del run_id, resume_token
         raise TransportError(
@@ -5328,6 +5337,11 @@ class SSHPosixTransport(_SSHCommon):
             include_logs=include_logs, timeout=60.0,
         )
 
+    def durable_peek(self, run_id: str, resume_token: str) -> dict[str, object]:
+        return self._durable_control(
+            "peek", run_id=run_id, resume_token=resume_token, timeout=60.0
+        )
+
     def durable_cleanup(self, run_id: str, resume_token: str) -> dict[str, object]:
         return self._durable_control(
             "cleanup", run_id=run_id, resume_token=resume_token, timeout=60.0
@@ -6301,6 +6315,11 @@ class SSHPowerShellTransport(_SSHCommon):
         return self._durable_control(
             "status", run_id=run_id, resume_token=resume_token,
             include_logs=include_logs, timeout=60.0,
+        )
+
+    def durable_peek(self, run_id: str, resume_token: str) -> dict[str, object]:
+        return self._durable_control(
+            "peek", run_id=run_id, resume_token=resume_token, timeout=60.0
         )
 
     def durable_cleanup(self, run_id: str, resume_token: str) -> dict[str, object]:

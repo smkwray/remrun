@@ -113,6 +113,7 @@ from .state import (
     read_json,
     read_manifest,
     read_unknown_completion_hazard,
+    abandonment,
     run_dir,
     run_lock_key,
     unknown_completion_fences,
@@ -1559,7 +1560,7 @@ def _unknown_completion_guidance(hazard: dict[str, object], *, per_run: bool = F
             f"completion of {kind} {run_id} is not confirmed; its fence {blocks}. To "
             f"clear it, {first} a read-only process/artifact probe to prove the command "
             f"ended, then run `remrun resolve-unknown {run_id} --confirmed-ended`"
-        ) + _abandon_note()
+        ) + _abandon_note(hold=not isinstance(outputs, list))
     if _durable_record_path(run_dir(run_id)).is_file():
         # A durable run's target supervisor may still own the job and its result.
         # Resuming finalizes it and pulls outputs back; resolving it as ended would
@@ -1581,13 +1582,17 @@ def _unknown_completion_guidance(hazard: dict[str, object], *, per_run: bool = F
     ) + _abandon_note()
 
 
-def _abandon_note() -> str:
+def _abandon_note(*, hold: bool = False) -> str:
     """Says that nobody needs to settle a fence: remrun abandons it once it expires."""
     days = load_retention(load_config()).abandon_unresolved_days
     return (
         f". Nothing needs deciding: once the run has been unresolved for {days} days, remrun "
         "abandons it by itself and delivers nothing, unless it is a durable job its target "
-        "still reports running; the steps above only settle it sooner"
+        "still reports running; the steps above only settle it sooner" + (
+            ". If its target cannot confirm that its command ended, the abandoned run "
+            "still keeps ordinary runs of this project out of that target's checkout, "
+            "and no other target, until `resolve-unknown` clears it" if hold else ""
+        )
     )
 
 
@@ -1605,7 +1610,7 @@ def _report_unknown_completion_hazard(
     caller waits on the lock and re-checks the hazard after acquiring it.
     """
     hazard = read_unknown_completion_hazard(project_id)
-    if hazard is not None and _abandon_if_expired(hazard, per_run=False, reporter=reporter):
+    if hazard is not None and _settled_away(hazard, per_run=False, reporter=reporter):
         hazard = read_unknown_completion_hazard(project_id)
     if hazard is None:
         return None
@@ -2294,11 +2299,15 @@ def _release_admission(
     *,
     confirmed_ended: bool = False,
     target: str,
+    abandoned: bool = False,
 ) -> None:
-    """Release a run's grant unless its command may still run; never raise."""
+    """Release a run's grant unless its command may still run; never raise.
+    ``abandoned`` releases the grant of a run remrun abandoned, whose untransferred
+    target hold may stand on."""
     request_id = admission.get("request_id")
     try:
-        running = _possibly_running(project_id, run_ids, admission, confirmed_ended=confirmed_ended)
+        running = None if abandoned else _possibly_running(
+            project_id, run_ids, admission, confirmed_ended=confirmed_ended)
         if running is not None:
             reporter.event(
                 "admission_held", request_id=request_id, run_id=running,
@@ -2391,7 +2400,122 @@ def _release_confirmed_ended(run_id: str, target: str, reporter: Reporter) -> No
                        confirmed_ended=True, target=target)
 
 
-def _abandon_if_expired(
+def _owning_lock(
+    project_id: str, mode: str, run_id: str, target: str, reporter: Reporter,
+    settling: dict[str, Any] | None = None,
+) -> ProjectLock:
+    """The lock that owns a run while it is settled: the whole project lock for an
+    ordinary run (which may reclaim the dead holders of exactly ``settling``), else the
+    run's own lock, which ``_run_lock`` also takes for ``run``, ``resume`` and ``cancel``."""
+    if mode == "safe":
+        return ProjectLock(project_id, target, run_id=run_id, report=reporter.event,
+                           settling=settling)
+    return ProjectLock(run_lock_key(project_id, mode, run_id), target, run_id=run_id,
+                       report=reporter.event)
+
+
+def _settle_records(
+    run_id: str, project_id: str, target: str,
+) -> tuple[dict | None, dict | None, str | None]:
+    """``(summary, grant, problem)`` for a run about to be settled.
+
+    The summary (None when missing) and the durable record must parse and name this
+    run, and anything they say about its project, target, plan or admission grant must
+    match the fence. ``problem`` says what does not; settling then changes nothing.
+    """
+    rdir = run_dir(run_id)
+    docs: list[tuple[str, dict]] = []
+    summary = None
+    for name, path in (("summary", rdir / "summary.json"),
+                       ("durable record", _durable_record_path(rdir))):
+        try:
+            doc = read_json(path)
+        except (OSError, ValueError):
+            return None, None, f"its {name} at {path} is unreadable"
+        if doc is None:
+            continue
+        if not isinstance(doc, dict) or doc.get("run_id") != run_id:
+            return None, None, f"its {name} at {path} names another run"
+        docs.append((name, doc))
+        if name == "summary":
+            summary = doc
+    grant = None
+    for name, doc in docs:
+        for key, want in (("project_id", project_id), ("target", target)):
+            if key in doc and doc[key] != want:
+                return None, None, f"its {name} names {key} {doc[key]!r}, not {want!r}"
+        if "plan" not in doc:
+            continue
+        plan_doc = doc["plan"]
+        project = plan_doc.get("project") if isinstance(plan_doc, dict) else None
+        plan_target = plan_doc.get("target") if isinstance(plan_doc, dict) else None
+        if not (isinstance(project, dict) and project.get("project_id") == project_id
+                and isinstance(plan_target, dict) and plan_target.get("name") == target):
+            return None, None, f"its {name} carries a plan for another project or target"
+        admission = plan_doc.get("admission")
+        if admission is None:
+            continue
+        if not (isinstance(admission, dict) and isinstance(admission.get("request_id"), str)
+                and admission["request_id"]
+                and isinstance(admission.get("coordinator"), (str, type(None)))):
+            return None, None, f"its {name} carries a malformed admission grant"
+        if grant is not None and grant != admission:
+            return None, None, "its summary and durable record name different grants"
+        grant = admission
+    return summary, grant, None
+
+
+def _grant_released(run_id: str, grant: dict) -> bool:
+    try:
+        return read_json(run_dir(run_id) / "admission-released.json") == grant
+    except (OSError, ValueError):
+        return False
+
+
+def _ask_durable_target(run_id: str, target: str, config) -> tuple[str, str]:  # noqa: ANN001
+    """What a durable run's target says about its job, read without changing anything.
+
+    ``ended``: it reports the job complete, or failed without doubt, so its record may
+    be cleaned up. ``absent``: it holds no state for the run, or the target is no longer
+    configured or enabled. ``running``: the job runs under a live supervisor.
+    ``uncertain``: the target cannot be asked, its answer is unreadable or names another
+    run, it reports an ambiguous failure, or the job's supervisor is gone.
+    """
+    device = config.devices.get(target)
+    if device is None or not device.enabled:
+        state = "no longer configured" if device is None else "disabled"
+        return "absent", f"its target {target} is {state}"
+    try:
+        record = read_json(_durable_record_path(run_dir(run_id)))
+        if not isinstance(record, dict):
+            raise ValueError("the saved durable record is malformed")
+        answer = make_transport(device).durable_peek(run_id, _durable_record_token(record))
+        if not isinstance(answer, dict) or not isinstance(answer.get("present"), bool):
+            raise ValueError("the target's answer is malformed")
+        if answer["present"] is False:
+            return "absent", f"{target} holds no durable state for it"
+        status = answer.get("status")
+        if not isinstance(status, dict):
+            raise ValueError("the target's answer has no status")
+        _validate_durable_identity(status, record)
+    except (TransportError, OSError, ValueError, KeyError) as exc:
+        return "uncertain", f"{target} could not be asked about it ({exc})"
+    state = status["state"]
+    if state == "complete" or (state == "failed" and status.get("ambiguous") is not True):
+        return "ended", f"{target} reports the durable job {state}"
+    if state == "failed":
+        return "uncertain", f"{target} reports the durable job failed ambiguously"
+    if answer.get("supervisor_alive") is True:
+        return "running", f"{target} reports the durable job {state}"
+    return "uncertain", f"{target} reports the durable job {state} but its supervisor is gone"
+
+
+def _settled_away(fence: dict[str, Any], **kwargs: Any) -> bool:
+    """Whether settling took ``fence`` away: it no longer refuses anything."""
+    return bool((_settle_fence(fence, **kwargs) or {}).get("fence_cleared"))
+
+
+def _settle_fence(
     fence: dict[str, Any],
     *,
     per_run: bool,
@@ -2400,21 +2524,34 @@ def _abandon_if_expired(
     probe: bool = True,
     dry_run: bool = False,
     now: datetime | None = None,
+    owned: bool = False,
 ) -> dict[str, object] | None:
-    """Abandon a run whose completion has stayed unknown too long, so no one has to.
+    """Settle a run whose completion has stayed unknown too long, so no one has to.
 
-    Returns what was abandoned (with ``dry_run``, what would be), or None while the
-    fence stays: until ``[logging] abandon_unresolved_after_days`` have passed since it
-    was written, while a remrun process on this controller holds the run's lock, and,
-    for a durable run, while its target reports the job running, or for up to twice
-    that long while the target cannot be asked. Any other run's controller is gone,
-    and a command that is not durable does not outlive it for days. Without ``probe``
-    a fence whose verdict or grant release would need the network is left for later.
+    The one step every site takes: a run a fence would refuse, the project lock's
+    reclaim (``owned``: it holds the table guard, and every holder must be provably
+    gone), ``clean``, and the prune after a run (``probe`` false: nothing that needs
+    another device). Returns what was settled (with ``dry_run``, what would be), its
+    ``fence_cleared`` included; None while the fence stands untouched.
 
-    Abandoning records the outcome in the run's summary (left untouched when missing
-    or unreadable), clears the fence, releases the run's grant and, for a durable job
-    its target reports ended, asks the target to drop its record. It delivers nothing:
-    outputs stay on the target. A malformed fence never gets here; reading it raises.
+    1. Own the run: take its lock (``_owning_lock``) without waiting. A holder that is
+       running, or not provably gone, keeps the fence.
+    2. Re-read the fence while owning it, and settle only that exact record once
+       ``[logging] abandon_unresolved_after_days`` have passed since it was written.
+    3. Decide on positive evidence only. A run that is not durable is abandoned on age:
+       its controller is gone. A durable one needs its target to report the job ended
+       or to hold no state for it (``_ask_durable_target``); anything less keeps it for
+       twice the age, after which it is abandoned with its end unconfirmed.
+    4. Record the decision in the run's summary first, with what it still owes
+       (``state.abandonment``); then clear the fence and pay what is owed
+       (``_settle_pending``). Records that fail ``_settle_records`` leave everything
+       untouched, reported as ``stale_run_unsettled``.
+
+    An untransferred run's fence also keeps ordinary runs out of its target's checkout,
+    where its command may still write. Unless its end is confirmed, that fence stays
+    once the run is abandoned, holding only that target, until the end is confirmed or
+    `resolve-unknown` clears it. Abandoning delivers nothing; outputs stay on the
+    target. A malformed fence never gets here: reading it raises.
     """
     config = config or load_config()
     days = load_retention(config).abandon_unresolved_days
@@ -2422,99 +2559,202 @@ def _abandon_if_expired(
     age = fence_age(fence, now)
     if age is None or age < timedelta(days=days):
         return None
-    run_id, target = str(fence["run_id"]), str(fence["target"])
+    run_id, project_id = str(fence["run_id"]), str(fence["project_id"])
+    target = str(fence["target"])
+    mode = "commit" if "outputs" in fence else "none" if per_run else "safe"
     found: dict[str, object] = {
-        "run_id": run_id, "project_id": fence["project_id"], "target": target,
+        "run_id": run_id, "project_id": project_id, "target": target,
         "age_days": round(age / timedelta(days=1), 1),
     }
-    mode = "commit" if "outputs" in fence else "none" if per_run else "safe"
-    lock = ProjectLock(_run_lock_key(str(fence["project_id"]), mode, run_id), "")
-    abandon, cleanup = True, None
-    if run_id in lock.live_holder_run_ids():
-        abandon, reason = False, "a remrun process on this controller still holds its lock"
-    elif _durable_record_path(run_dir(run_id)).is_file():
-        if not probe:
-            return None
-        abandon, reason, cleanup = _ask_durable_target(
-            fence, config, overdue=age >= timedelta(days=2 * days)
-        )
-    else:
-        admission = (_saved_plan(run_id) or {}).get("admission")
-        if not probe and isinstance(admission, dict) and admission.get("coordinator"):
-            return None  # its grant is released through the admission coordinator
-        reason = "it is not durable, so its command does not outlive its controller"
-    if not abandon:
+    durable = _durable_record_path(run_dir(run_id)).is_file()
+    if durable and not probe:
+        return None
+
+    def kept(reason: str) -> None:
         if probe:
             reporter.event("stale_run_kept", **found, reason=reason)
-        return None
-    found["reason"] = reason
+
+    owner = _owning_lock(project_id, mode, run_id, target, reporter, settling=fence)
+    lock = None
+    if owned or dry_run:
+        if owner.possibly_held():
+            return kept("a remrun process on this controller may still hold its lock")
+    else:
+        try:
+            lock = owner.acquire()
+        except LockError as exc:
+            return kept(f"its lock is held, or its holder cannot be proved gone: {exc}")
+    try:
+        fence_run = run_id if per_run else None
+        if read_unknown_completion_hazard(project_id, run_id=fence_run) != fence:
+            return None  # settled or replaced meanwhile
+        summary, grant, problem = _settle_records(run_id, project_id, target)
+        if problem is not None:
+            if probe:
+                reporter.event("stale_run_unsettled", **found, reason=problem,
+                               guidance="repair or remove that file; nothing was changed")
+            return None
+        resolution = abandonment(summary)
+        newly = resolution is None
+        if newly:
+            pending: list[str] = []
+            if durable:
+                answer, reason = _ask_durable_target(run_id, target, config)
+                if answer == "running":
+                    return kept(reason)
+                if answer == "uncertain":
+                    if age < timedelta(days=2 * days):
+                        return kept(f"{reason}; it is abandoned once unresolved for "
+                                    f"{2 * days} days")
+                    pending.append("confirm_end")
+                elif answer == "ended":
+                    pending.append("target_cleanup")
+            else:
+                if not probe and grant is not None and grant.get("coordinator"):
+                    return None  # its grant goes back through the admission coordinator
+                reason = "it is not durable, so its command does not outlive its controller"
+            if grant is not None and not _grant_released(run_id, grant):
+                pending.insert(0, "release_grant")
+            resolution = {
+                "action": "abandoned", "reason": reason,
+                "resolved_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "end": "confirmed" if durable and "confirm_end" not in pending
+                       else "unconfirmed",
+                "pending": pending, "project_id": project_id, "target": target, "mode": mode,
+            }
+        hold = mode == "none" and resolution.get("end") != "confirmed"
+        found.update(reason=resolution.get("reason"), end=resolution.get("end"),
+                     pending=list(resolution.get("pending") or []), target_hold=hold)
+        if summary is None:
+            found["summary"] = "missing"  # a minimal one records the abandonment
+        if dry_run:
+            if newly:
+                reporter.event("stale_run_abandonable", **found)
+                return found
+            return None
+        if newly:
+            if summary is None:
+                summary = {"run_id": run_id, "project_id": project_id, "target": target}
+            summary.update(completion_state="abandoned", terminal=True,
+                           unknown_resolution=resolution)
+            write_json(run_dir(run_id) / "summary.json", summary)
+        cleared = not hold and clear_unknown_completion_hazard(
+            project_id, run_id, per_run=per_run, expected=fence
+        )
+        _settle_pending(run_id, reporter, config, network=probe, owned=True)
+        found["fence_cleared"] = read_unknown_completion_hazard(
+            project_id, run_id=fence_run) != fence
+        if newly or cleared:
+            reporter.event("stale_run_abandoned", **found)
+        return found
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def _settle_pending(
+    run_id: str,
+    reporter: Reporter,
+    config=None,  # noqa: ANN001
+    *,
+    network: bool,
+    owned: bool = False,
+    dry_run: bool = False,
+    end_confirmed: bool = False,
+) -> list[str]:
+    """Pay what abandoning a run still owes, as far as possible; return what remains.
+
+    Each item is marked done in the summary as it succeeds, so any later sweep (the
+    prune after a run, ``clean``, and ``resume``, ``cancel`` or ``resolve-unknown`` of
+    the run) picks up the rest. ``confirm_end`` asks the target again; once it confirms
+    the end, a durable record that ended cleanly is cleaned up and an untransferred
+    run's target hold is lifted. ``end_confirmed`` is an operator's word for that.
+    Without ``network`` only a grant on this controller's own ledger is released. The
+    run is owned (``_owning_lock``) meanwhile; a busy owner leaves it for later.
+    """
+    config = config or load_config()
     summary_path = run_dir(run_id) / "summary.json"
     try:
-        summary = read_json(summary_path)
+        resolution = abandonment(read_json(summary_path))
     except (OSError, ValueError):
-        summary = "unreadable"
-    if not isinstance(summary, dict) or summary.get("run_id") != run_id:
-        found["summary"] = "missing" if summary is None else "unreadable, left as it is"
+        return []
+    if resolution is None:
+        return []
+    pending = list(resolution.get("pending") or [])
+    project_id, target, mode = (resolution.get(key) for key in ("project_id", "target", "mode"))
+    if not pending and not end_confirmed:
+        return []
+    if not all(isinstance(value, str) for value in (project_id, target, mode)):
+        reporter.event("stale_run_unsettled", run_id=run_id,
+                       reason=f"its abandonment record in {summary_path} is malformed")
+        return pending
     if dry_run:
-        reporter.event("stale_run_abandonable", **found)
-        return found
-    if "summary" not in found:
-        summary.update(completion_state="abandoned", terminal=True, unknown_resolution={
-            "action": "abandoned", "reason": reason,
-            "resolved_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        })
-        write_json(summary_path, summary)
-    if not clear_unknown_completion_hazard(
-        str(fence["project_id"]), run_id, per_run=per_run
-    ):
-        return None  # another process settled it meanwhile
-    _release_confirmed_ended(run_id, target, reporter)
-    if cleanup is not None:
+        reporter.event("stale_run_owes", run_id=run_id, pending=pending)
+        return pending
+    lock = None
+    if not owned:
         try:
-            cleanup()
-        except TransportError as exc:
-            reporter.event("durable_cleanup_deferred", run_id=run_id, message=str(exc))
-    reporter.event("stale_run_abandoned", **found)
-    return found
-
-
-def _ask_durable_target(
-    fence: dict[str, Any], config, *, overdue: bool,  # noqa: ANN001
-) -> tuple[bool, str, Callable[[], object] | None]:
-    """Whether an expired durable run may be abandoned, why, and the target cleanup to
-    try once it is.
-
-    The target is asked with the status call `resume` uses. A job it reports running
-    stays. One it reports ended or failed, or whose durable state it no longer holds
-    for this run, is abandoned, and so is one whose target is no longer configured or
-    is disabled. A target that cannot be asked keeps the run until ``overdue``.
-    """
-    run_id, target = str(fence["run_id"]), str(fence["target"])
-    device = config.devices.get(target)
-    if device is None or not device.enabled:
-        state = "no longer configured" if device is None else "disabled"
-        return True, f"its target {target} is {state}", None
+            lock = _owning_lock(project_id, mode, run_id, target, reporter).acquire()
+        except LockError:
+            return pending
     try:
-        record = read_json(_durable_record_path(run_dir(run_id)))
-        if not isinstance(record, dict):
-            raise ValueError("the saved durable record is malformed")
-        token = _durable_record_token(record)
-        transport = make_transport(device)
-        status = transport.durable_status(run_id, token)
-        _validate_durable_identity(status, record)
-    except DurableStateError as exc:
-        return True, f"{target} holds no valid durable state for it ({exc})", None
-    except (TransportError, OSError, ValueError, KeyError) as exc:
-        return overdue, f"{target} could not be asked about it ({exc})", None
-    state = status.get("state")
-    if state in {"complete", "failed"}:
-        return True, f"{target} reports the durable job {state}", partial(
-            transport.durable_cleanup, run_id, token
-        )
-    return False, f"{target} reports the durable job {state}", None
+        summary, grant, problem = _settle_records(run_id, project_id, target)
+        resolution = abandonment(summary)
+        if problem is not None or resolution is None:
+            if problem is not None:
+                reporter.event("stale_run_unsettled", run_id=run_id, reason=problem)
+            return pending
+        pending = list(resolution.get("pending") or [])
+
+        def save() -> None:
+            resolution["pending"] = pending
+            write_json(summary_path, summary)
+
+        confirmed = end_confirmed
+        if "confirm_end" in pending and not confirmed and network:
+            answer, why = _ask_durable_target(run_id, target, config)
+            confirmed = answer in {"ended", "absent"}
+            if answer == "ended":
+                pending.append("target_cleanup")
+            if confirmed:
+                reporter.event("stale_run_end_confirmed", run_id=run_id, reason=why)
+        if confirmed:
+            if "confirm_end" in pending:
+                pending.remove("confirm_end")
+            resolution["end"] = "confirmed"
+            save()
+            hold = read_unknown_completion_hazard(project_id, run_id=run_id)
+            if mode == "none" and hold is not None:
+                clear_unknown_completion_hazard(project_id, run_id, per_run=True,
+                                                expected=hold)
+        if "release_grant" in pending and (
+            grant is None or network or not grant.get("coordinator")
+        ):
+            if grant is not None and not _grant_released(run_id, grant):
+                _release_admission(grant, project_id, [run_id], reporter, config,
+                                   confirmed_ended=True, target=target, abandoned=True)
+            if grant is None or _grant_released(run_id, grant):
+                pending.remove("release_grant")
+                save()
+        if "target_cleanup" in pending and "confirm_end" not in pending and network:
+            try:
+                record = read_json(_durable_record_path(run_dir(run_id)))
+                device = config.devices.get(target)
+                if not isinstance(record, dict) or device is None:
+                    raise TransportError("its durable record or target is gone")
+                make_transport(device).durable_cleanup(run_id, _durable_record_token(record))
+            except TransportError as exc:
+                reporter.event("durable_cleanup_deferred", run_id=run_id, message=str(exc))
+            else:
+                pending.remove("target_cleanup")
+                save()
+        return pending
+    finally:
+        if lock is not None:
+            lock.release()
 
 
-def _abandon_expired_fences(
+def _settle_expired(
     reporter: Reporter,
     config=None,  # noqa: ANN001
     *,
@@ -2522,17 +2762,24 @@ def _abandon_expired_fences(
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> list[dict[str, object]]:
-    """``_abandon_if_expired`` for every fence on this controller; bad bytes raise."""
+    """``_settle_fence`` for every fence on this controller, then ``_settle_pending``
+    for every abandoned run that still owes something. Bad fence bytes raise."""
     config = config or load_config()
-    abandoned = []
+    settled = []
     for fence, per_run in unknown_completion_fences():
-        found = _abandon_if_expired(
-            fence, per_run=per_run, reporter=reporter, config=config, probe=probe,
-            dry_run=dry_run, now=now,
-        )
+        found = _settle_fence(fence, per_run=per_run, reporter=reporter, config=config,
+                              probe=probe, dry_run=dry_run, now=now)
         if found is not None:
-            abandoned.append(found)
-    return abandoned
+            settled.append(found)
+    runs_root = default_state_root() / "runs"
+    for rdir in sorted(runs_root.iterdir()) if runs_root.is_dir() else ():
+        try:
+            resolution = abandonment(read_json(rdir / "summary.json"))
+        except (OSError, ValueError):
+            continue
+        if resolution is not None and resolution.get("pending"):
+            _settle_pending(rdir.name, reporter, config, network=probe, dry_run=dry_run)
+    return settled
 
 
 def _abandoned_run(run_id: str) -> dict[str, object] | None:
@@ -2543,16 +2790,8 @@ def _abandoned_run(run_id: str) -> dict[str, object] | None:
         return None
     if not isinstance(summary, dict) or summary.get("run_id") != run_id:
         return None
-    resolution = summary.get("unknown_resolution")
-    if summary.get("completion_state") != "abandoned" or not (
-        isinstance(resolution, dict) and resolution.get("action") == "abandoned"
-    ):
-        return None
-    project_id = summary.get("project_id")
-    plan_doc = summary.get("plan")
-    project = plan_doc.get("project") if isinstance(plan_doc, dict) else None
-    if not isinstance(project_id, str) and isinstance(project, dict):
-        project_id = project.get("project_id")
+    resolution = abandonment(summary)
+    project_id = resolution.get("project_id") if resolution is not None else None
     if not isinstance(project_id, str) or not project_id:
         return None
     if (read_unknown_completion_hazard(project_id) or {}).get("run_id") == run_id or (
@@ -2562,10 +2801,16 @@ def _abandoned_run(run_id: str) -> dict[str, object] | None:
     return resolution
 
 
-def _report_abandoned(run_id: str, resolution: dict[str, object], reporter: Reporter) -> int:
+def _report_abandoned(
+    run_id: str, reporter: Reporter, *, owned: bool = False, end_confirmed: bool = False,
+) -> int:
+    """Say what became of an abandoned run, after paying what it still owes."""
+    pending = _settle_pending(run_id, reporter, network=True, owned=owned,
+                              end_confirmed=end_confirmed)
+    resolution = _abandoned_run(run_id) or {}
     reporter.event(
         "run_abandoned", run_id=run_id, abandoned_at=resolution.get("resolved_at"),
-        reason=resolution.get("reason"),
+        reason=resolution.get("reason"), end=resolution.get("end"), pending=pending,
         note="remrun abandoned this run after its completion stayed unknown; nothing is "
              "left to resume, resolve or deliver, and its outputs, if any, stay on the target",
     )
@@ -2658,7 +2903,7 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
             return EXIT_CONFLICT
         leased = lease_conflicts(
             plan.project.project_id, plan.outputs,
-            partial(_abandon_if_expired, per_run=True, reporter=reporter, config=config),
+            partial(_settled_away, per_run=True, reporter=reporter, config=config),
         )
         if plan.bootstrap is not None and plan.bootstrap.status == "bootstrap-needed":
             # Whether or not setup runs, the tree must hold the bytes readiness is
@@ -2945,8 +3190,8 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
                     report=reporter.event,
                     # Under the lock table's guard: never ask a target.
                     abandon_expired=partial(
-                        _abandon_if_expired, per_run=False, reporter=reporter,
-                        config=config, probe=False,
+                        _settled_away, per_run=False, reporter=reporter,
+                        config=config, probe=False, owned=True,
                     ),
                 ).acquire(wait_seconds=getattr(args, "wait_lock", 0.0))
             except LockError as exc:
@@ -3059,7 +3304,7 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
             # written backups), so repeated failures can't grow the state unbounded.
             try:
                 # Only what needs no target: this run must never wait on another's.
-                _abandon_expired_fences(reporter, config, probe=False)
+                _settle_expired(reporter, config, probe=False)
             except Exception:  # noqa: BLE001
                 pass
             try:
@@ -3411,7 +3656,7 @@ def _run_locked(
             fence["run_id"]
             for fence in per_run_completion_fences(plan.project.project_id)
             if fence["target"] == plan.target.name and "outputs" not in fence
-            and not _abandon_if_expired(fence, per_run=True, reporter=reporter)
+            and not _settled_away(fence, per_run=True, reporter=reporter)
         ]
         if busy:
             _refuse_candidate(
@@ -3423,7 +3668,10 @@ def _run_locked(
                     "reason": (
                         f"untransferred run(s) {', '.join(busy)} may still be working in "
                         f"{plan.target.name}'s checkout; wait for them (`remrun resume "
-                        f"{busy[0]}`) or choose another target"
+                        f"{busy[0]}`) or choose another target. Once remrun has abandoned "
+                        "such a run without its target confirming the end, it holds only "
+                        "this target: check its command ended there, then `remrun "
+                        f"resolve-unknown {busy[0]} --confirmed-ended`"
                     ),
                 }],
             )
@@ -6177,14 +6425,9 @@ def _retry_commit_work_removal(
 
 
 def cmd_resume(args: argparse.Namespace, reporter: Reporter) -> int:
-    abandoned = _abandoned_run(args.run_id)
-    if abandoned is not None:
-        return _report_abandoned(args.run_id, abandoned, reporter)
+    if _abandoned_run(args.run_id) is not None:
+        return _report_abandoned(args.run_id, reporter)
     plan, record, rdir, summary_path, config = _load_resume_plan(args.run_id)
-    # An untransferred or commit run is fenced by its own record and never held the
-    # project lock.
-    untransferred = plan.transfer_mode != "safe"
-    fence_run = args.run_id if untransferred else None
     summary = read_json(summary_path)
     if (
         isinstance(summary, dict)
@@ -6210,6 +6453,27 @@ def cmd_resume(args: argparse.Namespace, reporter: Reporter) -> int:
             _release_after_recovery(plan, args.run_id, reporter, config)
             return code
         raise UnknownCompletionHazardError("completed durable summary has invalid exit code")
+    # The rest owns the run, as settling an expired fence does, so neither acts on a
+    # decision the other has overtaken.
+    lock = _run_lock(plan, args.run_id, reporter, adopt_dead_run=True).acquire()
+    try:
+        return _resume_owned(args, reporter, plan, record, rdir, summary_path, config)
+    finally:
+        lock.release()
+
+
+def _resume_owned(
+    args: argparse.Namespace, reporter: Reporter, plan: RunPlan, record: dict,
+    rdir: Path, summary_path: Path, config,  # noqa: ANN001
+) -> int:
+    """``resume`` past a completed summary, holding the run's lock."""
+    if _abandoned_run(args.run_id) is not None:
+        return _report_abandoned(args.run_id, reporter, owned=True)
+    # An untransferred or commit run is fenced by its own record and never held the
+    # project lock.
+    untransferred = plan.transfer_mode != "safe"
+    fence_run = args.run_id if untransferred else None
+    summary = read_json(summary_path)
     if (
         isinstance(summary, dict)
         and summary.get("completion_state") == "finalization_complete"
@@ -6271,20 +6535,16 @@ def cmd_resume(args: argparse.Namespace, reporter: Reporter) -> int:
             "durable completion fence is missing or names a different run"
         )
     transport = make_transport(plan.target)
-    lock = _run_lock(plan, args.run_id, reporter, adopt_dead_run=True).acquire()
-    try:
-        status = transport.durable_status(args.run_id, _durable_record_token(record))
-        _validate_durable_identity(status, record)
-        code = _poll_durable(
-            args=args, reporter=reporter, plan=plan, transport=transport,
-            remote_root=str(record["remote_root"]), run_id=args.run_id,
-            rdir=rdir, summary_path=summary_path, policy=load_retention(load_config()),
-            record=record, initial_status=status, no_wait=bool(args.no_wait),
-        )
-        _release_after_recovery(plan, args.run_id, reporter, config)
-        return code
-    finally:
-        lock.release()
+    status = transport.durable_status(args.run_id, _durable_record_token(record))
+    _validate_durable_identity(status, record)
+    code = _poll_durable(
+        args=args, reporter=reporter, plan=plan, transport=transport,
+        remote_root=str(record["remote_root"]), run_id=args.run_id,
+        rdir=rdir, summary_path=summary_path, policy=load_retention(load_config()),
+        record=record, initial_status=status, no_wait=bool(args.no_wait),
+    )
+    _release_after_recovery(plan, args.run_id, reporter, config)
+    return code
 
 
 def _durable_observation(record: dict[str, object], plan: RunPlan) -> JobObservation:
@@ -6431,9 +6691,8 @@ def cmd_cancel(args: argparse.Namespace, reporter: Reporter) -> int:
     Anything that cannot be proved leaves completion unknown.
     """
     run_id = args.run_id
-    abandoned = _abandoned_run(run_id)
-    if abandoned is not None:
-        return _report_abandoned(run_id, abandoned, reporter)
+    if _abandoned_run(run_id) is not None:
+        return _report_abandoned(run_id, reporter)
     resume_args = argparse.Namespace(run_id=run_id, no_wait=False, json=args.json)
     plan, record, rdir, summary_path, config = _load_resume_plan(run_id)
     summary = read_json(summary_path)
@@ -6487,6 +6746,8 @@ def cmd_cancel(args: argparse.Namespace, reporter: Reporter) -> int:
         return EXIT_OK
     lock = _run_lock(plan, run_id, reporter, adopt_dead_run=True).acquire()
     try:
+        if _abandoned_run(run_id) is not None:  # settled while this cancel started
+            return _report_abandoned(run_id, reporter, owned=True)
         status = transport.durable_status(run_id, token)
         _validate_durable_identity(status, record)
         if status.get("state") not in {"complete", "failed"}:
@@ -6536,9 +6797,9 @@ def cmd_resolve_unknown(args: argparse.Namespace, reporter: Reporter) -> int:
     """
     if not args.confirmed_ended:  # argparse requires it; retain a direct-call guard.
         raise ValueError("--confirmed-ended is required")
-    abandoned = _abandoned_run(args.run_id)
-    if abandoned is not None:
-        return _report_abandoned(args.run_id, abandoned, reporter)
+    if _abandoned_run(args.run_id) is not None:
+        # The operator's word confirms the end that abandoning could not.
+        return _report_abandoned(args.run_id, reporter, end_confirmed=True)
     summary_path = run_dir(args.run_id) / "summary.json"
     summary = read_json(summary_path)
     if not isinstance(summary, dict) or summary.get("run_id") != args.run_id:
@@ -6574,7 +6835,16 @@ def cmd_resolve_unknown(args: argparse.Namespace, reporter: Reporter) -> int:
             )
 
     existing = summary.get("unknown_resolution")
-    if not isinstance(existing, dict) or existing.get("action") != "confirmed-ended":
+    if abandonment(summary) is not None:
+        # An abandoned untransferred run's target hold: the operator confirms the end,
+        # and what abandoning still owes stays recorded.
+        if existing.get("end") != "confirmed":
+            existing["end"] = "confirmed"
+            existing["pending"] = [
+                item for item in existing.get("pending") or [] if item != "confirm_end"
+            ]
+            write_json(summary_path, summary)
+    elif not isinstance(existing, dict) or existing.get("action") != "confirmed-ended":
         summary["unknown_resolution"] = {
             "action": "confirmed-ended",
             "resolved_at": utc_now_iso(),
@@ -6633,7 +6903,7 @@ def cmd_clean(args: argparse.Namespace, reporter: Reporter) -> int:
         return EXIT_OK if done else EXIT_INFRA
     if args.target is not None or args.forget_target is not None or args.include_unmarked:
         raise ValueError("--target, --forget-target and --include-unmarked apply only with --work")
-    abandoned = _abandon_expired_fences(reporter, config, probe=True, dry_run=args.dry_run)
+    abandoned = _settle_expired(reporter, config, probe=True, dry_run=args.dry_run)
     report = prune_state(
         policy,
         older_than_days=_parse_days(args.older_than),

@@ -531,3 +531,38 @@ def test_a_lock_survives_its_idle_folder_being_pruned_while_it_is_taken(
     assert pruned == [lock.root]
     assert lock.path.is_dir()
     lock.release()
+
+
+def test_clearing_a_stale_fence_never_removes_its_successor(tmp_path: Path, monkeypatch):
+    """Two processes settle the same expired fence. One clears it and a new run then
+    publishes its own fence under the same name; the other, acting on its stale read,
+    must leave the new fence alone. Fence writes and clears hold the project's
+    lock-table guard, and a clear removes only the exact record it re-read there."""
+    state_module.write_unknown_completion_hazard(
+        "proj", "MACBOX", "run-old", tmp_path, created_at="2026-01-01T00:00:00Z")
+    real_read = state_module.read_unknown_completion_hazard
+    rival: list[threading.Thread] = []
+
+    def other_process() -> None:
+        state_module.clear_unknown_completion_hazard("proj", "run-old", tmp_path)
+        state_module.write_unknown_completion_hazard("proj", "MACBOX", "run-new", tmp_path)
+
+    def read_then_race(*args, **kwargs):  # noqa: ANN002, ANN003
+        record = real_read(*args, **kwargs)
+        if not rival:
+            rival.append(threading.Thread(target=other_process))
+            rival[0].start()
+            rival[0].join(timeout=1.0)  # a rival the guard holds off finishes later
+        return record
+
+    monkeypatch.setattr(state_module, "read_unknown_completion_hazard", read_then_race)
+    state_module.clear_unknown_completion_hazard("proj", "run-old", tmp_path)
+    rival[0].join()
+
+    assert (real_read("proj", tmp_path) or {}).get("run_id") == "run-new"
+    # Only the exact record read is removed: same run, other content, stays.
+    current = real_read("proj", tmp_path)
+    stale = {**current, "created_at": "2026-01-01T00:00:00Z"}
+    assert not state_module.clear_unknown_completion_hazard(
+        "proj", "run-new", tmp_path, expected=stale)
+    assert real_read("proj", tmp_path) == current

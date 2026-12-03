@@ -120,6 +120,7 @@ class _FakeDurableTransport(LocalSimTransport):
         # ended the observer, so the supervisor records the run complete, but a
         # member outlived SIGKILL and the stop is unconfirmed).
         self.observation_seen: JobObservation | None = None
+        self.peeks: list[str] = []
         self.cancel_mode = "confirm"
         self.cancel_calls: list[tuple[JobObservation, str]] = []
 
@@ -242,6 +243,22 @@ class _FakeDurableTransport(LocalSimTransport):
         del run_id, resume_token
         self.cleanup_calls += 1
         return {"cleaned": True}
+
+    def durable_peek(self, run_id: str, resume_token: str) -> dict[str, object]:
+        """The target's read-only answer: it writes nothing, as the real helper's."""
+        del resume_token
+        self.peeks.append(run_id)
+        if self.unreachable:
+            raise TransportError("injected connection loss during status read")
+        status = self._peek_status(run_id)
+        if status is None:
+            return {"present": False}
+        return {"present": True, "status": dict(status),
+                "supervisor_alive": status["state"] not in {"complete", "failed"}}
+
+    def _peek_status(self, run_id: str) -> dict[str, object] | None:
+        del run_id
+        return self.status
 
     def cancel_observed(self, observation, *, cwd, timeout=30.0):  # noqa: ANN001
         del timeout
@@ -692,6 +709,9 @@ class _ConcurrentDurableTransport(_FakeDurableTransport):
             state="complete", wrapper_exit_code=exit_code,
             acknowledged_at=1000.0, ended_at=1012.5,
         )
+
+    def _peek_status(self, run_id: str) -> dict[str, object] | None:
+        return self.runs.get(run_id)
 
     def durable_status(self, run_id, resume_token, *, include_logs=False):  # noqa: ANN001
         del resume_token
@@ -1417,7 +1437,7 @@ def test_unreachable_durable_fence_expires_exactly_at_twice_the_configured_age(
     )
 
     def abandon(after: timedelta):  # noqa: ANN202
-        return cli._abandon_if_expired(
+        return cli._settle_fence(
             record, per_run=False, reporter=Reporter(), now=created + after
         )
 
@@ -1430,8 +1450,10 @@ def test_unreachable_durable_fence_expires_exactly_at_twice_the_configured_age(
 def test_automatic_prune_never_asks_a_target_but_clean_does(
     durable_env, monkeypatch, capsys
 ):
-    """The prune after a run abandons an expired run that needs no target, and leaves a
-    durable one alone rather than make that run wait on another device. `clean` asks."""
+    """The prune after a run settles an expired run that needs no target, and leaves a
+    durable one alone rather than make that run wait on another device. `clean` asks.
+    An untransferred run that was not durable is abandoned but, with no proof that its
+    command ended, still holds its own target, and only that one: OTHER stays usable."""
     state = durable_env["state"]
     _set_transfer_mode(durable_env, "none")
     durable_env["remote_project"].mkdir()
@@ -1448,30 +1470,241 @@ def test_automatic_prune_never_asks_a_target_but_clean_does(
     )
     fake = transports["TEST"]
     fake.unreachable = False
-    asked: list[str] = []
-    real_status = fake.durable_status
-
-    def counted_status(run_id, resume_token, *, include_logs=False):  # noqa: ANN001
-        asked.append(run_id)
-        return real_status(run_id, resume_token, include_logs=include_logs)
-
-    monkeypatch.setattr(fake, "durable_status", counted_status)
     _set_transfer_mode(durable_env, "safe")
     capsys.readouterr()
 
     # Neither fence names OTHER, so only the prune that follows this run sees them.
     assert main(["run", "OTHER", "--", *LONG_JOB]) == EXIT_OK
 
-    assert asked == []
-    assert _run_fences(state) == {durable_run}
-    assert f"stale_run_abandoned run_id={plain}" in capsys.readouterr().err
+    assert fake.peeks == []
+    assert _run_fences(state) == {durable_run, plain}
+    err = capsys.readouterr().err
+    assert f"stale_run_abandoned run_id={plain}" in err and "target_hold=true" in err
+    assert _summary(state, plain)["completion_state"] == "abandoned"
 
     fake.finish(durable_run)
     assert main(["clean"]) == EXIT_OK
-    assert asked == [durable_run]
-    assert _run_fences(state) == set()
+    assert fake.peeks == [durable_run]
+    assert _run_fences(state) == {plain}
     assert fake.cleanup_calls == 1
     assert _summary(state, durable_run)["completion_state"] == "abandoned"
+
+
+def _expired_untransferred_durable_run(durable_env, monkeypatch, *, days: float):
+    state = durable_env["state"]
+    _set_transfer_mode(durable_env, "none")
+    durable_env["remote_project"].mkdir()
+    transports = _install_concurrent(monkeypatch)
+    _, run_id = _launch(state, ["run", "--durable", "TEST", "--", *LONG_JOB])
+    (fence,) = (state / "hazards" / "project").glob("*/runs/*.json")
+    _age_fence(fence, days)
+    transports["TEST"].unreachable = False
+    return transports["TEST"], run_id, fence
+
+
+def test_settling_owns_the_run_so_a_recovery_cannot_start_meanwhile(
+    durable_env, monkeypatch, capsys
+):
+    """Settling takes the run's lock before it asks the target, so a `resume` that
+    starts while it waits for the answer cannot take the run and finalize it too."""
+    fake, run_id, fence = _expired_untransferred_durable_run(durable_env, monkeypatch, days=8)
+    fake.finish(run_id)
+    resumed: list[bool] = []
+
+    def resume_starts_meanwhile() -> None:
+        if resumed:
+            return
+        try:
+            ProjectLock(f"proj1 untransferred run {run_id}", "TEST", run_id=run_id).acquire()
+        except LockError:
+            resumed.append(False)
+        else:
+            resumed.append(True)
+
+    for name in ("durable_peek", "durable_status"):
+        real = getattr(fake, name)
+
+        def asked(*args, _real=real, **kwargs):  # noqa: ANN002, ANN003
+            resume_starts_meanwhile()
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(fake, name, asked)
+
+    assert main(["clean"]) == EXIT_OK
+
+    assert resumed == [False]
+    assert not fence.exists() and fake.cleanup_calls == 1
+
+
+def test_resume_finalizing_a_checkpoint_keeps_a_concurrent_settle_out(
+    durable_env, monkeypatch, capsys
+):
+    """`resume` finishing a finalization checkpoint owns the run while it does; a
+    settle that starts then keeps its hands off instead of abandoning the run and
+    cleaning up the target record under it."""
+    state = durable_env["state"]
+    transports = _install_concurrent(monkeypatch)
+    _, run_id = _launch(state, ["run", "--durable", "TEST", "--", *LONG_JOB])
+    (fence,) = _project_fences(state)
+    _age_fence(fence, 8)
+    fake = transports["TEST"]
+    fake.unreachable = False
+    fake.finish(run_id)
+    summary_path = state / "runs" / run_id / "summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary.update(completion_state="finalization_complete", terminal=False, exit_code=0,
+                   command_exit_code=0, command_started=True)
+    summary_path.write_text(json.dumps(summary), encoding="utf-8")
+    real_read = cli.read_unknown_completion_hazard
+    settled: list[str] = []
+
+    def settle_starts_meanwhile(*args, **kwargs):  # noqa: ANN002, ANN003
+        if not settled:
+            settled.append("started")
+            main(["clean"])
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "read_unknown_completion_hazard", settle_starts_meanwhile)
+    capsys.readouterr()
+
+    assert main(["resume", run_id]) == EXIT_OK
+
+    assert settled == ["started"]
+    err = capsys.readouterr().err
+    assert "stale_run_abandoned" not in err
+    assert _summary(state, run_id)["completion_state"] == "complete"
+    assert fake.cleanup_calls == 1
+
+
+@pytest.mark.parametrize("answer", ["helper-error", "foreign-status"])
+def test_a_target_answer_that_proves_nothing_waits_out_the_grace(
+    durable_env, monkeypatch, capsys, answer
+):
+    """Only the target saying the job ended, or holding no state for it, settles a
+    durable run on day 8. A failing status helper or an answer about another run proves
+    neither, so the run waits out twice the age like an unreachable target."""
+    transports, run_id, fence = _detached_durable_run(durable_env, monkeypatch, days=8)
+    fake = transports["TEST"]
+    if answer == "helper-error":
+        def broken(*_args, **_kwargs):  # noqa: ANN002, ANN003
+            # What either SSH transport raises when the target's helper fails.
+            raise cli.DurableStateError("durable status failed: ModuleNotFoundError")
+
+        monkeypatch.setattr(fake, "durable_status", broken)
+        monkeypatch.setattr(fake, "durable_peek", lambda *_a, **_k: (_ for _ in ()).throw(
+            TransportError("durable peek failed: ModuleNotFoundError")))
+    else:
+        fake.runs[run_id]["run_id"] = "another-run"
+    capsys.readouterr()
+
+    assert main(["run", "OTHER", "--", *LONG_JOB]) == EXIT_INTERNAL
+
+    assert "stale_run_kept" in capsys.readouterr().err
+    assert _project_fences(durable_env["state"]) == [fence]
+    assert fake.cleanup_calls == 0
+
+
+def test_an_ambiguous_failure_waits_out_the_grace_and_is_never_cleaned_up(
+    durable_env, monkeypatch, capsys
+):
+    """A target that reports an ambiguous failure (its supervisor vanished or it
+    rebooted) does not know whether the job ended: the run waits out twice the age,
+    and its target record, the only evidence, is never cleaned up."""
+    transports, run_id, fence = _detached_durable_run(durable_env, monkeypatch, days=8)
+    fake = transports["TEST"]
+    fake.runs[run_id].update(state="failed", ambiguous=True)
+
+    assert main(["run", "OTHER", "--", *LONG_JOB]) == EXIT_INTERNAL
+    assert _project_fences(durable_env["state"]) == [fence]
+
+    _age_fence(fence, 14)
+    assert main(["run", "OTHER", "--", *LONG_JOB]) == EXIT_OK
+    resolution = _summary(durable_env["state"], run_id)["unknown_resolution"]
+    assert (resolution["end"], resolution["pending"]) == ("unconfirmed", ["confirm_end"])
+    assert main(["clean"]) == EXIT_OK
+    assert fake.cleanup_calls == 0
+
+
+def test_a_target_cleanup_that_fails_is_retried_by_later_sweeps(
+    durable_env, monkeypatch, capsys
+):
+    fake, run_id, fence = _expired_untransferred_durable_run(durable_env, monkeypatch, days=8)
+    fake.finish(run_id)
+    attempts: list[str] = []
+
+    def cleanup(run, token):  # noqa: ANN001
+        del token
+        attempts.append(run)
+        if len(attempts) <= 2:  # the first sweep, both tries
+            raise TransportError("injected connection loss during cleanup")
+        return {"cleaned": True}
+
+    monkeypatch.setattr(fake, "durable_cleanup", cleanup)
+
+    assert main(["clean"]) == EXIT_OK
+    assert not fence.exists()
+    assert _summary(durable_env["state"], run_id)["unknown_resolution"]["pending"] \
+        == ["target_cleanup"]
+    assert main(["clean"]) == EXIT_OK
+    assert len(attempts) == 3
+    assert _summary(durable_env["state"], run_id)["unknown_resolution"]["pending"] == []
+
+
+def test_a_dry_run_clean_never_changes_target_state(durable_env, monkeypatch, capsys):
+    """`clean --dry-run` asks durable targets with the read-only peek: the status read
+    records a vanished supervisor's run as failed, which a preview must not do."""
+    fake, run_id, fence = _expired_untransferred_durable_run(durable_env, monkeypatch, days=30)
+    status_reads: list[str] = []
+    real_status = fake.durable_status
+
+    def counted(run, token, **kwargs):  # noqa: ANN001, ANN003
+        status_reads.append(run)
+        return real_status(run, token, **kwargs)
+
+    monkeypatch.setattr(fake, "durable_status", counted)
+
+    assert main(["clean", "--dry-run"]) == EXIT_OK
+
+    assert status_reads == []
+    assert fake.peeks == [run_id]
+    assert fence.exists()
+
+
+def test_the_target_peek_writes_nothing(tmp_path: Path):
+    """The helper's peek reports a run whose supervisor is gone as such, and leaves its
+    record as it was; status, by contrast, records it as failed."""
+    helper = Path(cli.__file__).with_name("_durable_runner.py")
+    root = tmp_path / "target-state"
+    missing = _helper_call(helper, "peek", "--state-root", str(root), "--run-id", "missing",
+                           "--resume-token", "token")
+    assert missing.returncode == 0 and json.loads(missing.stdout)["present"] is False
+
+    spec = _target_spec(root, "run-p", "token-p")
+    assert _helper_call(helper, "launch", "--state-root", str(root),
+                        input_bytes=json.dumps(spec).encode()).returncode == 0
+    status_path = root / "durable-runs" / "run-p" / "status.json"
+    deadline = time.monotonic() + 5
+    while json.loads(status_path.read_text(encoding="utf-8")).get("state") != "complete":
+        assert time.monotonic() < deadline, "durable supervisor did not finish"
+        time.sleep(0.05)
+    record = json.loads(status_path.read_text(encoding="utf-8"))
+    dead_pid = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead_pid.wait()
+    record.update(state="running", supervisor_pid=dead_pid.pid)
+    status_path.write_text(json.dumps(record), encoding="utf-8")
+    before = status_path.read_bytes()
+
+    peek = _helper_call(helper, "peek", "--state-root", str(root), "--run-id", "run-p",
+                        "--resume-token", "token-p")
+
+    assert peek.returncode == 0, peek.stderr
+    answer = json.loads(peek.stdout)
+    assert answer["present"] is True and answer["supervisor_alive"] is False
+    assert answer["status"]["state"] == "running"
+    assert status_path.read_bytes() == before
+    status = _helper_call(helper, "status", "--state-root", str(root), "--run-id", "run-p",
+                          "--resume-token", "token-p")
+    assert json.loads(status.stdout)["state"] == "failed"
 
 
 def _helper_call(helper: Path, *args: str, input_bytes: bytes | None = None):

@@ -1041,6 +1041,32 @@ def _status(root: Path, run_id: str, token: str, include_logs: bool) -> dict[str
     return status
 
 
+def _peek(root: Path, run_id: str, token: str) -> dict[str, Any]:
+    """The run's durable state as it stands, read without changing anything.
+
+    ``present`` is false only when no record of the run exists under the state root.
+    Otherwise the authenticated status is returned as recorded, with
+    ``supervisor_alive`` for a run not yet ended: whether its supervisor is still
+    running in this boot. ``status`` would record a dead supervisor's run as failed;
+    this leaves that to it. Anything unreadable or inauthentic raises.
+    """
+    if not _run_dir(root, run_id).exists():
+        return {"schema": SCHEMA, "run_id": run_id, "present": False}
+    _rdir, _spec, status = _load_authenticated(root, run_id, token)
+    alive = None
+    if status.get("state") in {"launching", "pending", "running"}:
+        alive = (status.get("boot_marker") == _boot_marker()
+                 and bool(_pid_alive(status.get("supervisor_pid"))))
+        if not alive:
+            # As in _status: the supervisor may have recorded its end and exited in
+            # between, so read the record again before calling it dead.
+            _rdir, _spec, status = _load_authenticated(root, run_id, token)
+            if status.get("state") not in {"launching", "pending", "running"}:
+                alive = None
+    return {"schema": SCHEMA, "run_id": run_id, "present": True, "status": status,
+            "supervisor_alive": alive}
+
+
 def _cleanup(root: Path, run_id: str, token: str) -> dict[str, Any]:
     rdir = _run_dir(root, run_id)
     if not rdir.exists():
@@ -1075,6 +1101,10 @@ def _parser() -> argparse.ArgumentParser:
     status.add_argument("--run-id", required=True)
     status.add_argument("--resume-token", required=True)
     status.add_argument("--include-logs", action="store_true")
+    peek = sub.add_parser("peek")
+    peek.add_argument("--state-root", required=True)
+    peek.add_argument("--run-id", required=True)
+    peek.add_argument("--resume-token", required=True)
     cleanup = sub.add_parser("cleanup")
     cleanup.add_argument("--state-root", required=True)
     cleanup.add_argument("--run-id", required=True)
@@ -1093,6 +1123,8 @@ def main(argv: list[str] | None = None) -> int:
             payload = _launch(root, sys.stdin.buffer.read(MAX_SPEC_BYTES + 1))
         elif args.operation == "status":
             payload = _status(root, args.run_id, args.resume_token, args.include_logs)
+        elif args.operation == "peek":
+            payload = _peek(root, args.run_id, args.resume_token)
         elif args.operation == "cleanup":
             payload = _cleanup(root, args.run_id, args.resume_token)
         else:

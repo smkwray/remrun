@@ -300,3 +300,20 @@ def test_prune_removes_a_runs_idle_empty_lock_folders_and_nothing_else(tmp_path:
     assert fresh_folder.is_dir() and held_folder.is_dir() and project.root.is_dir()
     assert (held_folder / "whole.lock").is_dir()
     lock_folder(idle)  # the run's lock can still be taken afterwards
+
+
+def test_a_runs_lock_folders_go_with_its_journal_entry(tmp_path: Path):
+    """`clean --older-than` deletes a run's journal entry at once; its lock folders,
+    found only through that entry, go with it rather than being left for good."""
+    run_id = "20260101T000000Z-MACBOX-proj-aaaaaa"
+    (tmp_path / "runs" / run_id).mkdir(parents=True)
+    (tmp_path / "runs" / run_id / "summary.json").write_text(
+        json.dumps({"run_id": run_id, "project_id": "proj"}))
+    lock = ProjectLock(f"proj commit run {run_id}", "MACBOX", state_root=tmp_path,
+                       run_id=run_id).acquire()
+    lock.release()  # just released: not yet idle for an hour
+
+    prune_state(POLICY, state_root=tmp_path, older_than_days=0)
+
+    assert not (tmp_path / "runs" / run_id).exists()
+    assert not lock.root.exists()

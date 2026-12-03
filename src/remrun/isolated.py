@@ -50,6 +50,8 @@ from .state import (
     RetentionPolicy,
     UnknownCompletionHazardError,
     _safe_component,
+    abandoned_at,
+    abandonment,
     conflict_dir,
     default_state_root,
     per_run_completion_fences,
@@ -479,9 +481,12 @@ def _verdict(
     only that target's transport may act on it (``other-target`` otherwise): two device
     names can share one registry folder. A failed removal may be retried at once; a
     retained tree, or one orphaned by a crash before its run finished, only after
-    ``[logging] failed_log_retention_days`` (``retention`` until then). An ``active``
-    tree whose controller may still be seeding it stays (``seeding``), and so does one
-    whose run holds its completion fence, and with it any output lease (``fenced``). The
+    ``[logging] failed_log_retention_days`` (``retention`` until then), counted for an
+    abandoned run from its abandonment. An ``active`` tree whose controller may still be
+    seeding it stays (``seeding``), and so does one whose run holds its completion fence,
+    and with it any output lease (``fenced``), one whose run was abandoned before its
+    target confirmed the job ended (``abandoned-unconfirmed``: the job may still write
+    there), and one whose run's summary does not parse (``summary-unreadable``). The
     fence is read after the controller is proven gone, since a controller publishes its
     fence before it exits. A fence that does not parse raises.
     """
@@ -503,6 +508,13 @@ def _verdict(
     # Any project's run on this target may own the record; its fence is checked.
     if read_unknown_completion_hazard(record["project_id"], run_id=record["run_id"]):
         return record, "fenced"
+    try:
+        summary = read_json(run_dir(record["run_id"]) / "summary.json")
+    except (OSError, ValueError):
+        return record, "summary-unreadable"
+    resolution = abandonment(summary)
+    if resolution is not None and "confirm_end" in (resolution.get("pending") or []):
+        return record, "abandoned-unconfirmed"
     if record.get("state") != "remove_failed":
         try:
             created = datetime.strptime(
@@ -510,7 +522,7 @@ def _verdict(
             ).replace(tzinfo=timezone.utc)
         except ValueError:
             return None, None
-        if created > cutoff:
+        if max(created, abandoned_at(summary) or created) > cutoff:
             return record, "retention"
     return record, None
 

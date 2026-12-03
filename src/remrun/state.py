@@ -7,6 +7,7 @@ import re
 import secrets
 import shutil
 import stat
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -424,33 +425,33 @@ def write_unknown_completion_hazard(
     if created_at is not None and (not isinstance(created_at, str) or not created_at):
         raise ValueError("created_at must be a non-empty string")
 
+    if outputs is not None and not per_run:
+        raise ValueError("only a per-run fence can lease outputs")
     fence_run = run_id if per_run else None
-    current = read_unknown_completion_hazard(project_id, state_root, run_id=fence_run)
-    if current is not None:
-        if current["run_id"] == run_id and current["target"] == target:
-            return current
-        path = unknown_completion_hazard_path(project_id, state_root, run_id=fence_run)
-        raise UnknownCompletionHazardError(
-            f"project {project_id!r} already has an unknown-completion hazard "
-            f"for run {current['run_id']!r} at {path}"
+    with _fence_guard(project_id, state_root):
+        current = read_unknown_completion_hazard(project_id, state_root, run_id=fence_run)
+        if current is not None:
+            if current["run_id"] == run_id and current["target"] == target:
+                return current
+            path = unknown_completion_hazard_path(project_id, state_root, run_id=fence_run)
+            raise UnknownCompletionHazardError(
+                f"project {project_id!r} already has an unknown-completion hazard "
+                f"for run {current['run_id']!r} at {path}"
+            )
+        record: dict[str, Any] = {
+            "version": 1,
+            "project_id": project_id,
+            "target": target,
+            "run_id": run_id,
+            "created_at": created_at or utc_now_iso(),
+            "completion_state": "unknown",
+        }
+        if outputs is not None:
+            record["outputs"] = list(outputs)
+        write_json(
+            unknown_completion_hazard_path(project_id, state_root, run_id=fence_run), record
         )
-
-    record: dict[str, Any] = {
-        "version": 1,
-        "project_id": project_id,
-        "target": target,
-        "run_id": run_id,
-        "created_at": created_at or utc_now_iso(),
-        "completion_state": "unknown",
-    }
-    if outputs is not None:
-        if not per_run:
-            raise ValueError("only a per-run fence can lease outputs")
-        record["outputs"] = list(outputs)
-    write_json(
-        unknown_completion_hazard_path(project_id, state_root, run_id=fence_run), record
-    )
-    return record
+        return record
 
 
 def clear_unknown_completion_hazard(
@@ -459,20 +460,32 @@ def clear_unknown_completion_hazard(
     state_root: Path | None = None,
     *,
     per_run: bool = False,
+    expected: dict[str, Any] | None = None,
 ) -> bool:
     """Clear a hazard only when its validated record names ``run_id``.
 
-    ``per_run`` clears that run's own fence. Returns ``False`` for an absent record or
-    run-id mismatch. Malformed records raise and remain byte-for-byte intact.
+    ``per_run`` clears that run's own fence. With ``expected``, only that exact record
+    is cleared. The record is read again and removed under the project's lock-table
+    guard, which every fence write also holds, so a fence published meanwhile under the
+    same name is never removed. Returns ``False`` for an absent record or a mismatch.
+    Malformed records raise and remain byte-for-byte intact.
     """
     if not isinstance(run_id, str) or not run_id:
         raise ValueError("run_id must be a non-empty string")
     fence_run = run_id if per_run else None
-    current = read_unknown_completion_hazard(project_id, state_root, run_id=fence_run)
-    if current is None or current["run_id"] != run_id:
-        return False
-    unknown_completion_hazard_path(project_id, state_root, run_id=fence_run).unlink()
-    return True
+    with _fence_guard(project_id, state_root):
+        current = read_unknown_completion_hazard(project_id, state_root, run_id=fence_run)
+        if current is None or current["run_id"] != run_id or (
+            expected is not None and current != expected
+        ):
+            return False
+        unknown_completion_hazard_path(project_id, state_root, run_id=fence_run).unlink()
+        return True
+
+
+def _fence_guard(project_id: str, state_root: Path | None):  # noqa: ANN202
+    """The guard of the project's lock table, which every fence write and clear holds."""
+    return ProjectLock(project_id, "", state_root).guarded()
 
 
 def per_run_completion_fences(
@@ -490,7 +503,15 @@ def per_run_completion_fences(
             raise UnknownCompletionHazardError(
                 f"unknown-completion hazard is unreadable at {path}: {type(exc).__name__}"
             ) from exc
-        fences.append(_validate_unknown_completion_hazard(data, project_id=project_id, path=path))
+        record = _validate_unknown_completion_hazard(data, project_id=project_id, path=path)
+        if unknown_completion_hazard_path(
+            project_id, state_root, run_id=record["run_id"]
+        ) != path:
+            raise UnknownCompletionHazardError(
+                f"per-run completion fence at {path} names run {record['run_id']!r}, which "
+                "is stored under another name"
+            )
+        fences.append(record)
     return fences
 
 
@@ -570,6 +591,10 @@ def run_lock_key(project_id: str, kind: str, run_id: str) -> str:
 # A run's own lock folder, once empty and left alone this long, is removed by pruning.
 RUN_LOCK_IDLE_SECONDS = 3600
 
+# Lock-table guards this process holds, by guard path and thread: a holder may take its
+# own guard again (a fence write inside a lock acquisition, say) without deadlocking.
+_HELD_GUARDS: set[tuple[str, int]] = set()
+
 
 class ProjectLock:
     """Filesystem lock keyed by project and optional write scope.
@@ -584,14 +609,16 @@ class ProjectLock:
     the lock, guards a remote command that may still be running. ``abandon_expired``,
     given the hazard, abandons it when it has been unresolved too long and returns
     whether it did; it runs under the lock table's guard, so it must not wait on the
-    network.
+    network. A lock taken to settle exactly the hazard ``settling`` may reclaim dead
+    holders despite it: settling that hazard is the point.
     """
 
     def __init__(self, project_id: str, target: str, state_root: Path | None = None,
                  scope: str | None = None, *, run_id: str | None = None,
                  adopt_dead_run: bool = False,
                  report: Callable[..., None] | None = None,
-                 abandon_expired: Callable[[dict[str, Any]], object] | None = None) -> None:
+                 abandon_expired: Callable[[dict[str, Any]], object] | None = None,
+                 settling: dict[str, Any] | None = None) -> None:
         root = state_root or default_state_root()
         self.state_root = root
         self.root = lock_folder(project_id, root)
@@ -609,6 +636,7 @@ class ProjectLock:
         self.adopt_dead_run = adopt_dead_run
         self.report = report
         self.abandon_expired = abandon_expired
+        self.settling = settling
 
     @contextmanager
     def _staged_guard_record(self) -> Iterator[Path]:
@@ -711,12 +739,20 @@ class ProjectLock:
             pass
 
     @contextmanager
-    def guarded(self) -> Iterator[None]:
-        """Hold the lock table's guard: no lock of this project is taken meanwhile."""
+    def guarded(self, *, reentrant: bool = True) -> Iterator[None]:
+        """Hold the lock table's guard: no lock of this project is taken meanwhile.
+        A thread that already holds it holds it on, unless not ``reentrant``: taking a
+        lock always takes the guard afresh."""
+        key = (str(self.guard), threading.get_ident())
+        if reentrant and key in _HELD_GUARDS:
+            yield
+            return
         self._acquire_guard()
+        _HELD_GUARDS.add(key)
         try:
             yield
         finally:
+            _HELD_GUARDS.discard(key)
             self._release_guard()
 
     def _lock_info(self, path: Path) -> dict[str, object]:
@@ -780,6 +816,12 @@ class ProjectLock:
                 return False, f"holder pid {pid} has exited; another process now has it"
         return alive, f"holder pid {pid} is {'running' if alive else 'not running'}"
 
+    def possibly_held(self) -> bool:
+        """Whether any of this table's locks has a holder not provably gone."""
+        whole = self.root / "whole.lock"
+        paths = ([whole] if whole.exists() else []) + self._conflicting_scope_locks()
+        return any(self._holder_liveness(self._lock_info(p))[0] is not False for p in paths)
+
     def live_holder_run_ids(self) -> set[str]:
         """Run ids recorded by this project's locks whose holder pid is running."""
         whole = self.root / "whole.lock"
@@ -842,6 +884,8 @@ class ProjectLock:
                 self.abandon_expired(hazard)
             ):
                 hazard = read_unknown_completion_hazard(self.project_id, self.state_root)
+            if hazard is not None and hazard == self.settling:
+                hazard = None  # this acquisition owns the run in order to settle it
             hazard_note = None if hazard is None else (
                 f"unknown-completion hazard for run {hazard['run_id']} is recorded; "
                 "prove that command ended, then `remrun resolve-unknown "
@@ -883,8 +927,7 @@ class ProjectLock:
         )
 
     def _acquire_once(self) -> None:
-        self._acquire_guard()
-        try:
+        with self.guarded(reentrant=False):
             whole = self.root / "whole.lock"
             conflicts = ([whole] if whole.exists() else []) + self._conflicting_scope_locks()
             if conflicts and not self._adopt_exact_dead_run(conflicts):
@@ -914,8 +957,6 @@ class ProjectLock:
                 # ``info.json.tmp``) is its own: remove the whole directory.
                 shutil.rmtree(self.path, ignore_errors=True)
                 raise
-        finally:
-            self._release_guard()
 
     def acquire(self, wait_seconds: float = 0.0) -> "ProjectLock":
         """Take the lock, polling up to ``wait_seconds`` while a running holder has it."""
@@ -1041,12 +1082,25 @@ def _dir_size(path: Path) -> int:
     return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
 
 
-def _abandoned_at(summary: object) -> datetime | None:
-    """When remrun abandoned the run whose summary this is; ``None`` if it did not."""
+def abandonment(summary: object) -> dict[str, Any] | None:
+    """The record of remrun abandoning the run whose summary this is, or ``None``.
+
+    Its ``pending`` lists what abandoning still owes: ``release_grant``,
+    ``target_cleanup``, or ``confirm_end`` (a durable run abandoned without the target
+    confirming that its job ended). Its ``end`` is ``confirmed`` or ``unconfirmed``.
+    """
     if not isinstance(summary, dict) or summary.get("completion_state") != "abandoned":
         return None
     resolution = summary.get("unknown_resolution")
     if not isinstance(resolution, dict) or resolution.get("action") != "abandoned":
+        return None
+    return resolution
+
+
+def abandoned_at(summary: object) -> datetime | None:
+    """When remrun abandoned the run whose summary this is; ``None`` if it did not."""
+    resolution = abandonment(summary)
+    if resolution is None:
         return None
     try:
         when = datetime.strptime(resolution["resolved_at"], "%Y-%m-%dT%H:%M:%SZ")
@@ -1056,10 +1110,12 @@ def _abandoned_at(summary: object) -> datetime | None:
 
 
 def _idle_run_lock_folders(
-    run_id: str, summary: object, root: Path, now: datetime
+    run_id: str, summary: object, root: Path, now: datetime, *, any_age: bool = False
 ) -> list[Path]:
     """The run's own lock folders (``run_lock_key``) that are empty and have been left
-    alone for ``RUN_LOCK_IDLE_SECONDS``. A project's own lock folder is never one."""
+    alone for ``RUN_LOCK_IDLE_SECONDS``, or, with ``any_age`` (its journal entry is going,
+    after which they could no longer be found), at all. A project's own lock folder is
+    never one."""
     if not isinstance(summary, dict):
         return []
     project_id = summary.get("project_id")
@@ -1073,8 +1129,10 @@ def _idle_run_lock_folders(
     for kind in ("none", "commit", "cancel"):
         folder = lock_folder(run_lock_key(project_id, kind, run_id), root)
         try:
-            if (now.timestamp() - folder.stat().st_mtime < RUN_LOCK_IDLE_SECONDS
-                    or any(folder.iterdir())):
+            if any(folder.iterdir()) or (
+                not any_age
+                and now.timestamp() - folder.stat().st_mtime < RUN_LOCK_IDLE_SECONDS
+            ):
                 continue
         except OSError:
             continue
@@ -1134,14 +1192,10 @@ def prune_state(
         ts = parse_run_timestamp(d.name)
         age_days = (now - ts).days if ts else None
         summary = read_json(d / "summary.json")
+        resolution = abandonment(summary)
+        if resolution is not None and resolution.get("pending"):
+            continue  # what abandoning still owes is retried from this record
         failed = run_is_failed(summary)
-        for folder in _idle_run_lock_folders(d.name, summary, root, now):
-            if not dry_run:
-                try:
-                    folder.rmdir()  # refused, harmlessly, if a lock was taken there meanwhile
-                except OSError:
-                    continue
-            report.details.append(f"remove {folder.relative_to(root).as_posix()} (idle run lock)")
 
         delete_whole = False
         trim_heavy = False
@@ -1152,14 +1206,22 @@ def prune_state(
         else:
             # An abandoned run is aged from its abandonment, so that `resume` and
             # `resolve-unknown` can still say what became of it.
-            abandoned_at = _abandoned_at(summary)
-            if abandoned_at is not None:
-                age_days = (now - abandoned_at).days
+            since = abandoned_at(summary)
+            if since is not None:
+                age_days = (now - since).days
             heavy_days = policy.failed_log_days if failed else policy.full_log_days
             if age_days is not None and age_days > policy.summary_days:
                 delete_whole = True
             elif age_days is not None and age_days > heavy_days:
                 trim_heavy = True
+
+        for folder in _idle_run_lock_folders(d.name, summary, root, now, any_age=delete_whole):
+            if not dry_run:
+                try:
+                    folder.rmdir()  # refused, harmlessly, if a lock was taken there meanwhile
+                except OSError:
+                    continue
+            report.details.append(f"remove {folder.relative_to(root).as_posix()} (idle run lock)")
 
         if delete_whole:
             report.bytes_freed += _dir_size(d)
