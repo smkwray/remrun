@@ -3395,7 +3395,10 @@ def _run_locked(
                 "terminal": False, **verify_fields, "plan": plan.as_dict(),
             }
 
+            setup_invoked = False
+
             def dispatch_setup(invoke: Callable[[], ExecResult]) -> ExecResult:
+                nonlocal setup_invoked
                 fence = _publish_completion_fence(
                     reporter=reporter, plan=plan, run_id=run_id,
                     summary_path=summary_path, started_at=started_at, verified=verified,
@@ -3416,6 +3419,7 @@ def _run_locked(
                         work.dispatched = False
 
                 try:
+                    setup_invoked = True
                     result = invoke()
                 except GuardFinalizationError as exc:
                     if exc.command_started is False:
@@ -3453,7 +3457,10 @@ def _run_locked(
                 return EXIT_INFRA
             # A transport consumes/releases a supplied lease when its bootstrap
             # helper returns.  Make the holder agree before any pre-dispatch
-            # failure can be finalized by the outer cleanup.
+            # failure can be finalized by the outer cleanup. A bootstrap that found
+            # its environment ready never ran setup, so the lease is still unconsumed
+            # and stays with the holder for the command (or for outer cleanup).
+            used_existing_guard = used_existing_guard and setup_invoked
             if used_existing_guard:
                 memory_reservation = None
                 if memory_reservation_ref is not None:

@@ -1748,6 +1748,46 @@ def test_an_environment_named_before_per_setup_folders_is_still_used(commit_env)
     assert not list(env["venvs"].glob("proj1-*"))
 
 
+@pytest.mark.skipif(os.name != "posix", reason="the local memory-admission helper is POSIX")
+@pytest.mark.parametrize("operation", ["commit run", "bootstrap only"])
+def test_bootstrap_legacy_env_preserves_memory_reservation(commit_env, operation):
+    """After an upgrade refreshes the target's helper, setup finds the environment from
+    before per-setup folders already ready and never runs. The memory-guard slot reserved
+    for setup is then still unconsumed: it must serve the command or be released, never be
+    dropped. On a one-slot target a dropped reservation refuses every guarded run until
+    it expires, so an immediate second invocation proves nothing was left behind."""
+    from remrun import _posix_telemetry as telemetry
+
+    env = commit_env
+    _bootstrap_project(env)
+    config = env["project"] / "do" / "remrun" / "remrun.toml"
+    declared = config.read_text(encoding="utf-8")
+    config.write_text(declared.replace(
+        'venv_layout = "external"\n', 'venv_layout = "external"\nvenv_name = "proj1"\n'
+    ), encoding="utf-8")
+    assert main(["bootstrap", "LOCAL_SIM"]) == EXIT_OK  # sets up `proj1` itself
+    config.write_text(declared, encoding="utf-8")
+    total_bytes, _available = telemetry._host_memory()
+    devices = env["defaults"].parent / "devices.toml"
+    devices.write_text(
+        devices.read_text(encoding="utf-8")
+        + "\n[git_sync]\nremote_memory_limit_mib = 256\n"
+        + "\n[devices.LOCAL_SIM.memory_guard]\nschema = 3\n"
+        + f"command_limit_fraction = {(512.25 * 1024**2) / total_bytes!r}\n"
+        + f"host_reserve_fraction = {(15.75 * 1024**2) / total_bytes!r}\n",
+        encoding="utf-8",
+    )
+    (helper,) = (env["target_state"] / "bootstrap").glob("remrun_bootstrap_v1.py")
+    helper.write_text(helper.read_text(encoding="utf-8") + "\n# older\n", encoding="utf-8")
+
+    for name in ("a", "b"):
+        if operation == "commit run":
+            assert _commit_run(env, f"out/{name}.txt", name)[0] == EXIT_OK
+            assert (env["project"] / "out" / f"{name}.txt").read_text() == name
+        else:
+            assert main(["bootstrap", "LOCAL_SIM"]) == EXIT_OK
+
+
 # --- the target's --input cache ---------------------------------------------------------
 
 _SEED = bytes(range(256)) * 4096  # 1 MiB, standing in for a large batch seed
