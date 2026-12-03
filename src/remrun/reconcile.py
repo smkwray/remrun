@@ -26,7 +26,7 @@ from .transfer_plan import (
     diff_remote_changes,
     entries_same,
 )
-from .state import LockError, directory_identity, local_write_lock
+from .state import NO_FILE_IDENTITY, LockError, directory_identity, local_write_lock
 from .transport import (
     BaseTransport, PullDestination, TransportError, file_identity, make_local_parents,
     transfer_batches,
@@ -831,12 +831,14 @@ def completion_manifest(
     include_paths: list[str] | tuple[str, ...],
     pre_remote_manifest: Manifest,
 ) -> Manifest:
-    """The remote tree as the command left it, for ``postrun_pullback`` to deliver later.
+    """The remote tree as it stands now, for ``postrun_pullback`` to deliver later.
 
-    Each file the command changed carries a strong hash where the target can compute
-    one, so a later pullback installs exactly those bytes: a file changed on the target
-    since then fails verification instead of being delivered. A file that cannot be
-    hashed keeps no hash and is handled by the pullback as usual.
+    Callers capture it when they first see the command's completion, which can be long
+    after it exited: changes made in between are part of it. Each file changed since
+    launch carries a strong hash where the target can compute one, so a later pullback
+    installs exactly those bytes: a file changed on the target after the capture fails
+    verification instead of being delivered. A file that cannot be hashed keeps no
+    hash and is handled by the pullback as usual.
     """
     post = _remote_manifest(transport, remote_root, excludes, hash_below_bytes, include_paths)
     changed, _ = diff_remote_changes(pre_remote_manifest, post)
@@ -854,8 +856,9 @@ def checkout_refusal(local_root: Path, checkout: object) -> str | None:
     """Why ``local_root`` may not receive a run's outputs, or None when it may.
 
     ``checkout`` is the directory identity (``state.directory_identity``) recorded when
-    the run launched. A missing directory, or another directory now at the same path,
-    is refused: outputs go only into the checkout the run came from.
+    the run launched. A missing directory, another directory now at the same path, or
+    an identity that cannot tell directories apart is refused: outputs go only into
+    the checkout the run came from.
     """
     if not isinstance(checkout, str):
         return f"pullback refused: the run recorded no identity for its checkout {local_root}"
@@ -863,6 +866,13 @@ def checkout_refusal(local_root: Path, checkout: object) -> str | None:
         current = directory_identity(local_root)
     except OSError:
         return f"pullback refused: saved checkout {local_root} is missing"
+    if NO_FILE_IDENTITY in checkout or NO_FILE_IDENTITY in current:
+        # Every directory on such a filesystem has this identity, so a replacement
+        # would pass: refuse rather than accept an identity that proves nothing.
+        return (
+            f"pullback refused: the filesystem of {local_root} reports no inode numbers, "
+            "so the checkout cannot be identified"
+        )
     if current != checkout:
         return (
             f"pullback refused: {local_root} is no longer the checkout this run was "
@@ -1046,15 +1056,16 @@ def postrun_pullback(
                     continue
                 _backup_local(local_root, rel, backup_root, backup_below_bytes)  # rollback snapshot
                 expected = local_now if local_now and local_now.sha256 else pre_local_manifest.get(rel)
+                # The checkout is re-checked once the bytes are local, right before the
+                # rename that installs them: a transfer can outlast the checkout.
                 pulls[rel] = PullDestination(
                     expected, conflict_remote_root / rel, identity, incoming=remote_entry,
+                    before_install=require_checkout,
                 )
             _save_remote_copies(transport, remote_root, conflict_remote_root, saves)
             result.conflicts.extend(saves)
             for rel in pulls:
                 make_local_parents(local_root, rel, require_checkout)
-            if pulls:
-                require_checkout()
             outcomes = (
                 transport.pull_files(remote_root, local_root, list(pulls), destinations=pulls)
                 if pulls else {}

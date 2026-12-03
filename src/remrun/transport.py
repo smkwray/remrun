@@ -1492,6 +1492,10 @@ class PullDestination:
     # The target's manifest entry for the download. Bytes that disagree with its size
     # or hash are refused before anything is installed; its mtime is applied exactly.
     incoming: FileEntry | None = None
+    # Runs once the bytes are local, immediately before each rename that would install
+    # them; raising refuses the install and discards the download. A pullback checks
+    # here that its tree is still the checkout the run launched from.
+    before_install: Callable[[], None] | None = None
 
     @classmethod
     def snapshot(cls, path: Path) -> PullDestination:
@@ -1504,10 +1508,15 @@ class PullDestination:
         entry = FileEntry(path.name, "file", info.st_size, info.st_mtime_ns, sha256_file(path))
         return cls(entry, identity=_stat_identity(info))
 
+    def _ready(self) -> None:
+        if self.before_install is not None:
+            self.before_install()
+
     def install(self, tmp: Path, dest: Path, incoming: str) -> str:
         size = tmp.stat().st_size
         if self.expected is None:
             try:
+                self._ready()
                 _install_output_no_replace(tmp, dest)
                 return "pulled"
             except FileExistsError:
@@ -1530,6 +1539,7 @@ class PullDestination:
                     if entries_same(self.expected, now) and (
                         self.expected.sha256 is not None or _stat_identity(info) == self.identity
                     ):
+                        self._ready()
                         os.replace(tmp, dest)
                         return "pulled"
         except FileNotFoundError:

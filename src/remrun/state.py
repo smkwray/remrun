@@ -829,6 +829,10 @@ def local_write_lock(
     return ProjectLock(f"{key} local writes", "local", state_root, report=report)
 
 
+# Marks a directory identity that cannot tell directories apart (inode number 0).
+NO_FILE_IDENTITY = "without file identity"
+
+
 def directory_identity(path: Path) -> str:
     """A directory's filesystem identity: its device and inode.
 
@@ -844,9 +848,8 @@ def directory_identity(path: Path) -> str:
         return f"dev {info.st_dev} ino {info.st_ino}"
     # The filesystem reports no file identity, so its directories cannot be told
     # apart: they all share one identity. Conservative for the write lock (unrelated
-    # projects there serialize their writes), and on such a filesystem a directory
-    # replaced at the same path cannot be detected.
-    return f"dev {info.st_dev} without file identity"
+    # projects there serialize their writes); output delivery refuses it.
+    return f"dev {info.st_dev} {NO_FILE_IDENTITY}"
 
 
 # --- retention ---------------------------------------------------------------

@@ -5171,7 +5171,11 @@ def _finalize_durable_run(
             summary["guidance"] = (
                 f"outputs remain at {outputs} on {plan.target.name}; {restore}recover them "
                 f"by hand and clear the fence with `remrun resolve-unknown {run_id} "
-                "--confirmed-ended`"
+                "--confirmed-ended`. Clearing the fence leaves this run's durable record, "
+                f"the `durable-runs/{run_id}` folder under `{plan.target.state_root}` on "
+                f"{plan.target.name}: no remrun command removes it afterwards, and it counts "
+                "toward that target's limit on durable runs, so delete it by hand once the "
+                "outputs are recovered"
             )
             reporter.event("pullback_refused", run_id=run_id, guidance=summary["guidance"])
         write_json(summary_path, summary)

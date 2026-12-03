@@ -1073,10 +1073,15 @@ class _ScriptedRemote:
     def remote_join(self, root: str, rel: str) -> str:
         return f"{root}/{rel}"
 
-    def pull_files(self, remote_root: str, local_root: Path, rel_paths, **kwargs):  # noqa: ANN001
+    def pull_files(self, remote_root: str, local_root: Path, rel_paths, *,  # noqa: ANN001
+                   destinations=None):  # noqa: ANN001
         for rel in rel_paths:
             self.pulls.append(rel)
-            (local_root / rel).parent.mkdir(parents=True, exist_ok=True)
+            # Install as the transport does: into an existing directory, after the
+            # destination's own final check.
+            destination = (destinations or {}).get(rel)
+            if destination is not None and destination.before_install is not None:
+                destination.before_install()
             (local_root / rel).write_bytes(self.files[rel])
         return dict.fromkeys(rel_paths, "pulled")
 
@@ -1660,7 +1665,7 @@ def test_pullback_rechecks_checkout_after_wait_for_write_lock(tmp_path, monkeypa
         yield
 
     monkeypatch.setattr(reconcile_module, "_local_writes", removed_while_waiting)
-    with pytest.raises(TransportError, match="pullback refused"):
+    with pytest.raises(TransportError, match="is missing"):
         postrun_pullback(
             transport=transport, local_root=local, remote_root=remote, excludes=[],
             hash_below_bytes=1000, pre_remote_manifest=pre.remote_manifest,
@@ -1716,3 +1721,64 @@ def test_pull_never_recreates_a_checkout_removed_after_its_last_check(tmp_path, 
         )
     assert not local.exists()
     assert not (local.with_name("archived") / rel).exists()
+
+
+def test_checkout_swapped_while_a_file_transfers_receives_nothing(tmp_path, monkeypatch):
+    # The swap lands after every check made before the transfer, while the bytes are
+    # still arriving: the identity check at the final rename is what refuses it.
+    import remrun.transport as transport_module
+
+    local, remote, transport, backup = setup(tmp_path)
+    pre = reconcile(local, remote, transport, backup)
+    launched = directory_identity(local)
+    (Path(remote) / "result.txt").write_text("remote result")
+    archived = local.with_name("archived")
+    real_shutil = transport_module.shutil
+
+    class SwapDuringTransfer:
+        def __getattr__(self, name):
+            return getattr(real_shutil, name)
+
+        def copyfile(self, src, dst, *args, **kwargs):
+            if not archived.exists():
+                local.rename(archived)
+                local.mkdir()
+            return real_shutil.copyfile(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(transport_module, "shutil", SwapDuringTransfer())
+    with pytest.raises(TransportError, match="no longer the checkout"):
+        postrun_pullback(
+            transport=transport, local_root=local, checkout=launched, remote_root=remote,
+            excludes=[], hash_below_bytes=1000, pre_remote_manifest=pre.remote_manifest,
+            pre_local_manifest=pre.local_manifest, backup_root=backup,
+            conflict_remote_root=tmp_path / "conflicts",
+        )
+    assert list(local.iterdir()) == []
+    assert not (archived / "result.txt").exists()
+
+
+def test_pullback_refuses_a_checkout_its_filesystem_cannot_identify(tmp_path, monkeypatch):
+    # With inode number 0 every directory on the filesystem looks the same, so a
+    # replacement would pass the identity check: nothing is delivered at all.
+    local, remote, transport, backup = setup(tmp_path)
+    pre = reconcile(local, remote, transport, backup)
+    (Path(remote) / "result.txt").write_text("remote result")
+    resolved = local.resolve()
+    real_stat = Path.stat
+
+    def no_inode(self, *args, **kwargs):
+        info = real_stat(self, *args, **kwargs)
+        if self != resolved:
+            return info
+        return os.stat_result((info.st_mode, 0, *tuple(info)[2:]))
+
+    monkeypatch.setattr(Path, "stat", no_inode)
+    launched = directory_identity(local)
+    with pytest.raises(TransportError, match="reports no inode numbers"):
+        postrun_pullback(
+            transport=transport, local_root=local, checkout=launched, remote_root=remote,
+            excludes=[], hash_below_bytes=1000, pre_remote_manifest=pre.remote_manifest,
+            pre_local_manifest=pre.local_manifest, backup_root=backup,
+            conflict_remote_root=tmp_path / "conflicts",
+        )
+    assert not (local / "result.txt").exists()
