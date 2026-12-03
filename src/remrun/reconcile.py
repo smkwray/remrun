@@ -27,7 +27,7 @@ from .transfer_plan import (
     entries_same,
 )
 from .state import LockError, local_write_lock
-from .transport import BaseTransport, PullConflict, PullDestination, TransportError
+from .transport import BaseTransport, PullDestination, TransportError, file_identity
 
 # How long a phase waits while another live remrun process writes into the same local
 # tree (see ``state.local_write_lock``). A holder whose process has exited is reclaimed
@@ -452,6 +452,7 @@ def preflight_reconcile(
     prev_local: Manifest | None,
     prev_remote: Manifest | None,
     backup_root: Path,
+    conflict_remote_root: Path,
     backup_below_bytes: int = 0,
     progress: Callable[[int, int, dict[str, int]], None] | None = None,
     is_fallback: bool = False,
@@ -469,7 +470,8 @@ def preflight_reconcile(
     outward but may not pull or delete anything locally while candidate selection
     is still in progress. Returns converged manifests to serve as pre-run baselines.
     Local pulls and deletes hold the local tree's write lock; ``report`` receives
-    its wait and reclaim events.
+    its wait and reclaim events. A pull that finds its local file changed after the
+    plan keeps the download under ``conflict_remote_root`` and reports a conflict.
     """
     result = ReconcileResult()
 
@@ -670,6 +672,7 @@ def preflight_reconcile(
     # lock against the manifest it was planned from; one that changed since is left as
     # it is, and the final pair check below reports it, so the run does not start.
     local_actions = [item for item in actions if item.action in (PULL, DELETE_LOCAL)]
+    saved: set[str] = set()
     if local_actions:
         with _local_writes(local_root, report):
             for item in local_actions:
@@ -683,6 +686,7 @@ def preflight_reconcile(
                     # re-touches a path Syncthing is actively watching, which is how remrun
                     # ends up racing the delivery it was trying to stay clear of. This is
                     # the same guard postrun_pullback already applies; see below.
+                    identity = file_identity(local_path)
                     if _already_converged(local_path, remote_manifest.get(item.path)):
                         result.skipped_identical.append(item.path)
                     elif not _local_moved(local_path, local_manifest.get(item.path)):
@@ -690,13 +694,16 @@ def preflight_reconcile(
                         # wrong pull is recoverable (no-op when the file is new or over
                         # the backup size cap).
                         _backup_local(local_root, item.path, backup_root, backup_below_bytes)
-                        try:
-                            outcome = transport.pull_file(
-                                remote_path, local_path,
-                                destination=PullDestination(local_manifest.get(item.path)),
-                            )
-                        except PullConflict:
-                            pass  # The final pair check below reports the changed path.
+                        outcome = transport.pull_file(
+                            remote_path, local_path, destination=PullDestination(
+                                local_manifest.get(item.path),
+                                conflict_remote_root / item.path, identity,
+                            ),
+                        )
+                        # A conflict keeps the download aside; the final pair check
+                        # below reports the changed path.
+                        if outcome == "conflict":
+                            saved.add(item.path)
                         else:
                             paths = result.skipped_identical if outcome == "skipped" else result.pulled
                             paths.append(item.path)
@@ -779,10 +786,10 @@ def preflight_reconcile(
                     continue
             except (TransportError, NotImplementedError, OSError, ValueError):
                 pass  # Unavailable identity keeps the conflict.
-        result.conflicts.append(ClassifiedPath(
-            rel, "preflight-changed", ABORT_CONFLICT,
-            "the final preflight file pair is divergent or could not be verified; retry reconciliation",
-        ))
+        why = "the final preflight file pair is divergent or could not be verified; retry reconciliation"
+        if rel in saved:
+            why += f"; the target's version is saved at {conflict_remote_root / rel}"
+        result.conflicts.append(ClassifiedPath(rel, "preflight-changed", ABORT_CONFLICT, why))
     return result
 
 
@@ -930,6 +937,7 @@ def postrun_pullback(
             # delivered the identical bytes during/after the run. If local already == the remote output,
             # SKIP the pull — that avoids an unnecessary overwrite that races Syncthing's own delivery
             # (the temp-orphan / sync-conflict source). Idempotent external-writer behavior.
+            identity = file_identity(local_path)
             local_now = _fresh_local_entry(
                 local_path, hash_if_size=remote_entry.size)
             if local_now is not None and entries_same(local_now, remote_entry):
@@ -952,7 +960,8 @@ def postrun_pullback(
             _backup_local(local_root, rel, backup_root, backup_below_bytes)  # rollback snapshot
             expected = local_now if local_now and local_now.sha256 else pre_local_manifest.get(rel)
             outcome = transport.pull_file(
-                remote_path, local_path, destination=PullDestination(expected, conflict_remote_root / rel),
+                remote_path, local_path,
+                destination=PullDestination(expected, conflict_remote_root / rel, identity),
             )
             if outcome == "conflict":
                 result.conflicts.append(rel)

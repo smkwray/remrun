@@ -3083,6 +3083,7 @@ def _run_locked(
                 prev_local=prev_local,
                 prev_remote=prev_remote,
                 backup_root=backup_root,
+                conflict_remote_root=conflict_dir(run_id) / "remote",
                 backup_below_bytes=policy.backup_below_bytes,
                 progress=report_preflight_progress,
                 is_fallback=is_fallback,

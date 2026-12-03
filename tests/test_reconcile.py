@@ -64,7 +64,8 @@ def test_preflight_does_not_rehash_untouched_large_historical_file(tmp_path, mon
     local, remote_root, transport, backup = setup(tmp_path)
     (local / "large.bin").write_bytes(b"unchanged content")
     kwargs = dict(transport=transport, local_root=local, remote_root=remote_root,
-                  excludes=[], hash_below_bytes=1, backup_root=backup)
+                  excludes=[], hash_below_bytes=1, backup_root=backup,
+                  conflict_remote_root=backup.parent / "remote")
     first = preflight_reconcile(**kwargs, prev_local=None, prev_remote=None)
     assert not first.has_conflicts
     monkeypatch.setattr(transport, "hash_file", lambda *_args: pytest.fail("untouched historical file"))
@@ -102,7 +103,7 @@ def reconcile(local, remote_root, transport, backup, prev_local=None, prev_remot
         hash_below_bytes=1_000_000,
         prev_local=prev_local,
         prev_remote=prev_remote,
-        backup_root=backup,
+        backup_root=backup, conflict_remote_root=backup.parent / "remote",
     )
 
 
@@ -136,7 +137,7 @@ def test_preflight_force_includes_declared_lock_input_over_global_exclude(tmp_pa
         hash_below_bytes=1_000_000,
         prev_local=None,
         prev_remote=None,
-        backup_root=backup,
+        backup_root=backup, conflict_remote_root=backup.parent / "remote",
         include_paths=("uv.lock",),
     )
 
@@ -158,7 +159,7 @@ def test_bootstrap_input_target_edit_cannot_overwrite_controller(tmp_path: Path)
         hash_below_bytes=1_000_000,
         prev_local=None,
         prev_remote=None,
-        backup_root=backup,
+        backup_root=backup, conflict_remote_root=backup.parent / "remote",
         include_paths=("uv.lock",),
     )
     (Path(remote_root) / "uv.lock").write_text("target-tampered", encoding="utf-8")
@@ -171,7 +172,7 @@ def test_bootstrap_input_target_edit_cannot_overwrite_controller(tmp_path: Path)
         hash_below_bytes=1_000_000,
         prev_local=first.local_manifest,
         prev_remote=first.remote_manifest,
-        backup_root=backup,
+        backup_root=backup, conflict_remote_root=backup.parent / "remote",
         include_paths=("uv.lock",),
     )
 
@@ -192,7 +193,7 @@ def test_bootstrap_input_missing_on_target_is_repaired_from_controller(tmp_path:
         hash_below_bytes=1_000_000,
         prev_local=None,
         prev_remote=None,
-        backup_root=backup,
+        backup_root=backup, conflict_remote_root=backup.parent / "remote",
         include_paths=("uv.lock",),
     )
     (Path(remote_root) / "uv.lock").unlink()
@@ -205,7 +206,7 @@ def test_bootstrap_input_missing_on_target_is_repaired_from_controller(tmp_path:
         hash_below_bytes=1_000_000,
         prev_local=first.local_manifest,
         prev_remote=first.remote_manifest,
-        backup_root=backup,
+        backup_root=backup, conflict_remote_root=backup.parent / "remote",
         include_paths=("uv.lock",),
     )
 
@@ -239,7 +240,7 @@ def test_fallback_preflight_refuses_local_pull_without_mutation(tmp_path: Path):
         hash_below_bytes=1_000_000,
         prev_local=None,
         prev_remote=None,
-        backup_root=backup,
+        backup_root=backup, conflict_remote_root=backup.parent / "remote",
         is_fallback=True,
     )
 
@@ -263,7 +264,7 @@ def test_fallback_preflight_refuses_local_delete_without_mutation(tmp_path: Path
         hash_below_bytes=1_000_000,
         prev_local=first.local_manifest,
         prev_remote=first.remote_manifest,
-        backup_root=backup,
+        backup_root=backup, conflict_remote_root=backup.parent / "remote",
         is_fallback=True,
     )
 
@@ -302,7 +303,7 @@ def test_preflight_reports_planned_counts_and_bounded_progress(tmp_path: Path):
         hash_below_bytes=1_000_000,
         prev_local=None,
         prev_remote=None,
-        backup_root=backup,
+        backup_root=backup, conflict_remote_root=backup.parent / "remote",
         progress=lambda completed, total, counts: events.append(
             (completed, total, counts.copy())
         ),
@@ -558,7 +559,7 @@ def test_preflight_guard_fails_closed_when_remote_hash_is_unavailable(tmp_path: 
         hash_below_bytes=1024,          # below the file size => manifests carry no sha256
         prev_local=None,
         prev_remote=None,
-        backup_root=backup,
+        backup_root=backup, conflict_remote_root=backup.parent / "remote",
     )
     assert res.pulled == ["big.bin"]
     assert res.skipped_identical == []
@@ -770,6 +771,7 @@ def _reconcile_unhashed(local, remote_root, transport, backup, prev_local, prev_
         transport=transport, local_root=local, remote_root=remote_root,
         excludes=["node_modules/**"], hash_below_bytes=0,
         prev_local=prev_local, prev_remote=prev_remote, backup_root=backup,
+        conflict_remote_root=backup.parent / "remote",
     )
 
 
@@ -980,7 +982,8 @@ def test_push_guard_byte_limit_refuses_before_creating_the_remote_root(tmp_path:
     res = preflight_reconcile(
         transport=t, local_root=local, remote_root=remote_root, excludes=[],
         hash_below_bytes=1_000_000, prev_local=None, prev_remote=None,
-        backup_root=backup, max_push_files=100, max_push_bytes=1000,
+        backup_root=backup,
+        conflict_remote_root=backup.parent / "remote", max_push_files=100, max_push_bytes=1000,
     )
 
     assert res.push_refused is not None and res.push_refused.refused
@@ -998,7 +1001,8 @@ def test_push_guard_at_the_limit_still_pushes(tmp_path: Path):
     res = preflight_reconcile(
         transport=t, local_root=local, remote_root=remote_root, excludes=[],
         hash_below_bytes=1_000_000, prev_local=None, prev_remote=None,
-        backup_root=backup, max_push_files=2, max_push_bytes=2,
+        backup_root=backup,
+        conflict_remote_root=backup.parent / "remote", max_push_files=2, max_push_bytes=2,
     )
 
     assert res.push_refused is None
@@ -1016,7 +1020,8 @@ def test_push_guard_counts_only_the_push_not_the_whole_tree(tmp_path: Path):
     res = preflight_reconcile(
         transport=t, local_root=local, remote_root=remote_root, excludes=[],
         hash_below_bytes=1_000_000, prev_local=first.local_manifest,
-        prev_remote=first.remote_manifest, backup_root=backup, max_push_files=1,
+        prev_remote=first.remote_manifest, backup_root=backup,
+        conflict_remote_root=backup.parent / "remote", max_push_files=1,
     )
 
     assert res.push_refused is None and res.pushed == ["f0.txt"]
@@ -1462,3 +1467,61 @@ def test_pullback_rechecks_after_download(tmp_path, monkeypatch, before, deliver
     else:
         assert result.conflicts == ["out"] and result.next_baseline is None
         assert (conflict / "out").read_bytes() == b"incoming"
+
+
+def _edit_during_download(monkeypatch, source: Path, dest: Path, edit: bytes) -> None:
+    """While ``source`` downloads, rewrite ``dest`` and set its mtime back."""
+    import shutil
+
+    copy = shutil.copyfile
+    planned = dest.stat().st_mtime_ns
+
+    def deliver(src, dst, **kwargs):
+        result = copy(src, dst, **kwargs)
+        if Path(src) == source:
+            dest.write_bytes(edit)
+            os.utime(dest, ns=(planned, planned))
+        return result
+
+    monkeypatch.setattr(shutil, "copyfile", deliver)
+
+
+def test_pullback_keeps_a_same_size_edit_of_an_unhashed_file(tmp_path, monkeypatch):
+    """Above the hash threshold a planned file is known by size and mtime alone. An
+    edit during the download that keeps both is still a local change: the ctime and
+    file identity recorded before the check expose it, so it is never overwritten."""
+    local, root, transport, backup = setup(tmp_path)
+    dest = local / "out"
+    dest.write_bytes(b"original")
+    pre = reconcile(local, root, transport, backup)
+    source = Path(root) / "out"
+    source.write_bytes(b"remote output")
+    _edit_during_download(monkeypatch, source, dest, b"my edits")
+    conflict = tmp_path / "conflict"
+    result = postrun_pullback(
+        transport=transport, local_root=local, remote_root=root, excludes=[],
+        hash_below_bytes=1, pre_remote_manifest=pre.remote_manifest,
+        pre_local_manifest=build_manifest(local, [], hash_below_bytes=1),
+        backup_root=backup, conflict_remote_root=conflict,
+    )
+    assert dest.read_bytes() == b"my edits"
+    assert result.conflicts == ["out"] and not result.pulled and result.next_baseline is None
+    assert (conflict / "out").read_bytes() == b"remote output"
+
+
+def test_preflight_keeps_the_download_that_met_a_local_edit(tmp_path, monkeypatch):
+    """Preflight pulls a newer target file; the local copy changes mid-download. The
+    local edit stays, the run is refused, and the target's bytes are kept aside."""
+    local, root, transport, backup = setup(tmp_path)
+    dest = local / "data.txt"
+    dest.write_bytes(b"synced")
+    first = reconcile(local, root, transport, backup)
+    source = Path(root) / "data.txt"
+    source.write_bytes(b"newer on the target")
+    _edit_during_download(monkeypatch, source, dest, b"edited")
+    result = reconcile(local, root, transport, backup, first.local_manifest, first.remote_manifest)
+    saved = backup.parent / "remote" / "data.txt"
+    assert dest.read_bytes() == b"edited" and not result.pulled
+    assert [c.path for c in result.conflicts] == ["data.txt"]
+    assert str(saved) in result.conflicts[0].reason
+    assert saved.read_bytes() == b"newer on the target"

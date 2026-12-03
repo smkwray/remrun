@@ -1423,12 +1423,32 @@ class PullConflict(TransportError):
     """The destination changed while the remote bytes were in flight."""
 
 
+def _stat_identity(info: os.stat_result) -> tuple[int, ...]:
+    # POSIX ctime cannot be set back by a writer, so an edit that restores size and
+    # mtime still changes it.
+    ctime = (info.st_ctime_ns,) if os.name == "posix" else ()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, *ctime)
+
+
+def file_identity(path: Path) -> tuple[int, ...] | None:
+    """The identity of the file at ``path`` now, or None when nothing is there."""
+    try:
+        return _stat_identity(path.lstat())
+    except FileNotFoundError:
+        return None
+
+
 @dataclass(frozen=True)
 class PullDestination:
-    """Local state authorized by the plan, and where to save a conflicting download."""
+    """Local state authorized by the plan, and where to save a conflicting download.
+
+    An ``expected`` entry without a hash cannot prove content, so replacing it also
+    requires ``identity``, taken (``file_identity``) before the plan inspected the file.
+    """
 
     expected: FileEntry | None
     conflict_copy: Path | None = None
+    identity: tuple[int, ...] | None = None
 
     @classmethod
     def snapshot(cls, path: Path) -> PullDestination:
@@ -1438,7 +1458,8 @@ class PullDestination:
             return cls(None)
         if not stat.S_ISREG(info.st_mode):
             raise PullConflict(f"pull destination is not a regular file: {path}")
-        return cls(FileEntry(path.name, "file", info.st_size, info.st_mtime_ns, sha256_file(path)))
+        entry = FileEntry(path.name, "file", info.st_size, info.st_mtime_ns, sha256_file(path))
+        return cls(entry, identity=_stat_identity(info))
 
     def install(self, tmp: Path, dest: Path, incoming: str) -> str:
         size = tmp.stat().st_size
@@ -1463,7 +1484,9 @@ class PullDestination:
                         and info.st_mtime_ns == after.st_mtime_ns and info.st_ctime_ns == after.st_ctime_ns):
                     if digest == incoming:
                         return "skipped"
-                    if entries_same(self.expected, now):
+                    if entries_same(self.expected, now) and (
+                        self.expected.sha256 is not None or _stat_identity(info) == self.identity
+                    ):
                         os.replace(tmp, dest)
                         return "pulled"
         except FileNotFoundError:
