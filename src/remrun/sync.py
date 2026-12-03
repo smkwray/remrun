@@ -46,7 +46,8 @@ from .transfer_plan import (
     ClassifiedPath, compare_manifests,
 )
 from .transport import (
-    PullDestination, TransportError, make_local_parents, make_transport, transfer_batches,
+    PullDestination, TransferIncomplete, TransportError, make_local_parents, make_transport,
+    transfer_batches,
 )
 
 # Exit codes mirror cli.py.
@@ -461,19 +462,35 @@ def run_sync_result(config: RemrunConfig, *, arg: str, device_name: str,
                 # recreates a missing local root: only the levels beneath it are made.
                 for rel in batch:
                     make_local_parents(mapping.local_root, rel)
-                outcomes = transport.pull_files(remote_root, mapping.local_root, batch,
-                                                destinations=destinations)
+                failure: TransferIncomplete | None = None
+                try:
+                    outcomes = transport.pull_files(remote_root, mapping.local_root, batch,
+                                                    destinations=destinations)
+                except TransferIncomplete as exc:  # still report what landed
+                    failure, outcomes = exc, exc.outcomes
                 groups = {"pulled": result.pulled, "skipped": result.skipped,
                           "conflict": result.conflicts}
                 for rel in batch:
-                    groups[outcomes[rel]].append(rel)
+                    if outcomes.get(rel) in groups:
+                        groups[outcomes[rel]].append(rel)
+                if failure is not None:
+                    raise failure
             if pushes:
                 transport.ensure_remote_dir(remote_root)
                 refused: set[str] = set()
                 for batch in transfer_batches([p.path for p in pushes], local_m):
                     # A target file that changed since the plan stays as it is: a conflict.
-                    outcomes = transport.push_files(mapping.local_root, remote_root, batch,
-                                                    expected=remote_m)
+                    try:
+                        outcomes = transport.push_files(mapping.local_root, remote_root, batch,
+                                                        expected=remote_m)
+                    except TransferIncomplete as exc:  # still report what landed
+                        result.pushed.extend(
+                            rel for rel in batch if exc.outcomes.get(rel) == "pushed"
+                        )
+                        result.conflicts.extend(
+                            rel for rel in batch if exc.outcomes.get(rel) == "conflict"
+                        )
+                        raise
                     refused.update(rel for rel in batch if outcomes[rel] == "conflict")
                 result.conflicts.extend(sorted(refused))
                 pushes = [item for item in pushes if item.path not in refused]

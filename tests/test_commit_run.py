@@ -819,11 +819,11 @@ def test_tree_is_removed_only_after_a_clean_pullback(commit_env, monkeypatch):
     assert _summary(env["state"], run_id)["work"]["state"] == "retained"
     assert len(_work_dirs(env)) == 1
 
-    def broken_pull(self, remote_path, local_path, **kwargs):  # noqa: ANN001
+    def broken_pull(self, remote_root, local_root, rel_paths, **kwargs):  # noqa: ANN001
         raise TransportError("injected pull failure")
 
-    real_pull, real_work_tree = LocalSimTransport.pull_file, LocalSimTransport.work_tree
-    monkeypatch.setattr(LocalSimTransport, "pull_file", broken_pull)
+    real_pull, real_work_tree = LocalSimTransport.pull_files, LocalSimTransport.work_tree
+    monkeypatch.setattr(LocalSimTransport, "pull_files", broken_pull)
     status, run_id = _launch(env["state"], [
         "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
         *_py(_write("out/r2.txt", "lost?")),
@@ -842,7 +842,7 @@ def test_tree_is_removed_only_after_a_clean_pullback(commit_env, monkeypatch):
         "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/r2.txt", "--",
         *_py("print(1)"),
     ]) == (EXIT_CONFLICT, None)
-    monkeypatch.setattr(LocalSimTransport, "pull_file", real_pull)
+    monkeypatch.setattr(LocalSimTransport, "pull_files", real_pull)
     assert main(["resolve-unknown", run_id, "--confirmed-ended"]) == EXIT_OK
     assert _lease_fences(env) == {}
 
@@ -903,15 +903,15 @@ def test_an_overlap_while_the_holder_saves_a_conflict_says_to_wait(
     would release the lease while the holder is still delivering."""
     env = commit_env
     local_copy = env["project"] / "out" / "keep.txt"
-    real_pull = LocalSimTransport.pull_file
+    real_pull = LocalSimTransport.pull_files
     seen: list[str] = []
 
-    def pull(self, remote_path, local_path, **kwargs):  # noqa: ANN001, ANN003
-        if "conflicts" in Path(local_path).parts and not seen:
+    def pull(self, remote_root, local_root, rel_paths, **kwargs):  # noqa: ANN001, ANN003
+        if "conflicts" in Path(local_root).parts and not seen:
             seen.append(_overlapping_refusal(env, capsys))
-        return real_pull(self, remote_path, local_path, **kwargs)
+        return real_pull(self, remote_root, local_root, rel_paths, **kwargs)
 
-    monkeypatch.setattr(LocalSimTransport, "pull_file", pull)
+    monkeypatch.setattr(LocalSimTransport, "pull_files", pull)
     code = (
         _write("out/keep.txt", "remote result")
         + f";pathlib.Path({str(local_copy)!r}).write_text('local edit')"
@@ -932,10 +932,10 @@ def test_an_overlap_with_an_ended_holder_says_how_to_release_its_lease(
     """An ended run's kept lease never clears by itself: waiting would wait forever."""
     env = commit_env
 
-    def broken_pull(self, remote_path, local_path, **kwargs):  # noqa: ANN001, ANN003
+    def broken_pull(self, remote_root, local_root, rel_paths, **kwargs):  # noqa: ANN001, ANN003
         raise TransportError("injected pull failure")
 
-    monkeypatch.setattr(LocalSimTransport, "pull_file", broken_pull)
+    monkeypatch.setattr(LocalSimTransport, "pull_files", broken_pull)
     status, holder = _launch(env["state"], [
         "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
         *_py(_write("out/r.txt", "kept")),
@@ -2363,10 +2363,10 @@ def test_durable_commit_pullback_failure_records_the_process_exit(
     transports["TEST"].unreachable = False
     transports["TEST"].finish(run_id)
 
-    def broken_pull(self, remote_path, local_path, **kwargs):  # noqa: ANN001, ANN003
+    def broken_pull(self, remote_root, local_root, rel_paths, **kwargs):  # noqa: ANN001, ANN003
         raise TransportError("injected pull failure")
 
-    monkeypatch.setattr(LocalSimTransport, "pull_file", broken_pull)
+    monkeypatch.setattr(LocalSimTransport, "pull_files", broken_pull)
     status = main(["resume", run_id])
     assert status == 3  # EXIT_TRANSFER
     summary = _summary(env["state"], run_id)

@@ -578,7 +578,7 @@ def test_ctrl_c_during_preflight_returns_130_and_terminalizes_not_started_receip
     def interrupt_push(*_args, **_kwargs):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(LocalSimTransport, "push_file", interrupt_push)
+    monkeypatch.setattr(LocalSimTransport, "push_files", interrupt_push)
     try:
         code = main([
             "run", "LOCAL_SIM", "--", "python", "-c",
@@ -4379,3 +4379,35 @@ def test_summary_counts_outputs_already_delivered_identically(env, capsys):
               if line.startswith("{")]
     (final,) = [event for event in events if event["event"] == "summary"]
     assert (final["files_pulled_post"], final["files_skipped_identical_post"]) == (1, 1)
+
+
+def test_failed_pullback_summary_lists_exactly_what_landed(env, monkeypatch, capsys):
+    """The first output lands and the second fails verification. The failure summary
+    and event say which landed and which failed, so a retry that finds the first one
+    already in place is not mistaken for a delivery nobody recorded."""
+    import remrun.reconcile as reconcile_module
+
+    listed = reconcile_module._remote_manifest
+    second = env["remote_proj"] / "b.txt"
+
+    def then_corrupt(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        entries = listed(*args, **kwargs)
+        if "b.txt" in entries and second.read_text() == "second":
+            mtime = second.stat().st_mtime_ns
+            second.write_text("SECOND")  # same size and mtime, other bytes
+            os.utime(second, ns=(mtime, mtime))
+        return entries
+
+    monkeypatch.setattr(reconcile_module, "_remote_manifest", then_corrupt)
+    job = "import pathlib; pathlib.Path('a.txt').write_text('first'); pathlib.Path('b.txt').write_text('second')"
+    assert main(["run", "LOCAL_SIM", "--json", "--", "python", "-c", job]) == 3
+    (summary_path,) = (env["state"] / "runs").glob("*/summary.json")
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    settled = summary["pullback_settled"]
+    assert (settled["pulled"], settled["failed"]) == (["a.txt"], ["b.txt"])
+    assert summary["files_pulled_post"] == 1
+    assert (env["proj"] / "a.txt").read_text() == "first" and not (env["proj"] / "b.txt").exists()
+    events = [json.loads(line) for line in capsys.readouterr().err.splitlines()
+              if line.startswith("{")]
+    (failure,) = [event for event in events if event["event"] == "transfer_error"]
+    assert failure["pullback_settled"]["pulled"] == ["a.txt"]

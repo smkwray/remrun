@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -121,7 +122,7 @@ def test_pull_file_streams_to_verified_temp(transport, monkeypatch, tmp_path, fa
             return run(python_argv(command), **kwargs)
 
         dst = kwargs["stdout"]
-        assert Path(dst.name) != destination
+        assert destination.read_bytes() == b"previous"  # the bytes land in a stage first
         if isinstance(transport, SSHPowerShellTransport):
             script = base64.b64decode(command.split("-EncodedCommand ")[1]).decode("utf-16-le")
             assert "OpenStandardOutput" in script and "CopyTo" in script
@@ -140,7 +141,7 @@ def test_pull_file_streams_to_verified_temp(transport, monkeypatch, tmp_path, fa
 
     monkeypatch.setattr(subprocess, "run", local_target)
     if fault:
-        with pytest.raises(TransportError, match="disconnected|digest"):
+        with pytest.raises(TransportError, match="disconnected|disagree"):
             transport.pull_file(str(source), destination)
         assert destination.read_bytes() == b"previous"
     else:
@@ -280,9 +281,11 @@ builtins.open = guarded_open
 
 @pytest.mark.parametrize("operation", ["receive", "metadata", "archive"])
 def test_target_reads_are_bounded(tmp_path, operation):
+    import io
+    import tarfile
+
     from remrun.transport import (
-        _GET_FILE_METADATA_PROG, _MATERIALIZE_INPUT_PROG, _TAR_EXTRACT_PROG,
-        _stdin_header, _tar_bytes_from_local,
+        _GET_FILE_METADATA_PROG, _MATERIALIZE_INPUT_PROG, _TAR_EXTRACT_PROG, _stdin_header,
     )
 
     path = tmp_path / "payload"
@@ -295,8 +298,12 @@ def test_target_reads_are_bounded(tmp_path, operation):
     else:
         root = tmp_path / "extracted"
         program, args = _TAR_EXTRACT_PROG, []
-        stdin = (_stdin_header({"root": str(root), "paths": {path.name: None}})
-                 + _tar_bytes_from_local(tmp_path, [path.name]))
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tf:
+            tf.add(path, arcname=path.name)
+        item = {"size": len(data), "mtime_ns": 1, "mode": 0o644, "plan": None,
+                "sha256": hashlib.sha256(data).hexdigest()}
+        stdin = _stdin_header({"root": str(root), "items": {path.name: item}}) + archive.getvalue()
     proc = subprocess.run([sys.executable, "-c", _READ_GUARD + program, *args],
                           input=stdin, capture_output=True)
     assert proc.returncode == 0, proc.stderr.decode()
@@ -322,8 +329,8 @@ def test_ssh_pull_preserves_concurrent_delivery(transport, tmp_path, monkeypatch
     def remote_metadata(address, command, input_bytes):
         return subprocess.run(python_argv(command), input=input_bytes, capture_output=True)
 
-    def download(remote_path, tmp):
-        tmp.write_bytes(Path(remote_path).read_bytes())
+    def download(remote_path, target):
+        target.write(Path(remote_path).read_bytes())
         dest.write_bytes(edit)
         os.utime(dest, ns=(original_mtime, original_mtime))
 
@@ -348,13 +355,10 @@ def _local_pipe_posix() -> SSHPosixTransport:
     return backend
 
 
-def test_batch_commands_stay_within_the_windows_command_line():
+def test_batch_commands_stay_within_the_windows_command_line(tmp_path):
     """Windows OpenSSH may run a command through cmd.exe (8191 characters). A full
     batch of long nested paths must not lengthen the command: the paths travel on
-    stdin."""
-    import json
-    import tempfile
-
+    stdin, and so does the program."""
     from remrun.transport import _WINDOWS_REMOTE_COMMAND_LINE_LIMIT
 
     backend = SSHPowerShellTransport(Device.from_mapping("winbox", {
@@ -362,26 +366,33 @@ def test_batch_commands_stay_within_the_windows_command_line():
     }))
     backend._address = "example.com"
     names = [f"results/{'nested-output-directory/' * 4}run-{i:03d}-{'x' * 48}.csv" for i in range(64)]
-    commands = []
+    commands, streams = [], []
+    command = backend._python_command
 
-    def remote(argv, input_bytes=None, timeout=None, on_stdout=None):
-        commands.append(argv[-1])
-        return subprocess.CompletedProcess(argv, 0, json.dumps(dict.fromkeys(names, "pushed")).encode())
+    def recorded(*args):
+        commands.append(command(*args))
+        return commands[-1]
 
-    backend._run = remote
-    with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
-        for name in names:
-            (root / name).parent.mkdir(parents=True, exist_ok=True)
-            (root / name).write_bytes(b"x")
-        backend.push_files(root, "C:\\remote", names, expected={})
-        with pytest.raises(TransportError):  # The stub returns no archive.
-            backend.pull_files("C:\\remote", root / "back", names)
+    # A local sink in place of SSH: it swallows the request and answers nothing.
+    sink = tmp_path / "stdin"
+    backend._ssh_base = lambda _address: ["/bin/sh", "-c", f"cat > '{sink}'", "sh"]
+    backend._python_command = recorded
+    for name in names:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(b"x")
+    with pytest.raises(TransportError):
+        backend.push_files(tmp_path, "C:\\remote", names, expected={})
+    streams.append(sink.read_bytes())
+    (tmp_path / "back").mkdir()
+    with pytest.raises(TransportError):
+        backend.pull_files("C:\\remote", tmp_path / "back", names, destinations={})
+    streams.append(sink.read_bytes())
     assert len(commands) == 2
-    for command in commands:
+    for command, stream in zip(commands, streams):
         assert len(command) <= _WINDOWS_REMOTE_COMMAND_LINE_LIMIT
         script = base64.b64decode(command.split("-EncodedCommand ")[1]).decode("utf-16-le")
         assert "nested-output-directory" not in script
+        assert names[-1].encode() in stream  # the paths went on stdin instead
 
 
 def test_batch_push_refuses_a_linked_parent(tmp_path):
@@ -404,9 +415,17 @@ def test_batch_pull_refuses_a_linked_parent(tmp_path):
     outside.mkdir()
     (remote / "a.txt").write_text("a")
     (outside / "secret.txt").write_text("not part of the tree")
-    (remote / "sub").symlink_to(outside, target_is_directory=True)
+    from remrun.manifest import build_manifest
+    from remrun.transport import PullDestination
+
+    listed = {**build_manifest(remote, [], hash_below_bytes=1 << 20),
+              "sub/secret.txt": build_manifest(outside, [], hash_below_bytes=1 << 20)["secret.txt"]}
+    local.mkdir()
     with pytest.raises(TransportError, match="link"):
-        _local_pipe_posix().pull_files(str(remote), local, ["a.txt", "sub/secret.txt"])
+        _local_pipe_posix().pull_files(
+            str(remote), local, ["a.txt", "sub/secret.txt"],
+            destinations={rel: PullDestination(None, incoming=entry) for rel, entry in listed.items()},
+        )
     assert not (local / "sub").exists()
 
 
@@ -422,7 +441,10 @@ def test_batch_push_accepts_only_requested_members(tmp_path, monkeypatch):
     for name in ("a.txt", "b.txt"):
         (local / name).write_text(name)
 
-    def smuggle(root, rel_paths):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def smuggle(root, items):
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode="w") as tf:
             for rel in ["a.txt", "extra.txt", "b.txt"]:
@@ -430,9 +452,10 @@ def test_batch_push_accepts_only_requested_members(tmp_path, monkeypatch):
                 info = tarfile.TarInfo(rel)
                 info.size = len(payload)
                 tf.addfile(info, io.BytesIO(payload))
-        return data.getvalue()
+        data.seek(0)
+        yield data
 
-    monkeypatch.setattr(transport_mod, "_tar_bytes_from_local", smuggle)
+    monkeypatch.setattr(transport_mod, "_tar_source", smuggle)
     with pytest.raises(TransportError, match="unrequested archive member: extra.txt"):
         _local_pipe_posix().push_files(local, str(remote), ["a.txt", "b.txt"], expected={})
     assert not (remote / "extra.txt").exists()
@@ -559,3 +582,94 @@ def test_receivers_reclaim_stages_left_by_earlier_versions(tmp_path):
     lib["booted"] = lambda: time.time() - 10 * 86400
     assert not lib["abandoned"](live, time.time() - 2 * 86400)
     assert lib["abandoned"](live, time.time() - 11 * 86400)
+
+
+@pytest.mark.parametrize("case", ["short length", "signed length", "truncated", "oversized",
+                                  "inflates past the cap", "trailing bytes"])
+def test_program_loader_takes_exactly_one_bounded_frame(case):
+    """The loader runs a program only from one exact frame: eight digits, a newline and
+    that many bytes of one complete zlib stream that inflates within its cap."""
+    import zlib
+
+    from remrun.transport import _PROGRAM_REFUSED, _STDIN_PROGRAM, _program_bytes
+
+    assert subprocess.run([sys.executable, "-S", "-c", _STDIN_PROGRAM],
+                          input=_program_bytes("print('ran')"), capture_output=True).stdout == b"ran\n"
+    body = zlib.compress(b"print('ran')")
+    stdin = {
+        "short length": b"%d\n" % len(body) + body,
+        "signed length": b"+%07d\n" % len(body) + body,
+        "truncated": b"%08d\n" % (len(body) + 10) + body,
+        "oversized": b"99999999\n" + body,
+        "inflates past the cap": (lambda bomb: b"%08d\n" % len(bomb) + bomb)(
+            zlib.compress(b"#" * (5 * 1024 * 1024), 9)),
+        "trailing bytes": b"%08d\n" % (len(body) + 3) + body + b"xyz",
+    }[case]
+    proc = subprocess.run([sys.executable, "-S", "-c", _STDIN_PROGRAM], input=stdin,
+                          capture_output=True)
+    assert proc.returncode == _PROGRAM_REFUSED and proc.stdout == b""
+
+
+def test_transfer_header_requires_the_exact_frame(tmp_path):
+    from remrun.transport import _TAR_CREATE_PROG
+
+    request = json.dumps({"root": str(tmp_path), "paths": []}).encode()
+    for stdin in (b"%d\n" % len(request) + request, b"%08d\n" % (len(request) + 1) + request):
+        proc = subprocess.run([sys.executable, "-c", _TAR_CREATE_PROG], input=stdin,
+                              capture_output=True)
+        assert proc.returncode and b"transfer frame" in proc.stderr
+
+
+@pytest.mark.parametrize("direction", ["push", "pull"])
+def test_archives_stream_through_bounded_controller_memory(tmp_path, direction):
+    """A batch is streamed, never held whole: controller memory stays near the chunk
+    size however large the archive is."""
+    import tracemalloc
+
+    from remrun.manifest import build_manifest
+    from remrun.transport import PullDestination
+
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    for name in ("a.bin", "b.bin"):
+        (src / name).write_bytes(os.urandom(12 * 1024 * 1024))
+    backend = _local_pipe_posix()
+    tracemalloc.start()
+    try:
+        if direction == "push":
+            outcomes = backend.push_files(src, str(dst), ["a.bin", "b.bin"], expected={})
+        else:
+            listed = build_manifest(src, [], hash_below_bytes=1 << 30)
+            outcomes = backend.pull_files(str(src), dst, ["a.bin", "b.bin"], destinations={
+                rel: PullDestination(None, incoming=entry) for rel, entry in listed.items()
+            })
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert set(outcomes.values()) == {"pushed" if direction == "push" else "pulled"}
+    assert all((dst / name).read_bytes() == (src / name).read_bytes() for name in ("a.bin", "b.bin"))
+    assert peak < 8 * 1024 * 1024
+
+
+@pytest.mark.parametrize("case", ["small", "large", "identical"])
+def test_single_and_large_pushes_keep_a_target_edit_made_after_listing(tmp_path, monkeypatch, case):
+    """A push alone in its batch, small or above the batch budget, replaces the target
+    file only while it is still what the listing saw, and reports an identical one."""
+    import remrun.transport as transport_mod
+    from remrun.manifest import build_manifest
+
+    monkeypatch.setattr(transport_mod, "MAX_BATCH_BYTES", 1024)
+    size = 4096 if case == "large" else 16
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+    (local / "a.bin").write_bytes(b"L" * size)
+    (remote / "a.bin").write_bytes(b"R" * size)
+    listed = build_manifest(remote, [], hash_below_bytes=1 << 30)
+    after = b"L" * size if case == "identical" else b"E" * size
+    (remote / "a.bin").write_bytes(after)  # another writer, after the listing
+
+    outcomes = _local_pipe_posix().push_files(local, str(remote), ["a.bin"], expected=listed)
+    assert outcomes == {"a.bin": "skipped" if case == "identical" else "conflict"}
+    assert (remote / "a.bin").read_bytes() == after

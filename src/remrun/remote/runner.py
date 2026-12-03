@@ -570,6 +570,20 @@ def sha256_file(path: str) -> str:
     return digest.hexdigest()
 
 
+def observed_sha256(path: str) -> dict:
+    """One file's SHA-256 with the size and mtime of the very version that was read, so
+    a caller can tell whether it hashed the version it listed."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+        after = os.fstat(stream.fileno())
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise RunnerError(f"{path} changed while it was hashed")
+    return {"sha256": digest.hexdigest(), "size": before.st_size, "mtime_ns": before.st_mtime_ns}
+
+
 def _is_directory_link(path: str) -> bool:
     if os.path.islink(path):
         return True
@@ -4748,7 +4762,7 @@ def legacy_main() -> int:
         sys.stdout.write(json.dumps({"version": 1, "files": files}))
         return 0
     if operation == "hash_file":
-        sys.stdout.write(json.dumps({"sha256": sha256_file(request["path"])}))
+        sys.stdout.write(json.dumps(observed_sha256(request["path"])))
         return 0
     if operation == "work_probe":
         sys.stdout.write(json.dumps(work_probe(request["path"])))

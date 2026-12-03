@@ -208,9 +208,8 @@ def test_remote_to_local_download_uses_clean_child_env_and_keeps_binary_bytes(
 
     monkeypatch.setattr(transport_mod.subprocess, "run", fake_run)
     destination = tmp_path / "output.bin"
-    result = _transport()._remote_to_local_file(
-        "winbox", "pwsh-download", destination,
-    )
+    with destination.open("wb") as target:
+        result = _transport()._remote_to_local_file("winbox", "pwsh-download", target)
 
     kwargs = seen["kwargs"]
     assert isinstance(kwargs, dict)

@@ -18,7 +18,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 from . import __version__
 from .bootstrap import (
@@ -1482,6 +1482,24 @@ def _mode_paths(plan: RunPlan) -> dict[str, list[str]]:
     if plan.transfer_mode == "commit":
         return {"outputs": list(plan.outputs), "inputs": list(plan.inputs)}
     return {}
+
+
+def _settled_pullback(exc: BaseException) -> dict[str, Any]:
+    """What a pullback that stopped part-way had settled, for its summary and event:
+    the exact paths it delivered, found already delivered, kept as conflicts, deleted,
+    and the one it failed on. Empty when the failure carries no such record."""
+    partial = getattr(exc, "partial", None)
+    if partial is None:
+        return {}
+    return {
+        "files_pulled_post": len(partial.pulled),
+        "files_skipped_identical_post": len(partial.skipped_identical),
+        "pullback_settled": {
+            "pulled": partial.pulled, "skipped_identical": partial.skipped_identical,
+            "conflicts": partial.conflicts, "deleted_local": partial.deleted_local,
+            "failed": partial.failed,
+        },
+    }
 
 
 def _kept_lease_guidance(run_id: str, plan: RunPlan, tree: object, why: str) -> str:
@@ -3874,13 +3892,15 @@ def _run_locked(
                 f"the command ended (exit {command_exit_code}) but its outputs were not "
                 f"all returned ({exc})",
             )
-            reporter.event("transfer_error", phase="pullback", message=str(exc))
+            reporter.event("transfer_error", phase="pullback", message=str(exc),
+                           **_settled_pullback(exc))
             reporter.event("output_lease_kept", run_id=run_id, guidance=guidance)
             write_json(summary_path, {
                 "run_id": run_id,
                 "exit_code": failed_exit,
                 "command_exit_code": command_exit_code,
                 "error": str(exc),
+                **_settled_pullback(exc),
                 "guidance": guidance,
                 "phase": "pullback",
                 "completion_state": "finalization_failed",
@@ -3933,12 +3953,14 @@ def _run_locked(
             )
         except TransportError as exc:
             failed_exit = EXIT_GUARD if guard_failed else EXIT_TRANSFER
-            reporter.event("transfer_error", phase="pullback", message=str(exc))
+            reporter.event("transfer_error", phase="pullback", message=str(exc),
+                           **_settled_pullback(exc))
             pullback_summary = {
                 "run_id": run_id,
                 "exit_code": failed_exit,
                 "command_exit_code": command_exit_code,
                 "error": str(exc),
+                **_settled_pullback(exc),
                 "phase": "pullback",
                 "completion_state": "finalization_failed",
                 "command_started": guarded_started,
@@ -5143,11 +5165,14 @@ def _finalize_durable_run(
         if refusal is None and plan.checkout_unavailable:
             refusal = f"pullback refused: saved checkout {root} reappeared during this recovery"
 
-    def delivery_failed(error: str, outputs: str | None = None) -> int:
+    def delivery_failed(
+        error: str, outputs: str | None = None, settled: dict[str, Any] | None = None,
+    ) -> int:
         # The fence, the target's record and the outputs all stay, so a later `resume`
         # retries delivery from this point.
         failed_exit = EXIT_GUARD if guard_failed else EXIT_TRANSFER
-        reporter.event("transfer_error", phase="pullback", message=error)
+        settled = settled or {}
+        reporter.event("transfer_error", phase="pullback", message=error, **settled)
         summary = {
             "run_id": run_id,
             "project_id": plan.project.project_id,
@@ -5158,6 +5183,7 @@ def _finalize_durable_run(
             "exit_code": failed_exit,
             "command_exit_code": command_exit_code,
             "error": error,
+            **settled,
             "durable": True,
             **verify_fields,
             "plan": record["plan"],
@@ -5203,7 +5229,7 @@ def _finalize_durable_run(
             )
         except TransportError as exc:
             # The fence (and the output lease) stands, so `resume` retries this pullback.
-            return delivery_failed(str(exc))
+            return delivery_failed(str(exc), settled=_settled_pullback(exc))
         post = commit_final.post
         verify_fields = {**verify_fields, "work": commit_final.work}
         for rel in post.conflicts:
@@ -5246,7 +5272,7 @@ def _finalize_durable_run(
                 post_remote_manifest=read_manifest(completion_path),
             )
         except TransportError as exc:
-            return delivery_failed(str(exc))
+            return delivery_failed(str(exc), settled=_settled_pullback(exc))
         write_manifest(rdir / "post_remote_manifest.json", post.post_remote_manifest)
         if post.conflicts:
             for rel in post.conflicts:

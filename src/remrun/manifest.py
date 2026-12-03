@@ -6,7 +6,7 @@ import json
 import os
 import stat
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
@@ -23,12 +23,23 @@ class FileEntry:
     # current comparison/transfer behavior — it is groundwork for the future transaction
     # engine, inert until that wires it in.
     mode: int | None = None
+    # Where a local scan observed the file (``stat_identity``); never compared or stored.
+    # A plan formed from the scan replaces an unhashed file only while it still has this
+    # identity.
+    identity: tuple[int, ...] | None = field(default=None, compare=False, repr=False)
 
     def comparable_tuple(self) -> tuple[str, int, int, str | None]:
         return (self.kind, self.size, self.mtime_ns, self.sha256)
 
 
 Manifest = dict[str, FileEntry]
+
+
+def stat_identity(info: os.stat_result) -> tuple[int, ...]:
+    """A file's device, inode, size and mtime, plus its ctime on POSIX, which a writer
+    cannot set back: an edit that restores size and mtime still changes this."""
+    ctime = (info.st_ctime_ns,) if os.name == "posix" else ()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, *ctime)
 
 
 class ManifestError(RuntimeError):
@@ -295,6 +306,7 @@ def build_manifest(
                 mtime_ns=st.st_mtime_ns,
                 sha256=digest,
                 mode=stat.S_IMODE(st.st_mode) & 0o777,
+                identity=stat_identity(st),
             )
     return manifest
 

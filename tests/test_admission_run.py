@@ -539,13 +539,13 @@ def test_commit_grant_ends_before_failed_delivery(admitted, monkeypatch, durable
     releases = _count_releases(monkeypatch)
     observed = []
 
-    def broken_pull(self, remote_path, local_path, **kwargs):  # noqa: ANN003
+    def broken_pull(self, remote_root, local_root, rel_paths, **kwargs):  # noqa: ANN003
         run_id = _only_run_id(admitted["state"])
         request_id = _run_admission(admitted, run_id)["request_id"]
         observed.append((admitted["ledger"].status(request_id)["state"], _lease_fences(admitted)))
         raise TransportError("output transfer interrupted")
 
-    monkeypatch.setattr(_FakeDurableTransport, "pull_file", broken_pull)
+    monkeypatch.setattr(_FakeDurableTransport, "pull_files", broken_pull)
     assert main(["run", *(["--durable"] if durable else []), "TEST", "--cpu", "1",
                  "--transfer", "commit", "--output", "ran.txt", "--",
                  sys.executable, "-c", WRITE_RAN]) == cli.EXIT_TRANSFER

@@ -53,13 +53,14 @@ def test_preflight_refuses_local_edit_after_push(tmp_path: Path, monkeypatch):
     path.write_text("initial", encoding="utf-8")
     first = reconcile(local, remote_root, transport, backup)
     path.write_text("intended push", encoding="utf-8")
-    original_push = transport.push_file
+    original_push = transport.push_files
 
-    def push_then_edit(source, destination):
-        original_push(source, destination)
-        source.write_text("concurrent local edit", encoding="utf-8")
+    def push_then_edit(local_root, remote_root, rel_paths, **kwargs):  # noqa: ANN001, ANN003
+        outcomes = original_push(local_root, remote_root, rel_paths, **kwargs)
+        (local_root / "input.txt").write_text("concurrent local edit", encoding="utf-8")
+        return outcomes
 
-    monkeypatch.setattr(transport, "push_file", push_then_edit)
+    monkeypatch.setattr(transport, "push_files", push_then_edit)
     result = reconcile(
         local, remote_root, transport, backup, first.local_manifest, first.remote_manifest,
     )
@@ -645,11 +646,12 @@ def test_postrun_pull_verification_failure_cannot_return_a_baseline(
     pre = reconcile(local, remote_root, t, backup)
     (Path(remote_root) / "out.txt").write_text("expected-remote-output")
 
-    def corrupt_pull(_remote_path: str, local_path: Path, **kwargs) -> None:
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-        local_path.write_text("corrupt-transfer")
+    def corrupt_pull(_remote_root: str, local_root: Path, rel_paths, **kwargs):  # noqa: ANN001, ANN003
+        for rel in rel_paths:
+            (local_root / rel).write_text("corrupt-transfer")
+        return dict.fromkeys(rel_paths, "pulled")
 
-    monkeypatch.setattr(t, "pull_file", corrupt_pull)
+    monkeypatch.setattr(t, "pull_files", corrupt_pull)
 
     with pytest.raises(TransportError, match="pull verification failed for out.txt"):
         postrun_pullback(
@@ -1153,12 +1155,13 @@ class _PausingTransport(LocalSimTransport):
         self.paused = threading.Event()
         self.resume = threading.Event()
 
-    def pull_file(self, remote_path: str, local_path: Path, **kwargs):
-        if Path(local_path) == self.pause_at and not self.paused.is_set():
+    def pull_files(self, remote_root: str, local_root: Path, rel_paths, **kwargs):  # noqa: ANN001
+        if self.pause_at in [Path(local_root) / rel for rel in rel_paths] \
+                and not self.paused.is_set():
             self.paused.set()
             if not self.resume.wait(timeout=30):
                 raise AssertionError("the paused pull was never released")
-        return super().pull_file(remote_path, local_path, **kwargs)
+        return super().pull_files(remote_root, local_root, rel_paths, **kwargs)
 
 
 def _interleave(first, second, pausing: _PausingTransport) -> dict[str, object]:
@@ -1328,7 +1331,7 @@ def test_local_write_lock_is_released_when_the_pullback_fails(tmp_path: Path):
     held_during_write: list[bool] = []
 
     class FailingPull(LocalSimTransport):
-        def pull_file(self, remote_path: str, local_path: Path, **kwargs):
+        def pull_files(self, remote_root: str, local_root: Path, rel_paths, **kwargs):  # noqa: ANN001
             probe = local_write_lock(local)
             try:
                 probe.acquire()
@@ -1443,11 +1446,26 @@ def test_live_local_write_holder_bounds_the_wait_and_writes_nothing(
     assert (local / "out.txt").read_text() == "before"
     assert [(e, f["lock"]) for e, f in events] == [("lock_wait", "local_writes")]
 
+def _during_transfer(monkeypatch, action) -> None:
+    """Run ``action`` once, while the first pulled file's bytes are arriving: after
+    every check made before the transfer and before anything is written."""
+    import remrun.transport as transport_module
+
+    install = transport_module._install_pulled
+    done: list[bool] = []
+
+    def arriving(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        if not done:
+            done.append(True)
+            action()
+        return install(*args, **kwargs)
+
+    monkeypatch.setattr(transport_module, "_install_pulled", arriving)
+
+
 @pytest.mark.parametrize("before", [None, b"original"])
 @pytest.mark.parametrize("delivered", [b"my edits", b"incoming"])
 def test_pullback_rechecks_after_download(tmp_path, monkeypatch, before, delivered):
-    import shutil
-
     local, root, transport, backup = setup(tmp_path)
     dest = local / "out"
     if before:
@@ -1456,19 +1474,15 @@ def test_pullback_rechecks_after_download(tmp_path, monkeypatch, before, deliver
     source = Path(root) / "out"
     source.write_bytes(b"incoming")
     planned_mtime = dest.stat().st_mtime_ns if before else None
-    copy = shutil.copyfile
     installed = []
 
-    def deliver(src, dst, **kwargs):
-        result = copy(src, dst, **kwargs)
-        if Path(src) == source:
-            dest.write_bytes(delivered)
-            if planned_mtime is not None:
-                os.utime(dest, ns=(planned_mtime, planned_mtime))
-            installed.append(dest.stat().st_ino)
-        return result
+    def deliver() -> None:
+        dest.write_bytes(delivered)
+        if planned_mtime is not None:
+            os.utime(dest, ns=(planned_mtime, planned_mtime))
+        installed.append(dest.stat().st_ino)
 
-    monkeypatch.setattr(shutil, "copyfile", deliver)
+    _during_transfer(monkeypatch, deliver)
     conflict = tmp_path / "conflict"
     result = postrun_pullback(
         transport=transport, local_root=local, remote_root=root, excludes=[],
@@ -1486,19 +1500,13 @@ def test_pullback_rechecks_after_download(tmp_path, monkeypatch, before, deliver
 
 def _edit_during_download(monkeypatch, source: Path, dest: Path, edit: bytes) -> None:
     """While ``source`` downloads, rewrite ``dest`` and set its mtime back."""
-    import shutil
-
-    copy = shutil.copyfile
     planned = dest.stat().st_mtime_ns
 
-    def deliver(src, dst, **kwargs):
-        result = copy(src, dst, **kwargs)
-        if Path(src) == source:
-            dest.write_bytes(edit)
-            os.utime(dest, ns=(planned, planned))
-        return result
+    def deliver() -> None:
+        dest.write_bytes(edit)
+        os.utime(dest, ns=(planned, planned))
 
-    monkeypatch.setattr(shutil, "copyfile", deliver)
+    _during_transfer(monkeypatch, deliver)
 
 
 def test_pullback_keeps_a_same_size_edit_of_an_unhashed_file(tmp_path, monkeypatch):
@@ -1611,21 +1619,12 @@ def test_pullback_of_many_small_outputs_costs_one_call_per_batch(tmp_path: Path)
         assert target.stat().st_mode & 0o777 == source.stat().st_mode & 0o777
 
 
-def test_batched_pullback_keeps_a_local_edit_made_during_the_transfer(tmp_path: Path):
+def test_batched_pullback_keeps_a_local_edit_made_during_the_transfer(tmp_path, monkeypatch):
     """The user edits an output while its archive is in flight: the edit stays, the
     target's version is saved outside the project, and the rest of the batch lands."""
     local, remote, calls, pullback = _outputs_run(tmp_path, 3)
-    transport = _pipe_transport(calls)
-    run = transport._run
-
-    def edit_during_download(argv, input_bytes=None, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
-        proc = run(argv, input_bytes, *args, **kwargs)
-        if input_bytes and b'"limit"' in input_bytes:  # the archive request
-            (local / "out" / "keep.txt").write_text("my edit")
-        return proc
-
-    transport._run = edit_during_download
-    post = pullback(transport)
+    _during_transfer(monkeypatch, lambda: (local / "out" / "keep.txt").write_text("my edit"))
+    post = pullback()
 
     assert post.conflicts == ["out/keep.txt"] and post.next_baseline is None
     assert (local / "out" / "keep.txt").read_text() == "my edit"
@@ -1646,7 +1645,7 @@ def test_batched_member_that_disagrees_with_the_manifest_is_refused(tmp_path: Pa
         return result
 
     transport.manifest = then_rewrite
-    with pytest.raises(TransportError, match="part-0001.csv: the bytes disagree"):
+    with pytest.raises(TransportError, match="part-0001.csv: the target's file changed after"):
         pullback(transport)
     assert not (local / "out" / "part-0001.csv").exists()
     assert not list((local / "out").glob(".remrun-tmp-*"))
@@ -1705,13 +1704,7 @@ def test_pull_never_recreates_a_checkout_removed_after_its_last_check(tmp_path, 
     target = Path(remote) / rel
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("remote result")
-    real_pull = transport.pull_file
-
-    def removed_then_pulled(remote_path, local_path, **kwargs):
-        local.rename(local.with_name("archived"))
-        return real_pull(remote_path, local_path, **kwargs)
-
-    monkeypatch.setattr(transport, "pull_file", removed_then_pulled)
+    _during_transfer(monkeypatch, lambda: local.rename(local.with_name("archived")))
     with pytest.raises(TransportError):
         postrun_pullback(
             transport=transport, local_root=local, remote_root=remote, excludes=[],
@@ -1726,26 +1719,17 @@ def test_pull_never_recreates_a_checkout_removed_after_its_last_check(tmp_path, 
 def test_checkout_swapped_while_a_file_transfers_receives_nothing(tmp_path, monkeypatch):
     # The swap lands after every check made before the transfer, while the bytes are
     # still arriving: the identity check at the final rename is what refuses it.
-    import remrun.transport as transport_module
-
     local, remote, transport, backup = setup(tmp_path)
     pre = reconcile(local, remote, transport, backup)
     launched = directory_identity(local)
     (Path(remote) / "result.txt").write_text("remote result")
     archived = local.with_name("archived")
-    real_shutil = transport_module.shutil
 
-    class SwapDuringTransfer:
-        def __getattr__(self, name):
-            return getattr(real_shutil, name)
+    def swap() -> None:
+        local.rename(archived)
+        local.mkdir()
 
-        def copyfile(self, src, dst, *args, **kwargs):
-            if not archived.exists():
-                local.rename(archived)
-                local.mkdir()
-            return real_shutil.copyfile(src, dst, *args, **kwargs)
-
-    monkeypatch.setattr(transport_module, "shutil", SwapDuringTransfer())
+    _during_transfer(monkeypatch, swap)
     with pytest.raises(TransportError, match="no longer the checkout"):
         postrun_pullback(
             transport=transport, local_root=local, checkout=launched, remote_root=remote,
@@ -1816,3 +1800,145 @@ def test_malformed_stored_manifest_raises_instead_of_reading_empty(tmp_path: Pat
     (tmp_path / "partial.json").write_text('{"version": 1}')
     with pytest.raises(ManifestFormatError):
         read_manifest(tmp_path / "partial.json")
+
+
+def test_preflight_push_keeps_a_target_edit_made_after_listing(tmp_path, monkeypatch):
+    """Preflight pushes a newer local file; the target copy changes after preflight
+    listed it. The target's edit stays and the run is refused, never overwritten."""
+    local, root, transport, backup = setup(tmp_path)
+    (local / "data.txt").write_text("synced")
+    first = reconcile(local, root, transport, backup)
+    (local / "data.txt").write_text("local update")
+    push = transport.push_files
+
+    def edited_then_pushed(local_root, remote_root, rel_paths, **kwargs):  # noqa: ANN001, ANN003
+        (Path(root) / "data.txt").write_text("target edit")
+        return push(local_root, remote_root, rel_paths, **kwargs)
+
+    monkeypatch.setattr(transport, "push_files", edited_then_pushed)
+    result = reconcile(local, root, transport, backup, first.local_manifest, first.remote_manifest)
+    assert (Path(root) / "data.txt").read_text() == "target edit"
+    assert [c.path for c in result.conflicts] == ["data.txt"] and not result.pushed
+    assert (local / "data.txt").read_text() == "local update"
+
+
+def test_pullback_plans_from_its_scan_and_keeps_a_later_same_size_edit(tmp_path, monkeypatch):
+    """Above the hash cap the post-run scan knows a file by size, mtime and identity.
+    An edit made after that scan which restores size and mtime is still a local change:
+    the planned identity comes from the scan, not from a later look."""
+    local, root, transport, backup = setup(tmp_path)
+    dest = local / "out"
+    dest.write_bytes(b"original")
+    pre = reconcile(local, root, transport, backup)
+    (Path(root) / "out").write_bytes(b"remote output!")
+    scan = reconcile_module._build_local_manifest
+    edited: list[bool] = []
+
+    def scan_then_edit(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        listed = scan(*args, **kwargs)
+        if not edited:
+            edited.append(True)
+            mtime = dest.stat().st_mtime_ns
+            dest.write_bytes(b"my edits")
+            os.utime(dest, ns=(mtime, mtime))
+        return listed
+
+    monkeypatch.setattr(reconcile_module, "_build_local_manifest", scan_then_edit)
+    conflict = tmp_path / "conflict"
+    result = postrun_pullback(
+        transport=transport, local_root=local, remote_root=root, excludes=[],
+        hash_below_bytes=1, pre_remote_manifest=pre.remote_manifest,
+        pre_local_manifest=build_manifest(local, [], hash_below_bytes=1),
+        backup_root=backup, conflict_remote_root=conflict,
+    )
+    assert dest.read_bytes() == b"my edits"
+    assert result.conflicts == ["out"] and result.next_baseline is None
+    assert (conflict / "out").read_bytes() == b"remote output!"
+
+
+@pytest.mark.parametrize("change", ["rewrite", "chmod"])
+def test_pullback_refuses_a_target_file_changed_after_its_listing(tmp_path, change):
+    """The hash, mtime and mode a pull installs are the post-run listing's. A target
+    file rewritten after it (same size, above the hash cap) or given another mode
+    (same bytes and mtime) is refused, not delivered as the listed version."""
+    local, remote, calls, pullback = _outputs_run(tmp_path, 0)
+    target = remote / "out" / "big.bin"
+    target.write_bytes(b"A" * 2_000_000)
+    target.chmod(0o644)
+    transport = _pipe_transport(calls)
+    listed = transport.manifest
+
+    def then_change(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        entries = listed(*args, **kwargs)
+        assert entries["out/big.bin"].mode == 0o644  # the listing carries the mode
+        if change == "rewrite":
+            mtime = target.stat().st_mtime_ns
+            target.write_bytes(b"B" * 2_000_000)
+            os.utime(target, ns=(mtime + 1_000_000_000, mtime + 1_000_000_000))
+        else:
+            target.chmod(0o755)
+        return entries
+
+    transport.manifest = then_change
+    with pytest.raises(TransportError, match="changed .*after it was listed"):
+        pullback(transport)
+    assert not (local / "out" / "big.bin").exists()
+
+
+def test_pull_never_writes_through_a_parent_swapped_for_a_link_mid_transfer(tmp_path, monkeypatch):
+    """The output's directory is replaced by a link while its bytes arrive. The pull
+    stays in the directory it opened; nothing lands where the link points."""
+    import shutil
+
+    local, root, transport, backup = setup(tmp_path)
+    (local / "out" / "sub").mkdir(parents=True)
+    (local / "out" / "sub" / "keep.txt").write_text("k")
+    pre = reconcile(local, root, transport, backup)
+    (Path(root) / "out" / "sub" / "result.txt").write_text("remote result")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    copy = shutil.copyfileobj
+    swapped: list[bool] = []
+
+    def swap_then_copy(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        if not swapped:
+            swapped.append(True)
+            (local / "out" / "sub").rename(local / "out" / "moved")
+            (local / "out" / "sub").symlink_to(outside, target_is_directory=True)
+        return copy(*args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copyfileobj", swap_then_copy)
+    with pytest.raises(TransportError):
+        postrun_pullback(
+            transport=transport, local_root=local, remote_root=root, excludes=[],
+            hash_below_bytes=1000, pre_remote_manifest=pre.remote_manifest,
+            pre_local_manifest=pre.local_manifest, backup_root=backup,
+            conflict_remote_root=tmp_path / "conflicts",
+        )
+    assert swapped and list(outside.iterdir()) == []
+
+
+def test_partial_pullback_says_exactly_what_landed(tmp_path):
+    """The first output lands, the second fails verification: the failure carries the
+    settled outcomes, so the caller can report what was delivered and what was not."""
+    from remrun.reconcile import PullbackIncomplete
+
+    local, remote, calls, pullback = _outputs_run(tmp_path, 2)
+    transport = _pipe_transport(calls)
+    listed = transport.manifest
+    second = remote / "out" / "part-0001.csv"
+
+    def then_corrupt(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        entries = listed(*args, **kwargs)
+        mtime = second.stat().st_mtime_ns
+        second.write_bytes(b"\xee" * 2048)  # same size and mtime, other bytes
+        os.utime(second, ns=(mtime, mtime))
+        return entries
+
+    transport.manifest = then_corrupt
+    with pytest.raises(PullbackIncomplete, match="part-0001.csv: the bytes disagree") as caught:
+        pullback(transport)
+    partial = caught.value.partial
+    assert partial.pulled == ["out/keep.txt", "out/part-0000.csv"]
+    assert partial.failed == ["out/part-0001.csv"] and partial.next_baseline is None
+    assert not (local / "out" / "part-0001.csv").exists()

@@ -156,6 +156,7 @@ def manifest_to_json(manifest: Manifest) -> dict[str, Any]:
                 "size": entry.size,
                 "mtime_ns": entry.mtime_ns,
                 "sha256": entry.sha256,
+                "mode": entry.mode,
             }
             for path, entry in sorted(manifest.items())
         },

@@ -22,13 +22,14 @@ from .transfer_plan import (
     PUSH,
     ClassifiedPath,
     _changed_since,
+    _entries_content_same,
     compare_manifests,
     diff_remote_changes,
     entries_same,
 )
 from .state import NO_FILE_IDENTITY, LockError, directory_identity, local_write_lock
 from .transport import (
-    BaseTransport, PullDestination, TransportError, file_identity, make_local_parents,
+    BaseTransport, PullDestination, TransferIncomplete, TransportError, make_local_parents,
     transfer_batches,
 )
 
@@ -202,6 +203,17 @@ class PullbackResult:
     # With ``within``: command-changed or deleted paths outside it. They are neither
     # pulled nor conflicts; they stay on the remote side for the caller to judge.
     outside: list[str] = field(default_factory=list)
+    # Set only on a ``PullbackIncomplete``: the path whose transfer stopped it.
+    failed: list[str] = field(default_factory=list)
+
+
+class PullbackIncomplete(TransportError):
+    """A pullback that stopped part-way. ``partial`` lists exactly what it settled
+    before stopping (pulled, skipped, conflicts, deletions) and the path it failed on."""
+
+    def __init__(self, message: str, partial: PullbackResult) -> None:
+        super().__init__(message)
+        self.partial = partial
 
 
 def _fresh_local_entry(path: Path, *, hash_if_size: int | None) -> FileEntry | None:
@@ -411,6 +423,18 @@ def _save_remote_copies(
             rel: replace(PullDestination.snapshot(root / rel), incoming=entries[rel])
             for rel in batch
         })
+
+
+@contextmanager
+def _settled_or_partial(result: PullbackResult) -> Iterator[None]:
+    """Turn a transfer or filesystem failure inside a pullback into
+    ``PullbackIncomplete`` carrying ``result``: exactly what had settled."""
+    try:
+        yield
+    except PullbackIncomplete:
+        raise
+    except (TransportError, OSError) as exc:
+        raise PullbackIncomplete(str(exc), result) from exc
 
 
 def _local_moved(path: Path, planned: FileEntry | None) -> bool:
@@ -702,21 +726,22 @@ def preflight_reconcile(
                     # re-touches a path Syncthing is actively watching, which is how remrun
                     # ends up racing the delivery it was trying to stay clear of. This is
                     # the same guard postrun_pullback already applies; see below.
-                    identity = file_identity(local_path)
+                    planned = local_manifest.get(item.path)
                     if _already_converged(local_path, remote_manifest.get(item.path)):
                         result.skipped_identical.append(item.path)
-                    elif not _local_moved(local_path, local_manifest.get(item.path)):
+                    elif not _local_moved(local_path, planned):
                         # Snapshot the prior local version before overwriting it, so a
                         # wrong pull is recoverable (no-op when the file is new or over
                         # the backup size cap).
                         _backup_local(local_root, item.path, backup_root, backup_below_bytes)
                         make_local_parents(local_root, item.path)
-                        outcome = transport.pull_file(
-                            remote_path, local_path, destination=PullDestination(
-                                local_manifest.get(item.path),
-                                conflict_remote_root / item.path, identity,
-                            ),
-                        )
+                        # The planned identity is the one the scan the plan came from saw.
+                        outcome = transport.pull_files(remote_root, local_root, [item.path],
+                                                       destinations={item.path: PullDestination(
+                            planned, conflict_remote_root / item.path,
+                            planned.identity if planned is not None else None,
+                            incoming=remote_manifest[item.path],
+                        )})[item.path]
                         # A conflict keeps the download aside; the final pair check
                         # below reports the changed path.
                         if outcome == "conflict":
@@ -743,8 +768,14 @@ def preflight_reconcile(
             if _already_converged(local_path, remote_manifest.get(item.path)):
                 result.skipped_identical.append(item.path)
             else:
-                transport.push_file(local_path, remote_path)
-                result.pushed.append(item.path)
+                # The target file is replaced only while it is still what the plan saw;
+                # otherwise it stays and the final pair check below reports the path.
+                outcome = transport.push_files(
+                    local_root, remote_root, [item.path], expected=remote_manifest,
+                )[item.path]
+                if outcome != "conflict":
+                    paths = result.skipped_identical if outcome == "skipped" else result.pushed
+                    paths.append(item.path)
         elif item.action == DELETE_REMOTE:
             transport.delete_remote(remote_path)
             result.deleted_remote.append(item.path)
@@ -810,16 +841,21 @@ def preflight_reconcile(
     return result
 
 
-def _strong_remote_hash(transport: BaseTransport, remote_path: str) -> str:
-    """The remote file's SHA-256, or ``TransportError`` when it cannot be proved."""
-    digest = transport.hash_file(remote_path)
+def _strong_remote_hash(transport: BaseTransport, remote_path: str, listed: FileEntry) -> str:
+    """The SHA-256 of the remote file as ``listed``, or ``TransportError`` when that
+    cannot be proved. The target reports the size and mtime of the version it hashed:
+    one rewritten since the listing fails here instead of lending it its hash."""
+    observed = transport.hash_entry(remote_path)
+    digest = observed.sha256
     if (
         not isinstance(digest, str)
         or len(digest) != 64
-        or any(char not in "0123456789abcdef" for char in digest.lower())
+        or any(char not in "0123456789abcdef" for char in digest)
     ):
         raise TransportError(f"hash {remote_path} returned an invalid SHA-256")
-    return digest.lower()
+    if (observed.size, observed.mtime_ns) != (listed.size, listed.mtime_ns):
+        raise TransportError(f"{remote_path} changed on the target after it was listed")
+    return digest
 
 
 def completion_manifest(
@@ -845,7 +881,9 @@ def completion_manifest(
     for rel in changed:
         if post[rel].sha256 is None:
             try:
-                digest = _strong_remote_hash(transport, transport.remote_join(remote_root, rel))
+                digest = _strong_remote_hash(
+                    transport, transport.remote_join(remote_root, rel), post[rel],
+                )
             except (TransportError, NotImplementedError, OSError, ValueError):
                 continue
             post[rel] = replace(post[rel], sha256=digest)
@@ -1016,7 +1054,7 @@ def postrun_pullback(
         if remote_entry.sha256 is None:
             try:
                 remote_entry = replace(
-                    remote_entry, sha256=_strong_remote_hash(transport, remote_path)
+                    remote_entry, sha256=_strong_remote_hash(transport, remote_path, remote_entry)
                 )
             except (TransportError, NotImplementedError, OSError, ValueError):
                 unverifiable[rel] = remote_entry
@@ -1026,7 +1064,8 @@ def postrun_pullback(
     _save_remote_copies(transport, remote_root, conflict_remote_root, unverifiable)
 
     # Nothing to write locally takes no lock, so it never waits on another process.
-    with _local_writes(local_root, report) if candidates or deleted else nullcontext():
+    with _local_writes(local_root, report) if candidates or deleted else nullcontext(), \
+            _settled_or_partial(result):
         # Candidates travel in bounded archive batches, each checked just before its
         # transfer; the destination is checked again right before each write.
         for batch in transfer_batches(candidates, candidates):
@@ -1034,44 +1073,52 @@ def postrun_pullback(
             saves: Manifest = {}
             for rel in batch:
                 remote_entry = candidates[rel]
-                local_path = local_root / rel
-                # Re-check the local file (not the stale cur_local): Syncthing may have
-                # delivered the identical bytes during/after the run. If local already ==
-                # the remote output, SKIP the pull — that avoids an unnecessary overwrite
-                # that races Syncthing's own delivery (the temp-orphan / sync-conflict
-                # source). Idempotent external-writer behavior.
-                identity = file_identity(local_path)
-                local_now = _fresh_local_entry(local_path, hash_if_size=remote_entry.size)
-                if local_now is not None and entries_same(local_now, remote_entry):
+                # The plan stands on the post-run scan: its entry, and for a file above
+                # the hash cap its identity, are what a later edit is detected against.
+                planned = cur_local.get(rel)
+                local_now = planned
+                if planned is not None and planned.sha256 is None and planned.size == remote_entry.size:
+                    # Equal size above the hash cap: prove equal content before skipping.
+                    local_now = _fresh_local_entry(local_root / rel, hash_if_size=remote_entry.size)
+                if local_now is not None and _entries_content_same(local_now, remote_entry):
+                    # Syncthing (or another writer) delivered the output already: SKIP
+                    # the pull rather than race that delivery with an identical rewrite.
                     result.skipped_identical.append(rel)
-                    # Both entries are positively content-equal here: ``remote_entry`` has
-                    # a strong hash and ``local_now`` hashes same-sized local content.
                     next_local[rel] = replace(local_now, path=rel)
                     next_remote[rel] = post_remote[rel]
                     continue
-                if _changed_since(pre_local_manifest.get(rel), local_now):
+                if _changed_since(pre_local_manifest.get(rel), planned):
                     # Local edited during the run and differs from the remote output ->
                     # preserve both.
                     saves[rel] = remote_entry
                     continue
                 _backup_local(local_root, rel, backup_root, backup_below_bytes)  # rollback snapshot
-                expected = local_now if local_now and local_now.sha256 else pre_local_manifest.get(rel)
                 # The checkout is re-checked once the bytes are local, right before the
                 # rename that installs them: a transfer can outlast the checkout.
                 pulls[rel] = PullDestination(
-                    expected, conflict_remote_root / rel, identity, incoming=remote_entry,
+                    planned, conflict_remote_root / rel,
+                    planned.identity if planned is not None else None, incoming=remote_entry,
                     before_install=require_checkout,
                 )
             _save_remote_copies(transport, remote_root, conflict_remote_root, saves)
             result.conflicts.extend(saves)
             for rel in pulls:
                 make_local_parents(local_root, rel, require_checkout)
-            outcomes = (
-                transport.pull_files(remote_root, local_root, list(pulls), destinations=pulls)
-                if pulls else {}
-            )
+            failure: TransferIncomplete | None = None
+            try:
+                outcomes = (
+                    transport.pull_files(remote_root, local_root, list(pulls), destinations=pulls)
+                    if pulls else {}
+                )
+            except TransferIncomplete as exc:
+                failure, outcomes = exc, exc.outcomes
             for rel in pulls:
-                if outcomes[rel] == "conflict":
+                outcome = outcomes.get(rel)
+                if outcome in (None, "failed"):
+                    if outcome == "failed":
+                        result.failed.append(rel)
+                    continue
+                if outcome == "conflict":
                     result.conflicts.append(rel)
                     continue
                 # Every candidate has a strong remote hash by this point, so a successful
@@ -1079,11 +1126,14 @@ def postrun_pullback(
                 # advances.
                 verify = _fresh_local_entry(local_root / rel, hash_if_size=candidates[rel].size)
                 if verify is None or not entries_same(verify, candidates[rel]):
+                    result.failed.append(rel)
                     raise TransportError(f"pull verification failed for {rel}")
-                paths = result.skipped_identical if outcomes[rel] == "skipped" else result.pulled
+                paths = result.skipped_identical if outcome == "skipped" else result.pulled
                 paths.append(rel)
                 next_local[rel] = replace(verify, path=rel)
                 next_remote[rel] = post_remote[rel]
+            if failure is not None:
+                raise failure
 
         for rel in deleted:
             local_path = local_root / rel
@@ -1135,6 +1185,7 @@ def postrun_pullback(
 __all__ = [
     "ReconcileResult",
     "NextBaseline",
+    "PullbackIncomplete",
     "PullbackResult",
     "PushSize",
     "checkout_refusal",

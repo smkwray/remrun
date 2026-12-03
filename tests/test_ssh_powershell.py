@@ -1019,7 +1019,7 @@ def test_fetch_output_streams_raw_bytes_not_base64(monkeypatch, tmp_path):
 
     def remote_to_file(address, command, destination):  # noqa: ANN001
         seen.update(address=address, command=command)
-        destination.write_bytes(payload)
+        destination.write(payload)
         return cp(0)
 
     monkeypatch.setattr(t, "_remote_to_local_file", remote_to_file)
@@ -1042,7 +1042,7 @@ def test_concurrent_destination_is_preserved_during_powershell_output_fetch(
     digest = hashlib.sha256(payload).hexdigest()
     monkeypatch.setattr(t, "hash_file", lambda _path: digest)
     def remote_to_file(_address, _command, destination):  # noqa: ANN001
-        destination.write_bytes(payload)
+        destination.write(payload)
         return cp(0)
 
     monkeypatch.setattr(t, "_remote_to_local_file", remote_to_file)
@@ -1064,29 +1064,34 @@ def split_stdin(data: bytes) -> tuple[str, dict, bytes]:
     import zlib
 
     def take(buffer: bytes) -> tuple[bytes, bytes]:
-        line, rest = buffer.split(b"\n", 1)
-        return rest[:int(line)], rest[int(line):]
+        assert buffer[8:9] == b"\n" and buffer[:8].isdigit()  # the exact frame
+        return buffer[9:9 + int(buffer[:8])], buffer[9 + int(buffer[:8]):]
 
     program, rest = take(data)
     header, rest = take(rest)
     return zlib.decompress(program).decode(), json.loads(header), rest
 
 
-def test_push_files_streams_tar_archive(monkeypatch, tmp_path: Path):
+def test_push_files_streams_tar_archive(tmp_path: Path):
     t = SSHPowerShellTransport(device())
     t._address = "winbox"
     local = tmp_path / "local"
     (local / "sub").mkdir(parents=True)
     (local / "a.txt").write_text("A")
     (local / "sub" / "b.txt").write_text("B")
-    outcomes = {"a.txt": "pushed", "sub/b.txt": "conflict"}
-    rec = Recorder(lambda a, i: cp(0, json.dumps(outcomes).encode()))
-    monkeypatch.setattr(t, "_run", rec)
-    assert t.push_files(local, "C:\\out", ["a.txt", "sub/b.txt"], expected={}) == outcomes
-    script = decoded(rec.commands[-1])
+    # A local sink in place of SSH records the stream; no receiver answers it.
+    sink = tmp_path / "stdin"
+    commands: list[str] = []
+    command = t._python_command
+    t._python_command = lambda *args: commands.append(command(*args)) or commands[-1]
+    t._ssh_base = lambda _address, connect_timeout=None: ["/bin/sh", "-c", f"cat > '{sink}'", "sh"]
+    with pytest.raises(TransportError, match="push archive"):
+        t.push_files(local, "C:\\out", ["a.txt", "sub/b.txt"], expected={})
+    script = decoded(commands[-1])
     assert "& 'python' '-S' '-c'" in script and "a.txt" not in script
-    program, header, payload = split_stdin(rec.calls[-1]["input"])
+    program, header, payload = split_stdin(sink.read_bytes())
     assert "tarfile" in program and header["root"] == "C:\\out"
+    assert sorted(header["items"]) == ["a.txt", "sub/b.txt"]
     with tarfile.open(fileobj=io.BytesIO(payload), mode="r:*") as tf:
         assert sorted(tf.getnames()) == ["a.txt", "sub/b.txt"]
 
@@ -1135,8 +1140,8 @@ def test_pull_handles_empty_file_and_early_windows_timestamp(monkeypatch, tmp_pa
     metadata = f"{ns} -1 {hashlib.sha256(data).hexdigest()}".encode()
     monkeypatch.setattr(t, "_run", Recorder(lambda *_: cp(0, metadata)))
 
-    def download(_address, _command, temp):
-        temp.write_bytes(data)
+    def download(_address, _command, target):
+        target.write(data)
         return cp(0)
 
     monkeypatch.setattr(t, "_remote_to_local_file", download)

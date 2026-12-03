@@ -6,10 +6,10 @@ import hashlib
 import json
 import os
 import stat
+import shlex
 import signal
 import subprocess
 import sys
-import tarfile
 import time
 import zlib
 from pathlib import Path
@@ -214,7 +214,7 @@ def test_fetch_output_streams_to_atomic_local_file(monkeypatch, tmp_path):
 
     def remote_to_file(address, script, destination):  # noqa: ANN001
         seen.update(address=address, script=script)
-        destination.write_bytes(payload)
+        destination.write(payload)
         return cp(0)
 
     monkeypatch.setattr(t, "_remote_to_local_file", remote_to_file)
@@ -235,7 +235,7 @@ def test_concurrent_destination_is_preserved_during_posix_output_fetch(
     digest = hashlib.sha256(payload).hexdigest()
     monkeypatch.setattr(t, "hash_file", lambda _path: digest)
     def remote_to_file(_address, _script, destination):  # noqa: ANN001
-        destination.write_bytes(payload)
+        destination.write(payload)
         return cp(0)
 
     monkeypatch.setattr(t, "_remote_to_local_file", remote_to_file)
@@ -594,83 +594,67 @@ def test_versioned_runner_install_and_rpc_use_framed_stdin(monkeypatch):
     assert rec.scripts[-1] == "python3 /state/runner.py rpc /state"
 
 
-def split_stdin(data: bytes) -> tuple[str, dict, bytes]:
-    """Split a target program's stdin into its program, JSON header and payload."""
-    import zlib
-
-    def take(buffer: bytes) -> tuple[bytes, bytes]:
-        line, rest = buffer.split(b"\n", 1)
-        return rest[:int(line)], rest[int(line):]
-
-    program, rest = take(data)
-    header, rest = take(rest)
-    return zlib.decompress(program).decode(), json.loads(header), rest
-
-
-def test_push_files_streams_tar_archive(monkeypatch, tmp_path: Path):
-    t = SSHPosixTransport(device())
+def _local_pipe(t: SSHPosixTransport) -> SSHPosixTransport:
+    """Run the backend's target programs in a local shell instead of over SSH."""
     t._address = "h"
-    local = tmp_path / "local"
+    t._ssh_base = lambda _address, connect_timeout=None: ["/bin/sh", "-c"]
+    command = t._python_command
+    t._python_command = lambda *args: command(*args).replace("python3", shlex.quote(sys.executable), 1)
+    return t
+
+
+def test_push_files_streams_tar_archive(tmp_path: Path):
+    t = _local_pipe(SSHPosixTransport(device()))
+    local, remote = tmp_path / "local", tmp_path / "remote"
     (local / "sub").mkdir(parents=True)
     (local / "a.txt").write_text("A")
     (local / "sub" / "b.txt").write_text("B")
     os.chmod(local / "sub" / "b.txt", 0o755)
-    outcomes = {"a.txt": "pushed", "sub/b.txt": "pushed"}
-    rec = Recorder(lambda a, i: cp(0, json.dumps(outcomes).encode()))
-    monkeypatch.setattr(t, "_run", rec)
-    assert t.push_files(local, "/root/out", ["a.txt", "sub/b.txt"], expected={}) == outcomes
-    program, header, payload = split_stdin(rec.calls[-1]["input"])
-    assert "tarfile" in program and "os.replace" in program and "os.fchmod" in program
-    assert header == {"root": "/root/out", "paths": {"a.txt": None, "sub/b.txt": None}}
-    archive = tmp_path / "pushed.tar"
-    archive.write_bytes(payload)
-    with tarfile.open(archive, "r:*") as tf:
-        assert sorted(tf.getnames()) == ["a.txt", "sub/b.txt"]
-        # Same rule as push_file: propagate on POSIX, fixed 0o644 from Windows.
-        src_mode = stat.S_IMODE((local / "sub" / "b.txt").stat().st_mode)
-        assert tf.getmember("sub/b.txt").mode == (
-            src_mode if os.name == "posix" else 0o644
-        )
+    outcomes = t.push_files(local, str(remote), ["a.txt", "sub/b.txt"], expected={})
+    assert outcomes == {"a.txt": "pushed", "sub/b.txt": "pushed"}
+    assert (remote / "a.txt").read_text() == "A" and (remote / "sub" / "b.txt").read_text() == "B"
+    # Same rule as push_file: propagate on POSIX, fixed 0o644 from Windows.
+    src_mode = stat.S_IMODE((local / "sub" / "b.txt").stat().st_mode)
+    assert stat.S_IMODE((remote / "sub" / "b.txt").stat().st_mode) == (
+        src_mode if os.name == "posix" else 0o644
+    )
+    assert (remote / "sub" / "b.txt").stat().st_mtime_ns == (local / "sub" / "b.txt").stat().st_mtime_ns
 
 
-def test_pull_files_extracts_tar_archive(monkeypatch, tmp_path: Path):
-    t = SSHPosixTransport(device())
-    t._address = "h"
-    archive = tmp_path / "remote.tar"
-    with tarfile.open(archive, "w") as tf:
-        for name, data in {"a.txt": b"A", "sub/b.txt": b"B"}.items():
-            info = tarfile.TarInfo(name)
-            info.size = len(data)
-            info.mode = 0o755 if name == "sub/b.txt" else 0o644
-            tf.addfile(info, io.BytesIO(data))
-    monkeypatch.setattr(t, "_run", Recorder(lambda a, i: cp(0, archive.read_bytes())))
-    out = tmp_path / "out"
+def _listed(remote: Path):
+    from remrun.manifest import build_manifest
+    from remrun.transport import PullDestination
+
+    return {rel: PullDestination(None, incoming=entry)
+            for rel, entry in build_manifest(remote, [], hash_below_bytes=1 << 20).items()}
+
+
+def test_pull_files_extracts_tar_archive(tmp_path: Path):
+    t = _local_pipe(SSHPosixTransport(device()))
+    remote, out = tmp_path / "remote", tmp_path / "out"
+    (remote / "sub").mkdir(parents=True)
+    (remote / "a.txt").write_text("A")
+    (remote / "sub" / "b.txt").write_text("B")
+    os.chmod(remote / "sub" / "b.txt", 0o755)
     (out / "sub").mkdir(parents=True)  # a pull writes only into existing directories
-    t.pull_files("/root/out", out, ["a.txt", "sub/b.txt"])
-    program, header, payload = split_stdin(t._run.calls[-1]["input"])
-    assert "tarfile" in program and payload == b""
-    assert header["paths"] == ["a.txt", "sub/b.txt"]
+    assert t.pull_files(str(remote), out, ["a.txt", "sub/b.txt"], destinations=_listed(remote)) \
+        == {"a.txt": "pulled", "sub/b.txt": "pulled"}
     assert (out / "a.txt").read_text() == "A"
     assert (out / "sub" / "b.txt").read_text() == "B"
-    if os.name == "posix":
-        assert (out / "sub" / "b.txt").stat().st_mode & 0o777 == 0o755
+    assert (out / "sub" / "b.txt").stat().st_mode & 0o777 == 0o755
+    assert (out / "sub" / "b.txt").stat().st_mtime_ns == (remote / "sub" / "b.txt").stat().st_mtime_ns
 
 
-def test_pull_files_never_creates_the_destination_root(monkeypatch, tmp_path: Path):
+def test_pull_files_never_creates_the_destination_root(tmp_path: Path):
     # The batched receiver installs through the same point as a single pull: a root
     # that is gone stays gone, and nothing is written for any member.
-    t = SSHPosixTransport(device())
-    t._address = "h"
-    archive = tmp_path / "remote.tar"
-    with tarfile.open(archive, "w") as tf:
-        for name in ("a.txt", "b.txt"):
-            info = tarfile.TarInfo(name)
-            info.size = 1
-            tf.addfile(info, io.BytesIO(b"x"))
-    monkeypatch.setattr(t, "_run", Recorder(lambda a, i: cp(0, archive.read_bytes())))
-    out = tmp_path / "out"
+    t = _local_pipe(SSHPosixTransport(device()))
+    remote, out = tmp_path / "remote", tmp_path / "out"
+    remote.mkdir()
+    for name in ("a.txt", "b.txt"):
+        (remote / name).write_text("x")
     with pytest.raises(TransportError, match="is missing"):
-        t.pull_files("/root/out", out, ["a.txt", "b.txt"])
+        t.pull_files(str(remote), out, ["a.txt", "b.txt"], destinations=_listed(remote))
     assert not out.exists()
 
 

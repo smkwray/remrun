@@ -567,69 +567,64 @@ def test_sync_bounds_batches_and_streams_large_file(tmp_path, monkeypatch, direc
     sizes = {"a": 4, "b": 6, "c": 4, "d": 4, "e": 11, "f": 1}
     for name, size in sizes.items():
         (src / name).write_bytes(name.encode() * size)
-    # Exercise the SSH batch dispatch; only replace the network and the single-file
-    # payload transfer (whose bounded pipes have their own subprocess tests).
-    import json
-    import shlex
-    import subprocess
-    import sys
-    from remrun.transport import SSHPosixTransport
+    # Exercise the SSH batch dispatch with its real target programs; a local shell
+    # stands in for SSH. A file above the budget streams as a batch of its own.
+    transport = _local_pipe_transport(remote, monkeypatch)
+    batches = []
+    method = getattr(transport, f"{direction}_files")
 
-    local_backend = _BatchingLocalTransport(remote)
-    transport = SSHPosixTransport(_local_sim_device())
-    transport._address = "example.com"
-    for method in ("probe", "manifest", "expand_remote", "remote_join", "remote_path_exists",
-                   "ensure_remote_dir"):
-        monkeypatch.setattr(transport, method, getattr(local_backend, method))
-    batches, singles = [], []
+    def recorded(*args, **kwargs):
+        batches.append(list(args[2]))
+        return method(*args, **kwargs)
 
-    def remote_python(address, script, input_bytes=None):
-        argv = shlex.split(script)
-        program_size, rest = input_bytes.split(b"\n", 1)
-        header_size, rest = rest[int(program_size):].split(b"\n", 1)
-        batches.append(list(json.loads(rest[:int(header_size)])["paths"]))
-        return subprocess.run([sys.executable, *argv[1:]], input=input_bytes, capture_output=True)
-
-    def single_file(source, target, **kwargs):
-        import shutil
-        singles.append(Path(source).name)
-        shutil.copy2(source, target)
-        return "pulled"
-
-    monkeypatch.setattr(transport, "_remote", remote_python)
-    monkeypatch.setattr(transport, f"{direction}_file", single_file)
+    monkeypatch.setattr(transport, f"{direction}_files", recorded)
     monkeypatch.setattr(sync, "make_transport", lambda d: transport)
     result = run_sync_result(_config(), arg=str(local), device_name="LOCAL_SIM", direction=direction,
                              remote_override=str(remote), state_root=tmp_path / "state")
     assert result.exit_code == EXIT_OK
-    assert batches == [["a", "b"], ["c", "d"]] and singles == ["e", "f"]
+    assert batches == [["a", "b"], ["c", "d"], ["e"], ["f"]]
     assert all((dst / name).read_bytes() == (src / name).read_bytes() for name in sizes)
 
-def test_sync_batch_preserves_edits_during_download(tmp_path, monkeypatch):
+
+def _local_pipe_transport(remote: Path, monkeypatch):
+    """The SSH POSIX backend with a local shell in place of SSH and a local listing."""
     import shlex
-    import subprocess
     import sys
+
     from remrun.transport import SSHPosixTransport
+
+    transport = SSHPosixTransport(_local_sim_device())
+    transport._address = "example.com"
+    local_backend = _BatchingLocalTransport(remote)
+    for method in ("probe", "manifest", "expand_remote", "remote_join", "remote_path_exists",
+                   "ensure_remote_dir"):
+        monkeypatch.setattr(transport, method, getattr(local_backend, method))
+    command = transport._python_command
+    transport._ssh_base = lambda _address, connect_timeout=None: ["/bin/sh", "-c"]
+    transport._python_command = lambda *args: shlex.join(
+        [sys.executable, *shlex.split(command(*args))[1:]]
+    )
+    return transport
+
+
+def test_sync_batch_preserves_edits_during_download(tmp_path, monkeypatch):
+    import remrun.transport as transport_mod
 
     local, remote = tmp_path / "local", tmp_path / "remote"
     local.mkdir()
     remote.mkdir()
     for name in ("edited", "delivered"):
         (remote / name).write_text("incoming")
-    transport = SSHPosixTransport(_local_sim_device())
-    transport._address = "example.com"
-    local_backend = _BatchingLocalTransport(remote)
-    for method in ("probe", "manifest", "expand_remote", "remote_join", "remote_path_exists"):
-        monkeypatch.setattr(transport, method, getattr(local_backend, method))
+    transport = _local_pipe_transport(remote, monkeypatch)
+    install = transport_mod._install_pulled
 
-    def race(address, script, input_bytes):
-        proc = subprocess.run([sys.executable, *shlex.split(script)[1:]], input=input_bytes,
-                              capture_output=True)
-        (local / "edited").write_text("local edit")
-        (local / "delivered").write_text("incoming")
-        return proc
+    def race(*args, **kwargs):
+        if not (local / "edited").exists():  # the bytes are in flight: other writers act
+            (local / "edited").write_text("local edit")
+            (local / "delivered").write_text("incoming")
+        return install(*args, **kwargs)
 
-    monkeypatch.setattr(transport, "_remote", race)
+    monkeypatch.setattr(transport_mod, "_install_pulled", race)
     monkeypatch.setattr("remrun.sync.make_transport", lambda d: transport)
     result = run_sync_result(_config(), arg=str(local), device_name="LOCAL_SIM", direction="pull",
                              remote_override=str(remote), state_root=tmp_path / "state")
