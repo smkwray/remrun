@@ -2549,7 +2549,8 @@ class BaseTransport:
                     if planned is None:
                         raise TransportError(f"no target listing to check {rel} against")
                     mtime = member.pax_headers.get("REMRUN.mtime_ns", "")
-                    if (member.size != planned.size or not mtime.isdigit()
+                    # An mtime before 1970 is negative, and valid.
+                    if (member.size != planned.size or not mtime.lstrip("-").isdigit()
                             or int(mtime) != planned.mtime_ns
                             or planned.mode is not None
                             and member.mode & 0o777 != planned.mode & 0o777):

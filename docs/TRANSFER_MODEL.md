@@ -253,6 +253,13 @@ on POSIX its ctime, which no program can set back; a file above the hash thresho
 identified by these, so a same-size replacement that keeps the modification time is
 still caught. Windows has no such change stamp: there a file is identified by its file
 index, size and modification time only.
+
+A change to a file's permissions alone (a POSIX `chmod`) is not a change to transfers:
+files are compared by size and content, or by size and modification time above the hash
+threshold, so such a file is neither pushed nor pulled back. Helper uploads, git bundle
+uploads and downloads, target action and fleet task files, and the copies `sync` saves in
+its conflict folder move as single verified file streams instead of archives, outside the
+listing checks above.
 Pulled files are written only inside directories that already exist under the project,
 reached without following links on POSIX controllers. When a pullback stops part-way,
 its summary and `transfer_error` event list in `pullback_settled` exactly which files

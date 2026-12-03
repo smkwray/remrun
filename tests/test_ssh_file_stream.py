@@ -727,3 +727,28 @@ def test_push_without_a_listed_identity_proves_the_target_by_its_hash(tmp_path, 
     outcomes = _local_pipe_posix().push_files(local, str(remote), ["big.bin"], expected=listed)
     assert outcomes == {"big.bin": "conflict" if changed else "pushed"}
     assert target.read_bytes() == (b"E" * 5000 if changed else b"L" * 4096)
+
+
+@pytest.mark.parametrize("direction", ["push", "pull"])
+def test_a_file_from_before_1970_keeps_its_mtime(tmp_path, direction):
+    """A pre-epoch modification time is negative and valid: archives carry it exactly
+    and the pull's check against the listing accepts it."""
+    from remrun.manifest import build_manifest
+    from remrun.transport import PullDestination
+
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    (src / "old.txt").write_text("from the sixties")
+    before_1970 = -86_400 * 365 * 3 * 1_000_000_000 + 123
+    os.utime(src / "old.txt", ns=(before_1970, before_1970))
+    backend = _local_pipe_posix()
+    if direction == "push":
+        outcomes = backend.push_files(src, str(dst), ["old.txt"], expected={})
+    else:
+        listed = build_manifest(src, [], hash_below_bytes=1 << 20)
+        outcomes = backend.pull_files(str(src), dst, ["old.txt"], destinations={
+            "old.txt": PullDestination(None, incoming=listed["old.txt"]),
+        })
+    assert set(outcomes.values()) == {"pushed" if direction == "push" else "pulled"}
+    assert (dst / "old.txt").stat().st_mtime_ns == before_1970
