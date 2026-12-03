@@ -2441,14 +2441,17 @@ class BaseTransport:
         ``conflict``.
 
         A target file is replaced only while it still matches its ``expected`` entry
-        (absent: no file there), whatever its size. A failure part-way raises
-        ``TransferIncomplete`` with the outcomes that settled.
+        (absent: no file there), whatever its size: by hash, or by listed identity for
+        an unhashed entry. An entry with neither (a listing recorded before identities
+        existed) cannot be proved, so that target is a conflict unless it already holds
+        the pushed bytes. A failure part-way raises ``TransferIncomplete`` with the
+        outcomes that settled.
         """
         items: dict[str, dict[str, Any]] = {}
         for rel in map(_safe_rel, rel_paths):
             with (local_root / _rel_to_path(rel)).open("rb") as source:
                 info = os.fstat(source.fileno())
-                entry = self._provable_plan(remote_root, rel, expected.get(rel))
+                entry = expected.get(rel)
                 items[rel] = {
                     "size": info.st_size, "mtime_ns": info.st_mtime_ns,
                     # Windows does not carry POSIX execute semantics; send a fixed mode.
@@ -2498,22 +2501,6 @@ class BaseTransport:
             detail = _program_failure(completed.returncode, completed.stderr.decode("utf-8", "replace"))
             raise TransferIncomplete(f"push archive to {remote_root} failed: {detail}", outcomes)
         return outcomes
-
-    def _provable_plan(self, remote_root: str, rel: str, entry: FileEntry | None) -> FileEntry | None:
-        """``entry`` with what lets the receiver prove the target still holds it: its
-        hash or listed identity. A listing recorded before identities existed is proved
-        by hashing the target file now, provided it still has the listed size and mtime;
-        otherwise the plan names a version that no longer exists and the push will
-        conflict."""
-        if entry is None or entry.sha256 is not None or entry.identity is not None:
-            return entry
-        try:
-            observed = self.hash_entry(self.remote_join(remote_root, rel))
-        except (TransportError, NotImplementedError, OSError):
-            return entry
-        if (observed.size, observed.mtime_ns) != (entry.size, entry.mtime_ns):
-            return entry
-        return replace(entry, sha256=observed.sha256)
 
     def pull_files(
         self, remote_root: str, local_root: Path, rel_paths: list[str], *,

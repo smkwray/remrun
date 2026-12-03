@@ -704,11 +704,12 @@ def test_push_never_replaces_an_unhashed_target_swapped_after_listing(tmp_path, 
     assert outcomes == {"big.bin": "conflict"} and target.read_bytes() == b"E" * 4096
 
 
-@pytest.mark.parametrize("changed", [False, True])
-def test_push_without_a_listed_identity_proves_the_target_by_its_hash(tmp_path, changed):
+@pytest.mark.parametrize("target", ["unchanged", "edited, mtime restored", "already pushed"])
+def test_push_never_overwrites_a_target_its_old_listing_cannot_prove(tmp_path, target):
     """A listing recorded before identities existed names an unhashed target by size
-    and mtime only. The push hashes the target first and replaces it only if it is
-    still that version."""
+    and mtime only. Hashing the target now cannot prove it is the version listed back
+    then (a same-size edit with the mtime restored looks the same), so it is never
+    overwritten: a conflict, unless it already holds the pushed bytes."""
     from dataclasses import replace
 
     from remrun.manifest import build_manifest
@@ -717,18 +718,21 @@ def test_push_without_a_listed_identity_proves_the_target_by_its_hash(tmp_path, 
     local.mkdir()
     remote.mkdir()
     (local / "big.bin").write_bytes(b"L" * 4096)
-    target = remote / "big.bin"
-    target.write_bytes(b"R" * 4096)
+    path = remote / "big.bin"
+    path.write_bytes(b"R" * 4096)
     listed = {rel: replace(entry, identity=None)
               for rel, entry in build_manifest(remote, [], hash_below_bytes=1).items()}
-    if changed:
-        target.write_bytes(b"E" * 5000)
+    mtime = path.stat().st_mtime_ns
+    if target == "edited, mtime restored":
+        path.write_bytes(b"E" * 4096)
+        os.utime(path, ns=(mtime, mtime))
+    elif target == "already pushed":
+        path.write_bytes(b"L" * 4096)
+    before = path.read_bytes()
 
     outcomes = _local_pipe_posix().push_files(local, str(remote), ["big.bin"], expected=listed)
-    assert outcomes == {"big.bin": "conflict" if changed else "pushed"}
-    assert target.read_bytes() == (b"E" * 5000 if changed else b"L" * 4096)
-
-
+    assert outcomes == {"big.bin": "skipped" if target == "already pushed" else "conflict"}
+    assert path.read_bytes() == before
 @pytest.mark.parametrize("direction", ["push", "pull"])
 def test_a_file_from_before_1970_keeps_its_mtime(tmp_path, direction):
     """A pre-epoch modification time is negative and valid: archives carry it exactly
