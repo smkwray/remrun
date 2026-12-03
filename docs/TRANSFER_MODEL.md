@@ -200,8 +200,10 @@ only then moved into the cache over whatever is there. Each cached file has a lo
 removed, so two runs sending the same input at once leave one whole, checked file, and a
 cleanup never removes a file a run is taking. On Windows another program can hold a cached
 file open so that it cannot be replaced; the run then uses its own upload and reports the
-file as `input_cache_stuck`. The disk check counts an input twice while the target has not
-cached it. When a cached input is gone by the time the run reaches it (another
+file as `input_cache_stuck`. A run waits at most three minutes for another holder of a
+cached file's lock; after that it skips the cache for that input, copies its own checked
+upload into its tree, and reports `input_cache_bypassed`. The disk check counts an input
+twice while the target has not cached it. When a cached input is gone by the time the run reaches it (another
 controller's cleanup removed it), the disk is measured again before it is sent, and the
 candidate is refused below the floor. Each tree records the cache files it used. The next
 commit run from this controller to that target, and `remrun clean --work`, remove a cached
