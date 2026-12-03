@@ -3106,15 +3106,23 @@ def _atomic_write_local(dest: Path, fill, *, mode: int | None = None) -> None:
         raise
 
 
-def _install_output_no_replace(tmp: Path, dest: Path) -> None:
-    """Atomically publish ``tmp`` only when ``dest`` is still absent."""
+def _install_output_no_replace(tmp: Path, dest: Path) -> str | None:
+    """Atomically publish ``tmp`` only when ``dest`` is still absent.
+
+    Publication stands once the rename or link succeeds; a scratch name that cannot be
+    removed afterwards is returned as a warning instead of failing the publication.
+    """
     if os.name == "nt":
         # Windows rename is atomic and refuses an existing destination.
         _retry_windows_file_lock(lambda: os.rename(tmp, dest))
-    else:
-        # A same-directory hard link provides create-if-absent semantics on POSIX.
-        os.link(tmp, dest)
+        return None
+    # A same-directory hard link provides create-if-absent semantics on POSIX.
+    os.link(tmp, dest)
+    try:
         tmp.unlink()
+    except OSError as exc:
+        return f"could not remove scratch copy {tmp.name}: {exc}"
+    return None
 
 
 def _fetch_output_local(

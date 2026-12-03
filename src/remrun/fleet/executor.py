@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -14,6 +16,7 @@ from typing import Any, Callable
 
 from ..config import RemrunConfig, load_config, load_retention
 from ..job_observation import JobObservation, controller_label, job_observation_enabled
+from ..manifest import _is_directory_link, path_identity, sha256_file
 from ..state import default_state_root, iso_plus_seconds, utc_now_iso
 from ..target_resources import (
     EMPTY_POLICY_DIGEST,
@@ -25,6 +28,8 @@ from ..target_resources import (
 from ..transport import (
     GuardFinalizationError,
     TransportError,
+    _fsync_dir,
+    _install_output_no_replace,
     finalize_durable_result,
     make_transport,
 )
@@ -923,11 +928,12 @@ def run_batch(device_name: str, tasks: list[FleetTask], config: RemrunConfig, *,
             before_target_cleanup=before_target_cleanup,
             on_target_finalization=on_target_finalization,
         )
-    except _OutputReturnOwnershipLost:
+    except _OutputReturnOwnershipLost as exc:
         return {
             "ok": False, "device": device_name, "ownership_lost": True,
             "completion_state": "unknown", "command_started": True,
             "error": "lost batch ownership during output return",
+            "output_return_receipts": exc.receipts,
         }
     admission = result.pop("_memory_admission", None)
     if (
@@ -1718,13 +1724,11 @@ def _run_prepared_batch(device_name: str, tasks: list[FleetTask], config: Remrun
             )
             rows = [{**row, "ok": row["outcome"] == "succeeded",
                      "error": row["message"]} for row in rows]
-            rows, output_return_started = _return_outputs(
+            rows = _return_outputs(
                 tasks, rows, output_root, transport, job_ids,
+                staging_root=state_root / "fleet" / "return-staging",
                 before_output_return=before_output_return,
             )
-            if (output_return_started and before_output_return is not None
-                    and not before_output_return()):
-                raise _OutputReturnOwnershipLost
         except ResultProtocolError as exc:
             evidence_error = str(exc)
     stage_cleanup_error = None
@@ -1811,21 +1815,41 @@ def item_result_maps(item_results: list[dict[str, Any]]) -> tuple[dict[str, str 
 
 
 class _OutputReturnOwnershipLost(RuntimeError):
-    pass
+    def __init__(self, receipts: list[dict[str, Any]]) -> None:
+        super().__init__("lost batch ownership during output return")
+        self.receipts = receipts  # every file already published, by job
+
+
+# Return scratch older than this is a leftover of a controller that stopped; anything
+# younger may belong to a return still copying, so it is left alone.
+_STALE_RETURN_SCRATCH_S = 24 * 3600
+_RETURN_TEMP = re.compile(r"\.remrun-return-[0-9a-f]{32}\.tmp")
 
 
 def _return_outputs(
     tasks: list[FleetTask], rows: list[dict[str, Any]], output_root: str,
-    transport: Any, job_ids: list[str] | None, *,
+    transport: Any, job_ids: list[str] | None, *, staging_root: Path,
     before_output_return: Callable[[], bool] | None = None,
-) -> tuple[list[dict[str, Any]], bool]:
-    """Opt-in verified delivery; a failure preserves remote publication for review."""
+) -> list[dict[str, Any]]:
+    """Opt-in verified delivery; a failure preserves remote publication for review.
+
+    Outputs are fetched and verified under the controller's ``staging_root``, never
+    inside the return root. Each file then reaches its destination as a fsynced temp
+    copy beside it, published by a no-replace rename, so a hard stop can strand at
+    most one recognizable ``.remrun-return-*.tmp`` there.
+    """
     task_by_job = {
         (job_ids[index] if job_ids and index < len(job_ids) else f"adhoc-{index}"): task
         for index, task in enumerate(tasks)
     }
     delivered: list[dict[str, Any]] = []
+    published: list[dict[str, Any]] = []
     output_return_started = False
+
+    def keep_ownership() -> None:
+        if before_output_return is not None and not before_output_return():
+            raise _OutputReturnOwnershipLost(published)
+
     for original in rows:
         row = dict(original)
         task = task_by_job.get(str(row.get("job_id")))
@@ -1834,19 +1858,64 @@ def _return_outputs(
         if not return_root or row.get("publication") not in {"produced", "reused"}:
             delivered.append(row)
             continue
+        # Delivery selection is part of the sealed task contract, not a UI task-name table.
+        # All result/companion evidence was verified above and remains in the private queue.
+        output_policy = ((task.resolved_spec or {}).get("definition", {}).get("output", {})
+                         if task is not None else {})
+        excluded = set(output_policy.get("return_exclude_suffixes", []))
         rel_paths = list(row.get("outputs") or [])
-        if row.get("companion") is not None:
+        if row.get("companion") is not None and output_policy.get("return_companion", True):
             rel_paths.append(row["companion"])
-        receipts = []
+        rel_paths = list(dict.fromkeys(rel for rel in rel_paths if Path(rel).suffix.lower() not in excluded))
+        receipts: list[dict[str, Any]] = []
+        staging: Path | None = None
         try:
-            for rel in rel_paths:
-                if before_output_return is not None and not before_output_return():
-                    raise _OutputReturnOwnershipLost
-                output_return_started = True
-                components = rel.split("/")
-                remote_path = transport.native_join(output_root, *components)
-                local_path = _confined_return_path(Path(return_root), components)
-                receipts.append({"path": rel, **transport.fetch_output(remote_path, local_path)})
+            if not rel_paths:
+                raise TransportError("the verified result contains no deliverable files")
+            names = _return_names(task.prepared, output_policy, rel_paths)
+            keep_ownership()
+            output_return_started = True
+            root = Path(return_root)
+            # 1. Prove every destination absent or already equal before fetching anything.
+            plan: list[tuple[str, str, str, dict[str, Any] | None]] = []
+            for rel, name in zip(rel_paths, names):
+                remote_path = transport.native_join(output_root, *rel.split("/"))
+                plan.append((rel, name, remote_path,
+                             _proven_equal(_confined_return_path(root, name.split("/")),
+                                           name, transport.hash_file, remote_path)))
+            # 2. Fetch and verify the whole set into controller state, outside any tree.
+            staged: dict[int, tuple[Path, dict[str, Any]]] = {}
+            for index, (_rel, _name, remote_path, reused) in enumerate(plan):
+                if reused is not None:
+                    continue
+                keep_ownership()
+                if staging is None:
+                    _remove_stale_scratch(staging_root, None)
+                    staging = staging_root / uuid.uuid4().hex
+                    staging.mkdir(parents=True)
+                path = staging / f"{index:04d}"
+                staged[index] = (path, transport.fetch_output(remote_path, path))
+            # 3. Publish file by file; each receipt is recorded the moment its file is
+            # visible. A stop partway leaves exactly the files those receipts list.
+            for index, (rel, name, _remote, reused) in enumerate(plan):
+                if reused is not None:
+                    continue
+                keep_ownership()
+                path, fetched = staged[index]
+                receipt = {"path": rel, "delivered_path": name, **_install_staged(
+                    path, _confined_return_path(root, name.split("/")), name, fetched)}
+                receipts.append(receipt)
+                published.append({"job_id": row.get("job_id"), **receipt})
+            # 4. A reused file counts only if it still holds the output now.
+            for rel, name, _remote, reused in plan:
+                if reused is None:
+                    continue
+                dest = _confined_return_path(root, name.split("/"))
+                if (not dest.is_file() or dest.is_symlink()
+                        or "sha256:" + sha256_file(dest) != reused["sha256"]):
+                    raise TransportError(
+                        f"reused destination {name!r} changed before the return finished")
+                receipts.append({"path": rel, "delivered_path": name, **reused})
         except (OSError, TransportError) as exc:
             row.update({
                 "ok": False, "outcome": "review", "disposition": "none",
@@ -1862,18 +1931,137 @@ def _return_outputs(
                 "schema": "output-delivery-v1", "status": "complete",
                 "root": return_root, "receipts": receipts,
             }
+        finally:
+            if staging is not None:
+                shutil.rmtree(staging, ignore_errors=True)
         delivered.append(row)
-    return delivered, output_return_started
+    if output_return_started:
+        keep_ownership()
+    return delivered
+
+
+def _remove_stale_scratch(directory: Path, pattern: re.Pattern[str] | None) -> None:
+    """Delete return scratch a stopped controller left in ``directory``: entries matching
+    ``pattern`` (any entry when None) untouched for ``_STALE_RETURN_SCRATCH_S``."""
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return
+    cutoff = time.time() - _STALE_RETURN_SCRATCH_S
+    for entry in entries:
+        if pattern is not None and pattern.fullmatch(entry.name) is None:
+            continue
+        try:
+            info = entry.lstat()
+            if info.st_mtime >= cutoff:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                shutil.rmtree(entry)
+            elif stat.S_ISREG(info.st_mode):
+                entry.unlink()
+        except OSError:
+            continue
+
+
+def _proven_equal(dest: Path, name: str, remote_hash: Callable[[str], str],
+                  remote_path: str) -> dict[str, Any] | None:
+    """None when ``dest`` is absent; a reuse receipt when it provably holds the output."""
+    if not (dest.exists() or dest.is_symlink()):
+        return None
+    digest = remote_hash(remote_path)
+    if dest.is_symlink() or not dest.is_file() or sha256_file(dest) != digest:
+        raise TransportError(f"output return destination {name!r} already holds different bytes")
+    return {"schema": "verified-output-v1", "route": "reused",
+            "bytes": dest.stat().st_size, "sha256": "sha256:" + digest}
+
+
+def _install_staged(staged: Path, dest: Path, name: str,
+                    fetched: dict[str, Any]) -> dict[str, Any]:
+    """Copy one verified staged file beside ``dest`` and publish it only where ``dest``
+    is still absent. The receipt notes a scratch copy that could not be removed."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    _remove_stale_scratch(dest.parent, _RETURN_TEMP)
+    tmp = dest.parent / f".remrun-return-{uuid.uuid4().hex}.tmp"
+    try:
+        with staged.open("rb") as source, tmp.open("xb") as target:
+            shutil.copyfileobj(source, target, 1024 * 1024)
+            target.flush()
+            os.fsync(target.fileno())
+        if "sha256:" + sha256_file(tmp) != fetched["sha256"]:
+            raise TransportError(f"local copy of {name!r} disagrees with the verified output")
+        try:
+            warning = _install_output_no_replace(tmp, dest)
+        except FileExistsError:
+            if (dest.is_file() and not dest.is_symlink()
+                    and "sha256:" + sha256_file(dest) == fetched["sha256"]):
+                return {**fetched, "route": "reused"}
+            raise TransportError(
+                f"output return destination {name!r} appeared with different bytes") from None
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    _fsync_dir(dest.parent)
+    return {**fetched, **({"cleanup_warning": warning} if warning else {})}
+
+
+def _return_names(prepared: dict[str, Any], output_policy: dict[str, Any],
+                  rel_paths: list[str]) -> list[str]:
+    """Local relative names for verified outputs, refusing any clash before delivery.
+
+    With ``return_source_stem`` each output binds to exactly one prepared reservation
+    and takes its source file's stem in place of the reservation stem.
+    """
+    names = list(rel_paths)
+    reservations = (prepared.get("output") or {}).get("reservations") or []
+    if output_policy.get("return_source_stem") and reservations:
+        sources = {item.get("index"): item.get("source_path")
+                   for item in (prepared.get("payload") or {}).get("items") or []}
+        names = []
+        for rel in rel_paths:
+            parent, _, name = rel.rpartition("/")
+            bound = [row for row in reservations
+                     if name == row["stem"] or name.startswith(row["stem"] + ".")]
+            source = sources.get(bound[0]["item_index"]) if len(bound) == 1 else None
+            renamed = Path(source).stem + name[len(bound[0]["stem"]):] if source else ""
+            if renamed in {"", ".", ".."}:
+                raise TransportError(
+                    f"output {rel!r} does not bind to exactly one source file")
+            names.append(f"{parent}/{renamed}" if parent else renamed)
+    files: set[str] = set()
+    parents: set[str] = set()
+    for name in names:
+        key = path_identity(name)
+        if key in files:
+            raise TransportError(f"output return names collide at {name!r}")
+        files.add(key)
+        parts = key.split("/")
+        parents.update("/".join(parts[:end]) for end in range(1, len(parts)))
+    if files & parents:
+        raise TransportError("output return names a file where another output needs a directory")
+    return names
+
+
+def _crosses_link(path: Path) -> bool:
+    """A symlink or Windows junction, including on Python 3.11 (no ``os.path.isjunction``)."""
+    return os.path.lexists(path) and _is_directory_link(path)
 
 
 def _confined_return_path(root: Path, components: list[str]) -> Path:
-    """Resolve a prepared safe-relative output without traversing mutable links/mounts."""
+    """Resolve a prepared safe-relative output without traversing mutable links/mounts.
+
+    Preparation stores the return root canonicalized, so a link among its lexical
+    ancestors appeared afterwards; it is refused rather than followed.
+    """
+    for ancestor in (root, *root.parents):
+        if _crosses_link(ancestor):
+            raise TransportError("output return root crosses a link boundary")
     root = root.resolve(strict=False)
     cursor = root
-    is_junction = getattr(os.path, "isjunction", lambda _path: False)
     for component in components[:-1]:
         cursor = cursor / component
-        if cursor.is_symlink() or is_junction(cursor) or (cursor.exists() and os.path.ismount(cursor)):
+        if _crosses_link(cursor) or (cursor.exists() and os.path.ismount(cursor)):
             raise TransportError("output return path crosses a link or mount boundary")
         if cursor.exists() and not cursor.is_dir():
             raise TransportError("output return parent is not a directory")

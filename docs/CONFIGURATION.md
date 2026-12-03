@@ -294,7 +294,9 @@ Configured work is defined only under `[fleet.tasks.<name>]` in the private
 declares accepted input, typed options, fixed and option-derived capability requirements,
 batching and replay policy, exact cost units (or an honest `none`), output reservation and verification,
 completion evidence, and one or more device adapters. Unknown fields and unsafe
-combinations are rejected before enqueue.
+combinations are rejected before enqueue. `input.extensions` is either `["*"]` alone or
+suffixes made of `.` and lowercase ASCII letters and digits (`.mp4`, not `.tar.gz`), and a
+closed string option's `values` must all be non-empty.
 
 File inputs always end in a target-private verified copy. The default route streams one
 stable-open controller source in bounded chunks. A shared root is only an optimization:
@@ -308,9 +310,29 @@ on the already-selected device; it never makes the device ineligible.
 
 `output.allow_return = true` permits a caller to opt in with `--return-root DIR`. Successful
 ResultEnvelopeV2 output and companion paths are streamed back with target/controller SHA-256
-agreement before atomic local visibility. An equal existing destination is reused; different
-existing bytes are preserved and the job is held for review. Without `--return-root`, mapped
-shared-output verification and external synchronization behave exactly as before.
+agreement before atomic local visibility. Three optional `output` keys, which require
+`allow_return` and change the task's sealed identity, shape what returns:
+`return_companion = false` keeps the companion out of the returned tree (it stays in the
+job's result), `return_exclude_suffixes = [".json"]` skips files by their last suffix,
+ignoring case, and `return_source_stem = true` names each file after the source file of the
+one reservation it belongs to instead of the reservation stem.
+
+Every destination is checked first: an equal existing file is reused, but if two
+destinations would name one file (compared ignoring case and Unicode normalization) or one
+holds different bytes, nothing is installed, existing bytes are preserved and the job is held
+for review. The remaining files are then fetched and verified into the controller's state
+directory, outside the return root; any failure there installs nothing. Only then is each
+file copied to a hidden `.remrun-return-<id>.tmp` beside its destination, flushed to disk,
+and published by an atomic rename that refuses to replace a destination that appeared
+meanwhile; an existing file counted as already delivered is re-checked last. Each file's
+publication is atomic, but the sequence is not. If it stops partway on a clash or a lost
+queue lease, the files already published stay and the receipts list exactly those. A crash
+also leaves them, records no delivery, and can strand one `.remrun-return-<id>.tmp`; the next
+return to that directory removes such files once they are a day old, and they are safe to
+delete by hand. Each receipt records the result's `path` and the local `delivered_path` under
+the return root, plus a `cleanup_warning` when a published file's scratch name could not be
+removed. Without `--return-root`, mapped shared-output verification and external
+synchronization behave exactly as before.
 
 Every configured task declares `execution.replay = "at-most-once-v1"` or
 `"idempotent-v1"`. The latter is truthful only for a target worker with a durable atomic ledger

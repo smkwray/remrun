@@ -21,6 +21,7 @@ class TaskContractError(ValueError):
 
 _NAME_RE = re.compile(r"^[a-z][a-z0-9._-]{0,63}$")
 _OPTION_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+_EXTENSION_RE = re.compile(r"\.[a-z0-9]+")
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _RESERVED_OPTIONS = {"argv", "spec_id", "prepared_id", "work_id"}
@@ -31,8 +32,9 @@ _INPUT_MODES = {"none", "text", "files", "text-or-files"}
 _ROUTE_STATUSES = {"eligible", "ineligible"}
 _ROUTE_REASONS = {
     "configured", "explicit_only", "disabled", "missing_adapter",
-    "device_unconfigured", "malformed",
+    "missing_capabilities", "device_unconfigured", "malformed",
 }
+_TASK_ROUTES_VERSION = 3
 
 
 def canonical_json(value: Any) -> str:
@@ -143,6 +145,27 @@ def _argv(value: Any, field: str) -> list[str]:
     return list(value)
 
 
+def _extensions(value: Any, field: str) -> list[str]:
+    """The accepted-input suffix grammar, shared by task resolution and route projection:
+    ``["*"]`` alone, or suffixes of a dot and lowercase ASCII letters and digits."""
+    if not isinstance(value, list) or not value:
+        raise TaskContractError(f"{field} must be a non-empty list")
+    for ext in value:
+        if not isinstance(ext, str) or (ext != "*" and _EXTENSION_RE.fullmatch(ext) is None):
+            raise TaskContractError(
+                f"{field} entries must be '*' or lowercase suffixes: '.' then ASCII "
+                "letters a-z and digits only")
+    if "*" in value and set(value) != {"*"}:
+        raise TaskContractError(f"{field} '*' accepts every file and must stand alone")
+    return sorted(set(value))
+
+
+def _closed_strings(values: Any, field: str) -> None:
+    """Closed string values are non-empty strings, in task resolution and route projection."""
+    if not isinstance(values, list) or any(not isinstance(v, str) or not v for v in values):
+        raise TaskContractError(f"{field} must be non-empty strings")
+
+
 def _validate_input(raw: Any) -> dict[str, Any]:
     table = _table(raw, "input")
     _closed(table, {"mode", "extensions", "split", "file_identity"}, "input")
@@ -155,17 +178,7 @@ def _validate_input(raw: Any) -> dict[str, Any]:
     out: dict[str, Any] = {"mode": mode, "split": split}
     if file_capable:
         _required(table, {"extensions", "file_identity"}, "input")
-        exts = table["extensions"]
-        if not isinstance(exts, list) or not exts:
-            raise TaskContractError("input.extensions must be a non-empty list")
-        normalized: set[str] = set()
-        for ext in exts:
-            if not isinstance(ext, str) or (ext != "*" and
-                    (not ext.startswith(".") or ext != ext.lower() or len(ext) < 2)):
-                raise TaskContractError(
-                    "input.extensions entries must be '*' or lowercase suffixes beginning with '.'")
-            normalized.add(ext)
-        out["extensions"] = sorted(normalized)
+        out["extensions"] = _extensions(table["extensions"], "input.extensions")
         out["file_identity"] = _enum(
             table["file_identity"], {"metadata", "sha256"}, "input.file_identity")
     elif "extensions" in table or "file_identity" in table:
@@ -253,6 +266,8 @@ def _validate_options(raw: Any) -> dict[str, Any]:
             if not isinstance(spec["values"], list) or not spec["values"]:
                 raise TaskContractError(f"options.{name}.values must be a non-empty list")
             row["values"] = [typed(item, f"options.{name}.values") for item in spec["values"]]
+            if kind == "string":
+                _closed_strings(row["values"], f"options.{name}.values")
             if "default" in row and row["default"] not in row["values"]:
                 raise TaskContractError(f"options.{name}.default is outside its values")
         out[name] = row
@@ -373,7 +388,8 @@ def _validate_cost(raw: Any, input_spec: Mapping[str, Any],
 def _validate_output(raw: Any, input_spec: Mapping[str, Any]) -> dict[str, Any]:
     table = _table(raw, "output")
     allowed = {"reservation", "allow_root_override", "allow_return", "verification",
-               "missing_mapping", "no_change"}
+               "missing_mapping", "no_change", "return_companion", "return_exclude_suffixes",
+               "return_source_stem"}
     _closed(table, allowed, "output")
     _required(table, {"reservation", "allow_root_override", "verification"}, "output")
     reservation = _enum(table["reservation"],
@@ -389,6 +405,24 @@ def _validate_output(raw: Any, input_spec: Mapping[str, Any]) -> dict[str, Any]:
     # its exact content-addressed spec identity across this optional feature addition.
     if "allow_return" in table:
         out["allow_return"] = _bool(table["allow_return"], "output.allow_return")
+    if "return_companion" in table:
+        out["return_companion"] = _bool(table["return_companion"], "output.return_companion")
+    if "return_exclude_suffixes" in table:
+        suffixes = table["return_exclude_suffixes"]
+        if not isinstance(suffixes, list) or any(
+            not isinstance(ext, str) or re.fullmatch(r"\.[a-z0-9]+", ext) is None
+            for ext in suffixes
+        ) or len(suffixes) != len(set(suffixes)):
+            raise TaskContractError("output.return_exclude_suffixes must be unique lowercase suffixes")
+        out["return_exclude_suffixes"] = sorted(suffixes)
+    if "return_source_stem" in table:
+        out["return_source_stem"] = _bool(table["return_source_stem"], "output.return_source_stem")
+    if (
+        "return_companion" in table
+        or "return_exclude_suffixes" in table
+        or "return_source_stem" in table
+    ) and not out.get("allow_return"):
+        raise TaskContractError("output return filtering requires allow_return")
     if reservation != "none" and input_spec["mode"] not in {"files", "text-or-files"}:
         raise TaskContractError("output reservation requires file-capable input")
     if reservation == "content-work-stem-v1" and input_spec.get("file_identity") != "sha256":
@@ -596,6 +630,138 @@ def resolve_tasks(config: Any) -> dict[str, dict[str, Any]]:
     }
 
 
+def _definition_table(spec: Any) -> dict[str, Any] | None:
+    if not isinstance(spec, dict):
+        return None
+    definition = spec.get("definition")
+    return definition if isinstance(definition, dict) else None
+
+
+def _adapter_provides(spec: Any, device: str) -> frozenset[str] | None:
+    """Return adapter provides, or None when the device has no adapter."""
+    if not isinstance(spec, dict):
+        return None
+    adapters = spec.get("adapters")
+    if not isinstance(adapters, dict) or device not in adapters:
+        return None
+    adapter = adapters[device]
+    if not isinstance(adapter, dict):
+        return None
+    provides = adapter.get("provides", [])
+    if not isinstance(provides, list) or any(not isinstance(item, str) for item in provides):
+        return None
+    return frozenset(provides)
+
+
+def _fixed_requirements(spec: Any) -> frozenset[str] | None:
+    definition = _definition_table(spec)
+    if definition is None:
+        return None
+    routing = definition.get("routing")
+    if not isinstance(routing, dict):
+        return None
+    requirements = routing.get("requirements", [])
+    if not isinstance(requirements, list) \
+            or any(not isinstance(item, str) for item in requirements):
+        return None
+    return frozenset(requirements)
+
+
+def _option_value_requirements(spec: Any, option_name: str, value: str) -> frozenset[str]:
+    definition = _definition_table(spec)
+    if definition is None:
+        return frozenset()
+    routing = definition.get("routing")
+    if not isinstance(routing, dict):
+        return frozenset()
+    by_option = routing.get("requirements_by_option") or {}
+    if not isinstance(by_option, dict):
+        return frozenset()
+    value_map = by_option.get(option_name) or {}
+    if not isinstance(value_map, dict):
+        return frozenset()
+    needed = value_map.get(value, [])
+    if not isinstance(needed, list) or any(not isinstance(item, str) for item in needed):
+        return frozenset()
+    return frozenset(needed)
+
+
+def closed_string_option_names(spec: Any) -> list[str]:
+    """Option ids that declare a closed string domain, in definition order."""
+    definition = _definition_table(spec)
+    if definition is None:
+        return []
+    options = definition.get("options")
+    if not isinstance(options, dict):
+        return []
+    names: list[str] = []
+    for name, option in options.items():
+        if not isinstance(option, dict):
+            continue
+        if option.get("type") != "string":
+            continue
+        values = option.get("values")
+        if isinstance(values, list) and values:
+            names.append(name)
+    return names
+
+
+def accepted_closed_option_values(spec: Any, device: str) -> dict[str, list[str]]:
+    """Project accepted closed-string values for one task/device route.
+
+    ``accepted(D, T, O) = legal_values(T, O)`` filtered by
+    ``fixed_requirements(T) ∪ option_requirements(T, O, value) ⊆ adapter_provides``.
+    Open text, numeric, and flag options are omitted. Values stay in declaration
+    order and are unique. An absent adapter yields an empty list per closed option.
+    """
+    definition = _definition_table(spec)
+    provides = _adapter_provides(spec, device)
+    fixed = _fixed_requirements(spec)
+    out: dict[str, list[str]] = {}
+    if definition is None or fixed is None:
+        return out
+    options = definition.get("options")
+    if not isinstance(options, dict):
+        return out
+    for name in closed_string_option_names(spec):
+        option = options[name]
+        legal = option["values"]
+        if provides is None:
+            out[name] = []
+            continue
+        accepted: list[str] = []
+        seen: set[str] = set()
+        for value in legal:
+            if not isinstance(value, str) or value in seen:
+                continue
+            needed = fixed | _option_value_requirements(spec, name, value)
+            if needed <= provides:
+                accepted.append(value)
+                seen.add(value)
+        out[name] = accepted
+    return out
+
+
+def _capability_routed_options_supported(spec: Any, device: str) -> bool:
+    """False when a capability-routed closed option has no accepted value."""
+    definition = _definition_table(spec)
+    if definition is None:
+        return False
+    routing = definition.get("routing")
+    if not isinstance(routing, dict):
+        return False
+    by_option = routing.get("requirements_by_option") or {}
+    if not isinstance(by_option, dict) or not by_option:
+        return True
+    accepted = accepted_closed_option_values(spec, device)
+    for name in by_option:
+        if name not in accepted:
+            continue
+        if not accepted[name]:
+            return False
+    return True
+
+
 def resolved_route_eligibility(
     spec: Any,
     device: str,
@@ -613,6 +779,11 @@ def resolved_route_eligibility(
     top of this predicate.  All execution paths use this same static boundary so a
     disabled or unconfigured route cannot be selected by a caller that bypasses the
     planner.
+
+    Ordering: device validity and enablement, then adapter existence and declared
+    capabilities, and only then automatic-placement exclusion (``explicit_only``).
+    Explicit pinning may waive Auto exclusion; it may not waive a missing adapter
+    or missing capabilities.
     """
     if not isinstance(device, str) or not device:
         return "ineligible", "malformed"
@@ -624,9 +795,9 @@ def resolved_route_eligibility(
         return "ineligible", "malformed"
     if not device_enabled:
         return "ineligible", "disabled"
-    if not device_automatic and not allow_explicit_only:
-        return "ineligible", "explicit_only"
     if not requires_adapter:
+        if not device_automatic and not allow_explicit_only:
+            return "ineligible", "explicit_only"
         return "eligible", "configured"
     if not isinstance(spec, dict):
         return "ineligible", "malformed"
@@ -638,10 +809,19 @@ def resolved_route_eligibility(
     adapter = adapters[device]
     if not isinstance(adapter, dict):
         return "ineligible", "malformed"
+    provides = _adapter_provides(spec, device)
+    fixed = _fixed_requirements(spec)
+    if provides is None or fixed is None:
+        return "ineligible", "malformed"
+    if not fixed <= provides:
+        return "ineligible", "missing_capabilities"
+    if not _capability_routed_options_supported(spec, device):
+        return "ineligible", "missing_capabilities"
+    if not device_automatic and not allow_explicit_only:
+        return "ineligible", "explicit_only"
     # Full resolved specs are validated by ``resolve_tasks`` and by the route
-    # projection itself.  The shared planner predicate intentionally only needs
-    # the adapter roster boundary here; hand-built test carriers and legacy
-    # internal callers may omit the content-addressed adapter identity.
+    # projection itself.  Hand-built test carriers and legacy internal callers may
+    # omit the content-addressed adapter identity.
     return "eligible", "configured"
 
 
@@ -650,18 +830,21 @@ def validate_task_routes_document(document: Any) -> None:
     if not isinstance(document, dict) or set(document) != {"schema", "version", "routes"}:
         raise TaskContractError("task-routes document has unknown or missing fields")
     if document["schema"] != _TASK_ROUTES_SCHEMA \
-            or type(document["version"]) is not int or document["version"] != 1:
+            or type(document["version"]) is not int \
+            or document["version"] != _TASK_ROUTES_VERSION:
         raise TaskContractError("task-routes document schema or version is invalid")
     routes = document["routes"]
     if not isinstance(routes, list):
         raise TaskContractError("task-routes routes must be a list")
     seen: set[tuple[str, str]] = set()
     previous: tuple[str, str] | None = None
-    contracts: dict[str, tuple[str, str, tuple[str, ...]]] = {}
+    # Cross-device equality binds task-wide identity, not per-device accepted values.
+    contracts: dict[str, tuple[str, str, tuple[str, ...], tuple[str, ...]]] = {}
     for index, entry in enumerate(routes):
         field = f"task-routes.routes[{index}]"
         expected = {
-            "task", "spec_id", "device", "input_mode", "accepted_option_ids", "eligibility",
+            "task", "spec_id", "device", "input_mode", "accepted_option_ids",
+            "accepted_file_extensions", "accepted_option_values", "eligibility",
         }
         if not isinstance(entry, dict) or set(entry) != expected:
             raise TaskContractError(f"{field} has unknown or missing fields")
@@ -680,12 +863,42 @@ def validate_task_routes_document(document: Any) -> None:
         seen.add(key)
         verify_id(entry["spec_id"], f"{field}.spec_id")
         input_mode = _enum(entry["input_mode"], _INPUT_MODES, f"{field}.input_mode")
+        extensions = entry["accepted_file_extensions"]
+        if input_mode in {"files", "text-or-files"}:
+            if _extensions(extensions, f"{field}.accepted_file_extensions") != extensions:
+                raise TaskContractError(f"{field}.accepted_file_extensions must be sorted and unique")
+        elif extensions != []:
+            raise TaskContractError(f"{field}.accepted_file_extensions disagrees with input mode")
         option_ids = entry["accepted_option_ids"]
         if not isinstance(option_ids, list) \
                 or any(not isinstance(option, str) or _OPTION_RE.fullmatch(option) is None
                        for option in option_ids) \
                 or option_ids != sorted(set(option_ids)):
             raise TaskContractError(f"{field}.accepted_option_ids must be sorted and unique")
+        values_map = entry["accepted_option_values"]
+        if not isinstance(values_map, dict):
+            raise TaskContractError(f"{field}.accepted_option_values must be a table")
+        previous_value_key: str | None = None
+        for option_name, values in values_map.items():
+            if not isinstance(option_name, str) or _OPTION_RE.fullmatch(option_name) is None:
+                raise TaskContractError(
+                    f"{field}.accepted_option_values has an invalid option id"
+                )
+            if previous_value_key is not None and option_name <= previous_value_key:
+                raise TaskContractError(
+                    f"{field}.accepted_option_values keys must be sorted"
+                )
+            previous_value_key = option_name
+            if option_name not in option_ids:
+                raise TaskContractError(
+                    f"{field}.accepted_option_values refers to unknown option "
+                    f"{option_name!r}"
+                )
+            _closed_strings(values, f"{field}.accepted_option_values[{option_name!r}]")
+            if len(values) != len(set(values)):
+                raise TaskContractError(
+                    f"{field}.accepted_option_values[{option_name!r}] must be unique"
+                )
         eligibility = entry["eligibility"]
         if not isinstance(eligibility, dict) or set(eligibility) != {"status", "reason"}:
             raise TaskContractError(f"{field}.eligibility has unknown or missing fields")
@@ -695,7 +908,7 @@ def validate_task_routes_document(document: Any) -> None:
             eligibility["reason"] == "configured"
         ):
             raise TaskContractError(f"{field}.eligibility status and reason disagree")
-        contract = (entry["spec_id"], input_mode, tuple(option_ids))
+        contract = (entry["spec_id"], input_mode, tuple(option_ids), tuple(extensions))
         previous_contract = contracts.setdefault(task, contract)
         if previous_contract != contract:
             raise TaskContractError(
@@ -709,6 +922,11 @@ def task_routes_document(specs: Any, devices: Any) -> dict[str, Any]:
     This document is intentionally static and no-probe: a route marked eligible
     has a valid adapter on an enabled configured device, while live placement may
     still reject it for reachability, qualification, capacity, or queue state.
+
+    Compatibility: version 3 replaced version 1 with no transition. Each route adds
+    ``accepted_file_extensions`` and ``accepted_option_values``, and eligibility may
+    report ``missing_capabilities``; ``validate_task_routes_document`` accepts only
+    version 3, so a consumer pinned to version 1 must be upgraded with remrun.
     """
     if not isinstance(specs, dict):
         raise TaskContractError("resolved tasks must be a table")
@@ -743,18 +961,23 @@ def task_routes_document(specs: Any, devices: Any) -> dict[str, Any]:
                 device_enabled=enabled,
                 device_automatic=getattr(device_config, "automatic_placement", True),
             )
+            value_map = accepted_closed_option_values(spec, device_name)
             routes.append({
                 "task": task_name,
                 "spec_id": spec["spec_id"],
                 "device": device_name,
                 "input_mode": mode,
+                "accepted_file_extensions": sorted(input_spec.get("extensions", [])),
                 "accepted_option_ids": option_ids,
+                "accepted_option_values": {
+                    key: value_map[key] for key in sorted(value_map)
+                },
                 "eligibility": {"status": status, "reason": reason},
             })
     routes.sort(key=lambda route: (route["task"], route["device"]))
     document: dict[str, Any] = {
         "schema": _TASK_ROUTES_SCHEMA,
-        "version": 1,
+        "version": _TASK_ROUTES_VERSION,
         "routes": routes,
     }
     validate_task_routes_document(document)

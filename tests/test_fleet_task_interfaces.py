@@ -71,7 +71,9 @@ def test_route_projection_court_1_is_closed_sorted_and_supports_all_modes(
             "spec_id": specs[name]["spec_id"],
             "device": "BOX",
             "input_mode": specs[name]["definition"]["input"]["mode"],
+            "accepted_file_extensions": specs[name]["definition"]["input"].get("extensions", []),
             "accepted_option_ids": [],
+            "accepted_option_values": {},
             "eligibility": {"status": "eligible", "reason": "configured"},
         }
         for name in sorted(specs)
@@ -79,7 +81,7 @@ def test_route_projection_court_1_is_closed_sorted_and_supports_all_modes(
 
     assert document == {
         "schema": "remrun.fleet.task-routes",
-        "version": 1,
+        "version": 3,
         "routes": expected_routes,
     }
 
@@ -151,7 +153,9 @@ def test_route_projection_human_projection_uses_reporter_and_same_document(
         "remrun: task_route "
         f"task={expected['task']} spec_id={expected['spec_id']} "
         f"device={expected['device']} input_mode={expected['input_mode']} "
+        f"accepted_file_extensions={expected['accepted_file_extensions']} "
         f"accepted_option_ids={expected['accepted_option_ids']} "
+        f"accepted_option_values={expected['accepted_option_values']} "
         f"eligibility={json.dumps(expected['eligibility'])}\n"
     )
 
@@ -177,18 +181,22 @@ def test_malformed_projection_is_rejected(document) -> None:  # noqa: ANN001
 def test_projection_rejects_cross_device_contract_drift() -> None:
     document = {
         "schema": "remrun.fleet.task-routes",
-        "version": 1,
+        "version": 3,
         "routes": [
             {
                 "task": "same", "spec_id": "sha256:" + "0" * 64,
                 "device": "A", "input_mode": "text",
+                "accepted_file_extensions": [],
                 "accepted_option_ids": ["voice"],
+                "accepted_option_values": {},
                 "eligibility": {"status": "eligible", "reason": "configured"},
             },
             {
                 "task": "same", "spec_id": "sha256:" + "1" * 64,
                 "device": "B", "input_mode": "text",
+                "accepted_file_extensions": [],
                 "accepted_option_ids": ["voice"],
+                "accepted_option_values": {},
                 "eligibility": {"status": "eligible", "reason": "configured"},
             },
         ],
@@ -211,12 +219,14 @@ def test_new_route_schema_rejects_unknown_unsorted_and_incoherent_fields(mutate)
     row = {
         "task": "same", "spec_id": "sha256:" + "0" * 64,
         "device": "A", "input_mode": "text",
+        "accepted_file_extensions": [],
         "accepted_option_ids": ["speed", "voice"],
+        "accepted_option_values": {},
         "eligibility": {"status": "eligible", "reason": "configured"},
     }
     mutate(row)
     document = {
-        "schema": "remrun.fleet.task-routes", "version": 1, "routes": [row],
+        "schema": "remrun.fleet.task-routes", "version": 3, "routes": [row],
     }
     with pytest.raises(TaskContractError):
         validate_task_routes_document(document)
@@ -225,11 +235,14 @@ def test_new_route_schema_rejects_unknown_unsorted_and_incoherent_fields(mutate)
 def test_new_route_schema_rejects_duplicate_task_device_pair() -> None:
     row = {
         "task": "same", "spec_id": "sha256:" + "0" * 64,
-        "device": "A", "input_mode": "text", "accepted_option_ids": [],
+        "device": "A", "input_mode": "text",
+        "accepted_file_extensions": [],
+        "accepted_option_ids": [],
+        "accepted_option_values": {},
         "eligibility": {"status": "eligible", "reason": "configured"},
     }
     document = {
-        "schema": "remrun.fleet.task-routes", "version": 1,
+        "schema": "remrun.fleet.task-routes", "version": 3,
         "routes": [row, deepcopy(row)],
     }
     with pytest.raises(TaskContractError, match="duplicate task/device route"):
@@ -621,7 +634,9 @@ def test_route_projection_court_4_accepts_arbitrary_configured_adapter_without_b
         "spec_id": document["routes"][0]["spec_id"],
         "device": "NOVEL-DEVICE",
         "input_mode": "text",
+        "accepted_file_extensions": [],
         "accepted_option_ids": [],
+        "accepted_option_values": {},
         "eligibility": {"status": "eligible", "reason": "configured"},
     }]
 

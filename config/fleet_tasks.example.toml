@@ -4,7 +4,7 @@
 
 [fleet.tasks.zotomatic.input]
 mode = "files"                    # none | text | files | text-or-files
-extensions = [".zot"]             # required for file-capable modes; "*" allows all
+extensions = [".zot"]             # required for file-capable modes; "*" alone allows all
 split = "per-item"                # never | per-item
 file_identity = "sha256"          # metadata | sha256
 

@@ -10,6 +10,7 @@ from remrun.fleet.probes import build_snapshot
 from remrun.fleet.profiles import prepared_profile_key
 from remrun.fleet.resources import ResourceView, _parse_posix, apply_gpu_memory_topology
 from remrun.fleet.resources_render import to_dict
+from remrun.fleet.task_contract import resolve_task_spec
 from remrun.gpu_topology import GpuTopologyError, resolve_gpu_memory_topology
 from remrun.models import Device
 from remrun.resource_context import build_resource_envelope
@@ -144,7 +145,7 @@ def test_probe_entrypoint_applies_device_topology_declaration():
     assert snapshot.gpus[0].vram_total_bytes.status == "not_applicable"
 
 
-def test_numeric_nvidia_explicit_unified_flows_to_snapshot_and_placement():
+def test_numeric_nvidia_explicit_unified_flows_to_snapshot_and_placement(tmp_path):
     payload = _payload(
         available_bytes=10_000 * 1024**2,
         gpu={
@@ -181,10 +182,29 @@ def test_numeric_nvidia_explicit_unified_flows_to_snapshot_and_placement():
     assert automatic.gpu_memory_topology == "discrete"
     assert automatic.gpu_kind == "discrete"
 
+    # Placement first applies the resolved route predicate, so the task carries a spec
+    # resolved exactly as configuration would resolve it.
+    spec = resolve_task_spec("opaque", {
+        "input": {"mode": "text", "split": "never"},
+        "prepare": {"mode": "none"},
+        "routing": {"requirements": [], "requirements_by_option": {}},
+        "execution": {"batching": "never", "replay": "at-most-once-v1"},
+        "cost": {"measure": "none", "bucket_options": []},
+        "output": {"reservation": "none", "allow_root_override": False,
+                   "verification": "none"},
+        "completion": {"protocol": "exit-code-v1", "evidence": "never",
+                       "companion": "forbidden", "allowed_publication": ["none"],
+                       "unstructured_memory": "ignore"},
+        "options": {},
+        "adapters": {"opaque": {
+            "engine": "engine", "argv": ["/workers/opaque"], "pool": False,
+            "memory_kind": "gpu", "capability_paths": [], "provides": [],
+        }},
+    }, devices={"opaque"}, repo_root=tmp_path)
     task = FleetTask(
         task_name="opaque",
         prepared={
-            "spec_id": "spec-1",
+            "spec_id": spec["spec_id"],
             "prepared_id": "prepared-1",
             "kind": "task",
             "cost": {
@@ -192,11 +212,7 @@ def test_numeric_nvidia_explicit_unified_flows_to_snapshot_and_placement():
                 "status": "exact",
             },
         },
-        resolved_spec={
-            "adapters": {
-                "opaque": {"engine": "engine", "memory_kind": "gpu", "provides": []}
-            }
-        },
+        resolved_spec=spec,
     )
     profiles = {
         prepared_profile_key(task, "opaque"): {
