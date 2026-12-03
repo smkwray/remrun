@@ -192,15 +192,27 @@ one file per content, at `<state_root>/work/inputs/<sha256>`. A rerun with the s
 from any controller, sends nothing; the target copies the cached file into the run's tree.
 That copy is a plain file, never a link to the cached one, so a command that changes its
 input changes only its own tree. The target hashes the bytes as it copies them: a cached
-file whose size or SHA-256 no longer matches its name is deleted and the input is sent
-again. A missing input is streamed into the run's own directory, checked against its
-SHA-256, and only then moved into the cache, so two runs sending the same input at once
-leave one whole, checked file. The disk check counts an input twice while the target has not
-cached it. Each tree records the cache files it used. The next commit run from this
-controller to that target, and `remrun clean --work`, remove a cached input that no live or
-kept tree names and that no run has used for `[logging] failed_log_retention_days`. The
-target checks the cache as it checks a tree: `work` and `inputs` must be plain directories
-under the state root, and only files named by a SHA-256 are removed.
+file whose size or SHA-256 no longer matches its name, or that is a link or not a file at
+all, is removed (a link itself, never what it points to) and the input is sent again. A
+missing input is streamed into the run's own directory, checked against its SHA-256, and
+only then moved into the cache over whatever is there. Each cached file has a lock under
+`inputs/.locks/`, held while a run takes the file, publishes it or copies it, and while it is
+removed, so two runs sending the same input at once leave one whole, checked file, and a
+cleanup never removes a file a run is taking. On Windows another program can hold a cached
+file open so that it cannot be replaced; the run then uses its own upload and reports the
+file as `input_cache_stuck`. The disk check counts an input twice while the target has not
+cached it. When a cached input is gone by the time the run reaches it (another
+controller's cleanup removed it), the disk is measured again before it is sent, and the
+candidate is refused below the floor. Each tree records the cache files it used. The next
+commit run from this controller to that target, and `remrun clean --work`, remove a cached
+input that no live or kept tree names and that no run has used for
+`[logging] failed_log_retention_days`, skipping one a run holds. The target checks the cache
+as it checks a tree: `work` and `inputs` must be plain directories under the state root,
+and only files named by a SHA-256 are removed. On macOS and Linux targets this goes through
+directories opened without following links. On Windows the cache is checked by path again
+immediately before each removal, so, as for trees, a process running as the same user with
+write access to the state root could still redirect a removal between that check and the
+removal.
 
 The command runs in `tree/<your relative directory>` with the target's usual virtual
 environment for the project. A declared `[run.bootstrap]` is checked on the target before

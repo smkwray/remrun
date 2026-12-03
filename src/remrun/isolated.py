@@ -937,7 +937,9 @@ def seed_commit_tree(
     Order: prune old trees and cached inputs, measure the disk, size the bundle, refuse
     below the floor; only then write: cache, bundle fetch, clone, checkout, ``--input``
     overlay (from the target's input cache), and the launch manifests the pullback
-    compares against.
+    compares against. An input counted as cached that is gone by the time it is placed
+    (another controller pruned it) is sent only after the disk is measured again; below
+    the floor that raises ``CandidateRefusal`` too, and the caller removes the tree.
     """
     prune_work_trees(transport, plan, policy, report)
     cached: dict[str, int] = {}
@@ -1030,8 +1032,15 @@ def seed_commit_tree(
     ])
     if source.inputs:
         _input_cache_mark(plan.target.name).touch()
-    for item in source.inputs:
-        _place_input(transport, work, local_root, item, report)
+    # What each input was budgeted at the floor: its copy, and the cached copy when the
+    # target had none.
+    costs = [int(item["bytes"]) * (1 if cached.get(item["sha256"]) == int(item["bytes"])
+                                   else 2) for item in source.inputs]
+    for index, item in enumerate(source.inputs):
+        size = int(item["bytes"])
+        _place_input(transport, work, local_root, item, report, None if costs[index] > size
+                     else partial(_floor_again, transport, plan, config, work,
+                                  2 * size + sum(costs[index + 1:]), report))
     transport.ensure_remote_dir(remote_cwd)
     # Scratch (the project's transfer excludes) is never hashed, here or after the run,
     # and a directory they cover entirely is not walked: only a path outside them
@@ -1047,23 +1056,58 @@ def seed_commit_tree(
     ))
 
 
+def _floor_again(
+    transport: BaseTransport, plan: RunPlan, config: RemrunConfig, work: CommitWork,
+    needed: int, report: Callable[..., None],
+) -> None:
+    """Refuse the candidate unless its disk still keeps ``[transfer]
+    work_min_free_fraction`` free after ``needed`` more bytes."""
+    try:
+        probe = transport.work_probe(work.cache)
+    except (TransportError, NotImplementedError, OSError) as exc:
+        raise CandidateRefusal(
+            "disk-unmeasured", f"cannot measure free space under {work.root}: {exc}"
+        ) from exc
+    floor = work_min_free_fraction(config)
+    free, total = int(probe["free_bytes"]), int(probe["total_bytes"])
+    report("work_disk", free_bytes=free, total_bytes=total, needed_bytes=needed,
+           min_free_fraction=floor, phase="input")
+    if free - needed < floor * total:
+        raise CandidateRefusal(
+            "disk-floor",
+            f"{plan.target.name} would keep {max(free - needed, 0)} of {total} bytes free "
+            f"after sending an input its cache no longer holds ({needed} bytes still to "
+            f"write), below [transfer] work_min_free_fraction = {floor}",
+        )
+
+
 def _place_input(
     transport: BaseTransport, work: CommitWork, local_root: Path, item: dict[str, Any],
-    report: Callable[..., None],
+    report: Callable[..., None], before_send: Callable[[], None] | None,
 ) -> None:
     """Copy one ``--input`` into the run's tree from the target's input cache, which
     checks the bytes as it copies them. Only when the cache lacks them, or held a
-    corrupt copy (then discarded), are they sent, into the run's directory first and
-    from there into the cache."""
+    corrupt copy (then removed), are they sent, into the run's directory first and from
+    there into the cache; ``before_send`` runs first. A bad cached copy the target could
+    not replace is reported (``input_cache_stuck``); the run then uses its upload."""
     request = {
         "action": "use", "state_root": _state_root(transport), "work_id": work.work_id,
         "owner": work.owner, "sha256": item["sha256"], "bytes": int(item["bytes"]),
         "path": item["path"],
     }
-    answer = transport.input_cache(request)
+
+    def stuck(answer: dict[str, Any]) -> dict[str, Any]:
+        if answer.get("stuck"):
+            report("input_cache_stuck", path=item["path"], sha256=item["sha256"],
+                   reason=answer["stuck"])
+        return answer
+
+    answer = stuck(transport.input_cache(request))
     if answer["status"] in {"missing", "corrupt"}:
         report("input_cache_miss", path=item["path"], bytes=item["bytes"],
                reason=answer["status"])
+        if before_send is not None:
+            before_send()
         local = local_root.joinpath(*item["path"].split("/"))
         with local.open("rb") as handle:
             receipt = transport.materialize_input(
@@ -1072,7 +1116,7 @@ def _place_input(
             )
         if receipt.get("sha256") != "sha256:" + item["sha256"]:
             raise TransportError(f"--input {item['path']} arrived with a different SHA-256")
-        answer = transport.input_cache({**request, "staged": True})
+        answer = stuck(transport.input_cache({**request, "staged": True}))
     elif answer["status"] == "materialized":
         report("input_cache_hit", path=item["path"], bytes=item["bytes"])
     if (answer["status"], answer.get("sha256"), answer.get("bytes")) != (

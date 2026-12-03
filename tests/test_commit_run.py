@@ -1942,6 +1942,37 @@ def test_a_prune_never_removes_an_input_another_run_takes_as_it_decides(
         assert hashlib.sha256(entry.read_bytes()).hexdigest() == entry.name
 
 
+def test_an_input_pruned_after_the_launch_counted_it_is_sent_only_within_the_floor(
+    commit_env, monkeypatch, capsys
+):
+    """A launch budgets a cached input once, for the run's copy. Another controller may
+    prune that entry before it is placed, and sending it again needs room for a second
+    copy. The disk is measured again before that upload, so a target with room for only
+    one copy is refused, and its tree removed, instead of filled past the floor."""
+    env = commit_env
+    entry, _digest = _seed_file(env)
+    sent = _uploads(monkeypatch)
+    assert main(_seed_run(_HASH_SEED)) == EXIT_OK
+    env["defaults"].write_text(env["defaults"].read_text().replace(
+        "work_min_free_fraction = 0.0", "work_min_free_fraction = 0.5"
+    ))
+    total, real_probe = 10**12, LocalSimTransport.work_probe
+
+    def probe(self, path):  # noqa: ANN001
+        answer = real_probe(self, path)
+        if entry.exists():
+            entry.unlink()  # another controller's prune, after this launch's inventory
+        # Room above the floor for one copy of the input, not for two.
+        return {**answer, "total_bytes": total, "free_bytes": total // 2 + len(_SEED) * 3 // 2}
+
+    monkeypatch.setattr(LocalSimTransport, "work_probe", probe)
+    capsys.readouterr()
+    assert main(_seed_run(_HASH_SEED)) == EXIT_CONFLICT
+    assert "disk-floor" in capsys.readouterr().err
+    assert sent == [len(_SEED)]  # the first run's upload only
+    assert _work_dirs(env) == set()
+
+
 @pytest.mark.parametrize("held", ["throughout", "for two tries"])
 def test_a_corrupt_entry_held_open_on_windows_never_stops_the_run(
     tmp_path, monkeypatch, held
