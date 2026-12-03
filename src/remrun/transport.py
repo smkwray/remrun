@@ -194,8 +194,11 @@ def _hash_entry_result(remote_path: str, proc: subprocess.CompletedProcess) -> F
         raise TransportError(f"hash {remote_path} failed: {proc.stderr.decode('utf-8', 'replace')}")
     try:
         data = json.loads(proc.stdout.decode("utf-8"))
-        entry = FileEntry(remote_path, "file", data["size"], data["mtime_ns"], data["sha256"])
-    except (UnicodeDecodeError, ValueError, TypeError, KeyError) as exc:
+        entry = manifest_from_json({"version": 1, "files": {remote_path: {
+            "kind": "file", **{key: data.get(key) for key in (
+                "size", "mtime_ns", "sha256", "dev", "ino", "ctime_ns")},
+        }}})[remote_path]
+    except (UnicodeDecodeError, ValueError, TypeError, KeyError, AttributeError) as exc:
         raise TransportError(f"hash {remote_path} returned a malformed answer") from exc
     if not all(isinstance(value, int) and not isinstance(value, bool)
                for value in (entry.size, entry.mtime_ns)) or not isinstance(entry.sha256, str):
@@ -2376,13 +2379,16 @@ class BaseTransport:
         for rel in map(_safe_rel, rel_paths):
             with (local_root / _rel_to_path(rel)).open("rb") as source:
                 info = os.fstat(source.fileno())
-                entry = expected.get(rel)
+                entry = self._provable_plan(remote_root, rel, expected.get(rel))
                 items[rel] = {
                     "size": info.st_size, "mtime_ns": info.st_mtime_ns,
                     # Windows does not carry POSIX execute semantics; send a fixed mode.
                     "mode": info.st_mode & 0o777 if os.name == "posix" else 0o644,
                     "sha256": hashlib.file_digest(source, "sha256").hexdigest(),
-                    "plan": None if entry is None else [entry.size, entry.mtime_ns, entry.sha256],
+                    "plan": None if entry is None else [
+                        entry.size, entry.mtime_ns, entry.sha256,
+                        None if entry.identity is None else list(entry.identity),
+                    ],
                 }
         argv, env = self._program_process()
         prefix = _program_bytes(_TAR_EXTRACT_PROG) + _stdin_header(
@@ -2424,6 +2430,22 @@ class BaseTransport:
             raise TransferIncomplete(f"push archive to {remote_root} failed: {detail}", outcomes)
         return outcomes
 
+    def _provable_plan(self, remote_root: str, rel: str, entry: FileEntry | None) -> FileEntry | None:
+        """``entry`` with what lets the receiver prove the target still holds it: its
+        hash or listed identity. A listing recorded before identities existed is proved
+        by hashing the target file now, provided it still has the listed size and mtime;
+        otherwise the plan names a version that no longer exists and the push will
+        conflict."""
+        if entry is None or entry.sha256 is not None or entry.identity is not None:
+            return entry
+        try:
+            observed = self.hash_entry(self.remote_join(remote_root, rel))
+        except (TransportError, NotImplementedError, OSError):
+            return entry
+        if (observed.size, observed.mtime_ns) != (entry.size, entry.mtime_ns):
+            return entry
+        return replace(entry, sha256=observed.sha256)
+
     def pull_files(
         self, remote_root: str, local_root: Path, rel_paths: list[str], *,
         destinations: dict[str, PullDestination],
@@ -2437,10 +2459,19 @@ class BaseTransport:
         failure part-way raises ``TransferIncomplete`` with the outcomes that settled.
         """
         requested = [_safe_rel(rel) for rel in rel_paths]
+        listed = {rel: destinations[rel].incoming if rel in destinations else None
+                  for rel in requested}
+        for rel, entry in listed.items():
+            # Every member must be bound to the listed version by its hash or identity.
+            if entry is not None and entry.sha256 is None and entry.identity is None:
+                raise TransportError(
+                    f"pull refused: {rel} has neither a listed hash nor a listed identity"
+                )
         argv, env = self._program_process()
-        prefix = _program_bytes(_TAR_CREATE_PROG) + _stdin_header(
-            {"root": remote_root, "paths": requested},
-        )
+        prefix = _program_bytes(_TAR_CREATE_PROG) + _stdin_header({"root": remote_root, "paths": [
+            [rel, None if entry is None or entry.identity is None else list(entry.identity)]
+            for rel, entry in listed.items()
+        ]})
         posix_modes = not self.device.is_windows and os.name == "posix"
         outcomes: dict[str, str] = {}
 
@@ -2476,7 +2507,12 @@ class BaseTransport:
             return outcomes
         if error is not None and not isinstance(error, (TransportError, OSError, tarfile.TarError)):
             raise error
-        # Extraction and filesystem errors take the same path: what settled is kept.
+        # Extraction and filesystem errors take the same path: what settled is kept, and
+        # the sender works in request order, so the first unsettled path is the one the
+        # batch stopped on.
+        pending = [rel for rel in requested if rel not in outcomes]
+        if pending and "failed" not in outcomes.values():
+            outcomes[pending[0]] = "failed"
         reasons = [str(error)] if error is not None else []
         if code != 0 and (stderr.strip() or code == _PROGRAM_REFUSED):
             reasons.append(_program_failure(code, stderr))
@@ -3707,6 +3743,11 @@ def parent(root, rel, create):
 def close(d):
     if not NT:
         os.close(d)
+def ident(info):
+    # The listing's identity of a version: device, inode (the file index on Windows),
+    # size, mtime and, on POSIX only, ctime; Windows has no unforgeable change stamp.
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns] + (
+        [] if NT else [info.st_ctime_ns])
 def digest(f):
     h = hashlib.sha256()
     for block in iter(lambda: f.read(1048576), b''):
@@ -4475,9 +4516,11 @@ def _program_bytes(program: str) -> bytes:
 
 
 def _program_failure(code: int, stderr: str) -> str:
-    if code == _PROGRAM_REFUSED and not stderr.strip():
+    """Why a target program failed: its error's last line (a traceback's message)."""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if code == _PROGRAM_REFUSED and not lines:
         return "the target refused the program frame"
-    return stderr.strip() or f"exit {code}"
+    return lines[-1] if lines else f"exit {code}"
 
 
 # Cap archive payload memory and members; larger files use the single-file streaming
@@ -4598,7 +4641,8 @@ def _read_process(
 
 
 # Push receiver. The header names each member with its size, exact mtime, mode and
-# SHA-256, and its planned target state ([size, mtime_ns, sha256] or null for absent).
+# SHA-256, and its planned target state ([size, mtime_ns, sha256, identity] or null for
+# absent).
 # A member is installed only while its destination still matches that plan. Each
 # outcome (pushed, skipped, conflict, failed) is printed as a JSON line once settled.
 _TAR_EXTRACT_PROG = _TRANSFER_LIB + r"""
@@ -4632,7 +4676,11 @@ def settle(d, name, leaf, plan, incoming, size, recheck):
         return 'conflict'
     if have == incoming:
         return 'skipped'
-    if plan and plan[0] == info.st_size and (have == plan[2] if plan[2] else info.st_mtime_ns == plan[1]):
+    # A planned version with no hash is proved by its listed identity, which a same-size
+    # replacement that keeps the mtime still changes; a plan with neither is refused.
+    if plan and plan[0] == info.st_size and (
+        have == plan[2] if plan[2] else plan[3] is not None and ident(info) == plan[3]
+    ):
         recheck()
         replace_file(d, name, leaf)
         return 'pushed'
@@ -4692,11 +4740,12 @@ if done != set(items):
 
 
 # Pull sender: archives exactly the requested regular files, refusing links, with each
-# file's exact mtime and full mode for the controller to check against its listing.
+# file's exact mtime and full mode for the controller to check against its listing. A
+# file the request lists with an identity streams only while it still has it.
 _TAR_CREATE_PROG = _TRANSFER_LIB + r"""
 req = header()
 with tarfile.open(fileobj=sys.stdout.buffer, mode='w|', format=tarfile.PAX_FORMAT) as tf:
-    for name in req['paths']:
+    for name, listed in req['paths']:
         rel = safe(name)
         d = parent(req['root'], rel, False)
         try:
@@ -4712,6 +4761,8 @@ with tarfile.open(fileobj=sys.stdout.buffer, mode='w|', format=tarfile.PAX_FORMA
             st = os.fstat(f.fileno())
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError('not a regular file: ' + rel)
+            if listed is not None and ident(st) != listed:
+                raise ValueError('pull refused: ' + rel + ' changed after it was listed')
             info = tarfile.TarInfo(rel)
             info.size = st.st_size
             info.mode = stat.S_IMODE(st.st_mode)

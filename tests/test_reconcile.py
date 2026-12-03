@@ -1648,7 +1648,7 @@ def test_batched_member_that_disagrees_with_the_manifest_is_refused(tmp_path: Pa
         return result
 
     transport.manifest = then_rewrite
-    with pytest.raises(TransportError, match="part-0001.csv: the target's file changed after"):
+    with pytest.raises(TransportError, match="part-0001.csv changed after it was listed"):
         pullback(transport)
     assert not (local / "out" / "part-0001.csv").exists()
     assert not list((local / "out").glob(".remrun-tmp-*"))
@@ -1922,20 +1922,21 @@ def test_pull_never_writes_through_a_parent_swapped_for_a_link_mid_transfer(tmp_
 
 
 def test_partial_pullback_says_exactly_what_landed(tmp_path):
-    """The first output lands, the second fails verification: the failure carries the
+    """The first outputs land, the next fails verification: the failure carries the
     settled outcomes, so the caller can report what was delivered and what was not."""
+    from dataclasses import replace
+
     from remrun.reconcile import PullbackIncomplete
 
     local, remote, calls, pullback = _outputs_run(tmp_path, 2)
     transport = _pipe_transport(calls)
     listed = transport.manifest
-    second = remote / "out" / "part-0001.csv"
 
     def then_corrupt(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
         entries = listed(*args, **kwargs)
-        mtime = second.stat().st_mtime_ns
-        second.write_bytes(b"\xee" * 2048)  # same size and mtime, other bytes
-        os.utime(second, ns=(mtime, mtime))
+        # The listing promises other bytes than the target sends for this one.
+        rel = "out/part-0001.csv"
+        entries[rel] = replace(entries[rel], sha256="0" * 64)
         return entries
 
     transport.manifest = then_corrupt
@@ -1979,3 +1980,66 @@ def test_stored_manifests_and_baselines_never_read_as_empty(tmp_path: Path, stor
     with pytest.raises(ManifestFormatError):
         read_baseline("TARGET", "project", tmp_path)
     assert read_manifest(tmp_path / "absent.json") == {}
+
+
+def _replace_keeping_size_and_mtime(path: Path, data: bytes, how: str) -> None:
+    """Swap ``path``'s bytes for ``data`` (same size) and set the mtime back: by writing
+    in place, or by renaming a new file over it."""
+    mtime = path.stat().st_mtime_ns
+    if how == "in place":
+        path.write_bytes(data)
+        os.utime(path, ns=(mtime, mtime))
+    else:
+        staged = path.with_name(path.name + ".new")
+        staged.write_bytes(data)
+        os.utime(staged, ns=(mtime, mtime))
+        staged.replace(path)
+
+
+@pytest.mark.parametrize("how", ["in place", "renamed over"])
+def test_pullback_never_delivers_a_large_file_replaced_after_listing(tmp_path, how):
+    """Above the hash cap a listed file is known by its identity. A same-size
+    replacement that keeps the mtime is another version: refused, never installed as
+    the listed one."""
+    local, remote, calls, pullback = _outputs_run(tmp_path, 0)
+    target = remote / "out" / "big.bin"
+    target.write_bytes(b"A" * 2_000_000)
+    transport = _pipe_transport(calls)
+    listed = transport.manifest
+
+    def then_replace(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        entries = listed(*args, **kwargs)
+        assert entries["out/big.bin"].sha256 is None  # above the hash cap
+        _replace_keeping_size_and_mtime(target, b"B" * 2_000_000, how)
+        return entries
+
+    transport.manifest = then_replace
+    with pytest.raises(TransportError, match="changed .*after it was listed"):
+        pullback(transport)
+    assert not (local / "out" / "big.bin").exists()
+
+
+@pytest.mark.parametrize("how", ["in place", "renamed over"])
+def test_preflight_never_pulls_a_large_file_replaced_after_listing(tmp_path, monkeypatch, how):
+    """Preflight pulls a newer target file above the hash cap. Replaced after the
+    listing with the same size and mtime, it is refused: every pulled member is bound
+    to its listed identity or hash."""
+    local, root, transport, backup = setup(tmp_path)
+    (local / "big.bin").write_bytes(b"A" * 2_000_000)
+    first = reconcile(local, root, transport, backup)
+    target = Path(root) / "big.bin"
+    target.write_bytes(b"N" * 2_000_000)
+    listed = transport.manifest
+    calls: list[int] = []
+
+    def then_replace(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        entries = listed(*args, **kwargs)
+        if not calls:
+            calls.append(1)
+            _replace_keeping_size_and_mtime(target, b"X" * 2_000_000, how)
+        return entries
+
+    monkeypatch.setattr(transport, "manifest", then_replace)
+    with pytest.raises(TransportError, match="changed after it was listed"):
+        reconcile(local, root, transport, backup, first.local_manifest, first.remote_manifest)
+    assert (local / "big.bin").read_bytes() == b"A" * 2_000_000

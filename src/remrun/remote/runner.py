@@ -570,18 +570,29 @@ def sha256_file(path: str) -> str:
     return digest.hexdigest()
 
 
+def file_identity(info) -> dict:
+    """Where a file version lives, beside its size and mtime: device and inode (the file
+    index on Windows) and, on POSIX, ctime, which no writer can set back. Windows has
+    no such stamp, so there a version is its file index, size and mtime."""
+    return {"dev": info.st_dev, "ino": info.st_ino,
+            "ctime_ns": None if os.name == "nt" else info.st_ctime_ns}
+
+
 def observed_sha256(path: str) -> dict:
-    """One file's SHA-256 with the size and mtime of the very version that was read, so
-    a caller can tell whether it hashed the version it listed."""
+    """One file's SHA-256 with the size, mtime and identity of the very version that was
+    read, so a caller can tell whether it hashed the version it listed."""
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
         before = os.fstat(stream.fileno())
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
         after = os.fstat(stream.fileno())
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+    if (before.st_size, before.st_mtime_ns, file_identity(before)) != (
+        after.st_size, after.st_mtime_ns, file_identity(after)
+    ):
         raise RunnerError(f"{path} changed while it was hashed")
-    return {"sha256": digest.hexdigest(), "size": before.st_size, "mtime_ns": before.st_mtime_ns}
+    return {"sha256": digest.hexdigest(), "size": before.st_size, "mtime_ns": before.st_mtime_ns,
+            **file_identity(before)}
 
 
 def _is_directory_link(path: str) -> bool:
@@ -675,6 +686,7 @@ def build_manifest(
                 "mtime_ns": item.st_mtime_ns,
                 "sha256": digest,
                 "mode": stat.S_IMODE(item.st_mode),
+                **file_identity(item),
             }
     return files
 

@@ -673,3 +673,54 @@ def test_single_and_large_pushes_keep_a_target_edit_made_after_listing(tmp_path,
     outcomes = _local_pipe_posix().push_files(local, str(remote), ["a.bin"], expected=listed)
     assert outcomes == {"a.bin": "skipped" if case == "identical" else "conflict"}
     assert (remote / "a.bin").read_bytes() == after
+
+
+@pytest.mark.parametrize("how", ["in place", "renamed over"])
+def test_push_never_replaces_an_unhashed_target_swapped_after_listing(tmp_path, how):
+    """A planned target file above the hash cap is known by its listed identity. One
+    replaced after the listing with the same size and mtime is kept: a conflict."""
+    from remrun.manifest import build_manifest
+
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+    (local / "big.bin").write_bytes(b"L" * 4096)
+    target = remote / "big.bin"
+    target.write_bytes(b"R" * 4096)
+    listed = build_manifest(remote, [], hash_below_bytes=1)
+    assert listed["big.bin"].sha256 is None and listed["big.bin"].identity
+    mtime = target.stat().st_mtime_ns
+    if how == "in place":
+        target.write_bytes(b"E" * 4096)
+    else:
+        (remote / "new").write_bytes(b"E" * 4096)
+        (remote / "new").replace(target)
+    os.utime(target, ns=(mtime, mtime))
+
+    outcomes = _local_pipe_posix().push_files(local, str(remote), ["big.bin"], expected=listed)
+    assert outcomes == {"big.bin": "conflict"} and target.read_bytes() == b"E" * 4096
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_push_without_a_listed_identity_proves_the_target_by_its_hash(tmp_path, changed):
+    """A listing recorded before identities existed names an unhashed target by size
+    and mtime only. The push hashes the target first and replaces it only if it is
+    still that version."""
+    from dataclasses import replace
+
+    from remrun.manifest import build_manifest
+
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+    (local / "big.bin").write_bytes(b"L" * 4096)
+    target = remote / "big.bin"
+    target.write_bytes(b"R" * 4096)
+    listed = {rel: replace(entry, identity=None)
+              for rel, entry in build_manifest(remote, [], hash_below_bytes=1).items()}
+    if changed:
+        target.write_bytes(b"E" * 5000)
+
+    outcomes = _local_pipe_posix().push_files(local, str(remote), ["big.bin"], expected=listed)
+    assert outcomes == {"big.bin": "conflict" if changed else "pushed"}
+    assert target.read_bytes() == (b"E" * 5000 if changed else b"L" * 4096)

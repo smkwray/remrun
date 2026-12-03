@@ -843,8 +843,9 @@ def preflight_reconcile(
 
 def _strong_remote_hash(transport: BaseTransport, remote_path: str, listed: FileEntry) -> str:
     """The SHA-256 of the remote file as ``listed``, or ``TransportError`` when that
-    cannot be proved. The target reports the size and mtime of the version it hashed:
-    one rewritten since the listing fails here instead of lending it its hash."""
+    cannot be proved. The target reports the size, mtime and identity of the version it
+    hashed: one rewritten or replaced since the listing fails here instead of lending it
+    its hash."""
     observed = transport.hash_entry(remote_path)
     digest = observed.sha256
     if (
@@ -853,7 +854,9 @@ def _strong_remote_hash(transport: BaseTransport, remote_path: str, listed: File
         or any(char not in "0123456789abcdef" for char in digest)
     ):
         raise TransportError(f"hash {remote_path} returned an invalid SHA-256")
-    if (observed.size, observed.mtime_ns) != (listed.size, listed.mtime_ns):
+    if (observed.size, observed.mtime_ns) != (listed.size, listed.mtime_ns) or (
+        listed.identity is not None and observed.identity != listed.identity
+    ):
         raise TransportError(f"{remote_path} changed on the target after it was listed")
     return digest
 

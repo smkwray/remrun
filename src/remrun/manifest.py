@@ -23,9 +23,9 @@ class FileEntry:
     # current comparison/transfer behavior — it is groundwork for the future transaction
     # engine, inert until that wires it in.
     mode: int | None = None
-    # Where a local scan observed the file (``stat_identity``); never compared or stored.
-    # A plan formed from the scan replaces an unhashed file only while it still has this
-    # identity.
+    # Where the scan observed this version (``stat_identity``: device, inode, size, mtime
+    # and, on POSIX, ctime), never compared as content. A plan formed from the scan
+    # replaces or delivers an unhashed file only while it still has this identity.
     identity: tuple[int, ...] | None = field(default=None, compare=False, repr=False)
 
     def comparable_tuple(self) -> tuple[str, int, int, str | None]:

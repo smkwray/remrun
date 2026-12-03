@@ -157,10 +157,18 @@ def manifest_to_json(manifest: Manifest) -> dict[str, Any]:
                 "mtime_ns": entry.mtime_ns,
                 "sha256": entry.sha256,
                 "mode": entry.mode,
+                **_identity_fields(entry.identity),
             }
             for path, entry in sorted(manifest.items())
         },
     }
+
+
+def _identity_fields(identity: tuple[int, ...] | None) -> dict[str, int | None]:
+    if identity is None:
+        return {}
+    return {"dev": identity[0], "ino": identity[1],
+            "ctime_ns": identity[4] if len(identity) > 4 else None}
 
 
 class ManifestFormatError(ValueError):
@@ -187,14 +195,22 @@ def manifest_from_json(data: object) -> Manifest:
         size, mtime_ns, digest, mode = (
             raw.get("size"), raw.get("mtime_ns"), raw.get("sha256"), raw.get("mode"),
         )
+        # Identity is optional, so manifests recorded before it still load.
+        dev, ino, ctime_ns = raw.get("dev"), raw.get("ino"), raw.get("ctime_ns")
         if not (
             isinstance(path, str) and path and raw.get("kind") == "file"
             and _whole(size) and size >= 0 and _whole(mtime_ns)
             and (digest is None or isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest))
             and (mode is None or _whole(mode) and 0 <= mode <= 0o7777)
+            and (dev is None) == (ino is None)
+            and (dev is None or _whole(dev) and dev >= 0 and _whole(ino) and ino >= 0)
+            and (ctime_ns is None or _whole(ctime_ns) and dev is not None)
         ):
             raise ManifestFormatError(f"manifest entry {path!r} is malformed")
-        out[path] = FileEntry(path, "file", size, mtime_ns, digest, mode)
+        identity = None if dev is None else (
+            dev, ino, size, mtime_ns, *(() if ctime_ns is None else (ctime_ns,))
+        )
+        out[path] = FileEntry(path, "file", size, mtime_ns, digest, mode, identity)
     return out
 
 

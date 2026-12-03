@@ -248,6 +248,11 @@ post-run listing (size, modification time, mode and SHA-256) before it is writte
 keeps that time and, from a POSIX target, that mode; a target file changed after the
 listing is refused. A pushed file replaces a target file only while that file is still
 what the listing showed; otherwise the target's file stays and the path is a conflict.
+Listings record each file's device and inode beside its size and modification time, and
+on POSIX its ctime, which no program can set back; a file above the hash threshold is
+identified by these, so a same-size replacement that keeps the modification time is
+still caught. Windows has no such change stamp: there a file is identified by its file
+index, size and modification time only.
 Pulled files are written only inside directories that already exist under the project,
 reached without following links on POSIX controllers. When a pullback stops part-way,
 its summary and `transfer_error` event list in `pullback_settled` exactly which files
