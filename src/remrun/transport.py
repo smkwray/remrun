@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import uuid
+import zlib
 from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
 from typing import Any, BinaryIO, Callable, Iterable
@@ -332,7 +333,7 @@ def _verified_input_receipt(
                 f"materialized input disagrees with its frozen identity: {remote_path}"
             )
         raise TransportError(
-            f"materialize {remote_path} failed: {detail or f'exit {proc.returncode}'}"
+            f"materialize {remote_path} failed (exit {proc.returncode}): {detail}"
         )
     try:
         receipt = json.loads(proc.stdout.decode("utf-8", "strict"))
@@ -567,6 +568,7 @@ def _stream_file_process(
 ) -> tuple[subprocess.CompletedProcess, int, str]:
     """Pump one already-open file to a process without buffering it in memory."""
     writer_errors: list[BaseException] = []
+    pipe_errors: list[OSError] = []
     digest = hashlib.sha256()
     copied = 0
 
@@ -577,17 +579,22 @@ def _stream_file_process(
                 block = source.read(1024 * 1024)
                 if not block:
                     break
-                proc.stdin.write(block)
+                try:
+                    proc.stdin.write(block)
+                except OSError as exc:
+                    # Windows and POSIX can report different errors for a closed pipe.
+                    pipe_errors.append(exc)
+                    break
                 copied += len(block)
                 digest.update(block)
-            proc.stdin.close()
         except BaseException as exc:
             writer_errors.append(exc)
             _kill_stream_process(proc, process_group=True)
+        finally:
             try:
                 proc.stdin.close()
-            except OSError:
-                pass
+            except OSError as exc:
+                pipe_errors.append(exc)
 
     writer = threading.Thread(
         target=write_source, name="remrun-file-writer", daemon=True,
@@ -604,8 +611,9 @@ def _stream_file_process(
     if writer.is_alive():
         _kill_stream_process(proc, process_group=True)
         raise TransportError("file stream writer did not stop after transport exit")
-    if writer_errors:
-        raise TransportError(f"file stream failed: {writer_errors[0]}") from writer_errors[0]
+    errors = writer_errors or (pipe_errors if code == 0 else [])
+    if errors:
+        raise TransportError(f"file stream failed: {errors[0]}") from errors[0]
     completed = subprocess.CompletedProcess(
         proc.args, code, stdout.encode("utf-8"), stderr.encode("utf-8"),
     )
@@ -3123,12 +3131,54 @@ _READ_SMALL_FILE_PROG = (
 # Target-side half of VerifiedInputV1. Raw stdin is copied in fixed chunks into a
 # target-private temp file, hashed while written, fsynced, then atomically committed.
 _INPUT_IDENTITY_MISMATCH = "__REMRUN_INPUT_IDENTITY_MISMATCH__"
+# A PID can establish abandonment only on the host that created the stage.
+_RECEIVER_STAGE = r"""
+import re, socket, stat, time, uuid
+host = hashlib.sha256(socket.gethostname().encode()).hexdigest()[:16]
+prefix = '.remrun-input-' + host + '-'
+def writer_gone(pid):
+    if os.name == 'nt':
+        import ctypes
+        kernel = ctypes.windll.kernel32
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        handle = kernel.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return kernel.GetLastError() == 87  # no such PID; access denied is inconclusive
+        try:
+            return kernel.WaitForSingleObject(handle, 0) == 0  # terminated, even if a handle remains
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        pass
+    return False
+cutoff = time.time() - 86400
+with os.scandir(parent) as entries:
+    for entry in entries:
+        match = re.fullmatch(re.escape(prefix) + r'([1-9][0-9]{0,9})-[0-9a-f]{32}\.tmp', entry.name)
+        if not match:
+            continue
+        try:
+            info = entry.stat(follow_symlinks=False)
+            pid = int(match[1])
+            if pid <= 0x7fffffff and stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff and writer_gone(pid):
+                os.unlink(entry.path)
+        except FileNotFoundError:
+            pass
+tmp = os.path.join(parent, f'{prefix}{os.getpid()}-{uuid.uuid4().hex}.tmp')
+fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_BINARY', 0), 0o600)
+"""
 _MATERIALIZE_INPUT_PROG = (
-    "import hashlib,json,os,sys,tempfile\n"
+    "import hashlib,json,os,sys\n"
     "dest,size,expected=sys.argv[1],int(sys.argv[2]),sys.argv[3]\n"
     "metadata=sys.argv[4:]\n"
     "parent=os.path.dirname(dest) or '.';os.makedirs(parent,exist_ok=True)\n"
-    "fd,tmp=tempfile.mkstemp(prefix='.remrun-input-',suffix='.tmp',dir=parent)\n"
+    + _RECEIVER_STAGE +
     "h=hashlib.sha256();count=0\n"
     "try:\n"
     " with os.fdopen(fd,'wb') as out:\n"
@@ -3149,10 +3199,13 @@ _MATERIALIZE_INPUT_PROG = (
     # Preserve the Windows File.Replace metadata merge (including destination ACLs).
     "   import ctypes\n"
     "   backup=tmp+'.bak'\n"
-    "   if not ctypes.windll.kernel32.ReplaceFileW(dest,tmp,backup,2,None,None):\n"
+    "   if not ctypes.windll.kernel32.ReplaceFileW(dest,tmp,backup,0,None,None):\n"
     "    error=ctypes.WinError()\n"
-    "    if os.path.exists(backup) and not os.path.lexists(dest):os.rename(backup,dest)\n"
-    "    raise error\n"
+    "    try:\n"
+    "     if os.path.exists(backup) and not os.path.lexists(dest):os.rename(backup,dest)\n"
+    "    except OSError as rollback:\n"
+    "     raise OSError(f'{error}; rollback failed: {rollback}; original at {backup}') from rollback\n"
+    "    raise OSError(f'{error}; replacement failed; backup path: {backup}') from error\n"
     "   try:os.unlink(backup)\n"
     "   except OSError:pass\n"
     "  else:os.rename(tmp,dest)\n"
@@ -3358,7 +3411,7 @@ def _fetch_output_local(
 
 def _ps_squote(value: str) -> str:
     """Quote a string as a PowerShell single-quoted literal."""
-    return "'" + value.replace("'", "''") + "'"
+    return "'" + value.translate({ord(c): c * 2 for c in "'‘’‚‛"}) + "'"
 
 
 def _ps_encode(script: str) -> str:
@@ -3735,8 +3788,8 @@ def safe(name):
     if name.startswith("/") or any(p in ("", ".", "..") or ":" in p for p in parts):
         raise ValueError("unsafe archive path: " + name)
     return name
-with tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read()), mode="r:*") as tf:
-    for member in tf.getmembers():
+with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as tf:
+    for member in tf:
         rel = safe(member.name)
         if not member.isfile():
             continue
@@ -5648,6 +5701,10 @@ class SSHPowerShellTransport(_SSHCommon):
             raise TransportError(f"mkdir failed: {proc.stderr.decode('utf-8', 'replace')}")
 
     def _file_python_command(self, program: str, *args: str) -> str:
+        # Keep the encoded receiver within the Windows OpenSSH command-line budget.
+        if program == _MATERIALIZE_INPUT_PROG:
+            packed = base64.b64encode(zlib.compress(program.encode())).decode("ascii")
+            program = f"import base64,zlib;exec(zlib.decompress(base64.b64decode('{packed}')))"
         argv = [self.device.remote_python or "python", "-S", "-c", program, *args]
         script = "& " + " ".join(_ps_squote(token) for token in argv) + "; exit $LASTEXITCODE"
         return _ps_remote_command(self._ps_exe(), script)

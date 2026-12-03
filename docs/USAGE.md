@@ -86,6 +86,8 @@ An automation timeout does not mean remrun exited: the local remrun process and 
 
 `ssh-powershell` targets need `pwsh` 7.3 or newer (`shell = "pwsh"`). They run native programs and `.ps1` scripts, and pass every following token as a positional argument. remrun rejects PowerShell cmdlets, functions, filters, configurations and aliases before running anything, because it cannot tell a named parameter or switch from plain text. It also rejects `.cmd` and `.bat` files, including bare names found through `PATH`, because the PowerShell-to-`cmd.exe` path corrupts some arguments. Put named parameters inside a `.ps1` wrapper, or call `pwsh -NoProfile -Command <source>` as the program.
 
+When a Windows file replacement fails, remrun attempts to restore the original name. If a sharing lock prevents restoration, the transfer error gives the exact path to the backup containing the original file.
+
 On a Windows target with job observation, Ctrl-C stops remrun's own Job Object for the run and reports `owned_job_cancelled`. Programs may break away from that Job Object, so completion stays unknown until you confirm the command ended and run `resolve-unknown`.
 
 ## Durable runs

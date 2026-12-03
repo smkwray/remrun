@@ -1002,7 +1002,7 @@ def test_materialize_input_uses_raw_stream_not_base64(monkeypatch):
 
     script = decoded(seen["command"])
     assert seen["data"] == payload and seen["address"] == "winbox"
-    assert "sys.stdin.buffer.read(1048576)" in script
+    assert len(seen["command"]) <= 8191 and "zlib.decompress" in script
     assert "FromBase64String" not in script
     assert receipt["sha256"] == "sha256:" + hashlib.sha256(payload).hexdigest()
 

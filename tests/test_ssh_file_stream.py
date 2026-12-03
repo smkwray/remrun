@@ -146,3 +146,136 @@ def test_pull_file_streams_to_verified_temp(transport, monkeypatch, tmp_path, fa
         if os.name == "posix" and isinstance(transport, SSHPosixTransport):
             assert destination.stat().st_mode & 0o777 == 0o751
     assert set(tmp_path.iterdir()) == {source, destination}
+
+
+def test_locked_windows_rollback_reports_backup(tmp_path):
+    from remrun.transport import _MATERIALIZE_INPUT_PROG
+
+    destination = tmp_path / "output.bin"
+    destination.write_bytes(b"original")
+    # Run the receiver with the documented 1177 layout, then deny the rollback.
+    injection = """
+import ctypes, os, sys
+from types import SimpleNamespace
+real_rename = os.rename
+def replace(dest, tmp, backup, flags, *unused):
+    real_rename(dest, backup)
+    print('merge flags', flags, file=sys.stderr)
+    return 0
+def locked(*args):
+    raise PermissionError('sharing violation')
+ctypes.windll = SimpleNamespace(kernel32=SimpleNamespace(ReplaceFileW=replace))
+ctypes.WinError = lambda: OSError('winerror 1177')
+os.rename = locked
+"""
+    script = injection + _MATERIALIZE_INPUT_PROG.replace("metadata and os.name=='nt'", "metadata")
+    proc = subprocess.run([sys.executable, "-c", script, str(destination), "3", "", "1", "420"],
+                          input=b"new", capture_output=True)
+    backup, = tmp_path.glob("*.bak")
+    assert proc.returncode and backup.read_bytes() == b"original"
+    assert str(backup) in proc.stderr.decode() and b"1177" in proc.stderr
+    assert b"merge flags 0" in proc.stderr and b"sharing violation" in proc.stderr
+
+
+def test_early_pipe_close_preserves_receiver_error(transport, tmp_path, monkeypatch):
+    source = tmp_path / "file"
+    source.write_bytes(b"x" * (4 * 1024 * 1024))
+    popen = subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **kw: popen(python_argv(argv[-1]), **kw))
+    with pytest.raises(TransportError, match=r"(?s)exit 1.*FileExistsError"):
+        transport.push_file(source, str(source / "child"))
+
+
+def test_reclaim_only_abandoned_receiver(tmp_path):
+    import time
+    from remrun.transport import _MATERIALIZE_INPUT_PROG
+
+    data = b"x" * 1048576
+    argv = [sys.executable, "-c", _MATERIALIZE_INPUT_PROG, str(tmp_path / "out"),
+            str(len(data) * 2), ""]
+    def start():
+        previous = set(tmp_path.iterdir())
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        proc.stdin.write(data)
+        proc.stdin.flush()
+        for _ in range(200):
+            for path in set(tmp_path.iterdir()) - previous:
+                if path.stat().st_size == len(data):
+                    return proc, path
+            time.sleep(.01)
+        proc.kill()
+        proc.wait()
+        pytest.fail("receiver did not stage a chunk")
+
+    live, active = start()
+    try:
+        dead, abandoned = start()
+        dead.kill()
+        dead.wait()
+        dead.stdin.close()
+        fresh_proc, fresh = start()
+        fresh_proc.kill()
+        fresh_proc.wait()
+        fresh_proc.stdin.close()
+        backup = Path(str(abandoned) + ".bak")
+        backup.write_bytes(b"recovery")
+        old = time.time() - 7 * 86400
+        for path in (active, abandoned, backup):
+            os.utime(path, (old, old))
+        subprocess.run(argv, input=data * 2, check=True, stdout=subprocess.DEVNULL)
+        assert active.exists() and fresh.exists() and backup.read_bytes() == b"recovery"
+        assert not abandoned.exists()
+    finally:
+        live.kill()
+        live.wait()
+        live.stdin.close()
+
+
+_READ_GUARD = """
+import builtins, sys, types
+class Bounded:
+    def __init__(self, stream): self.stream = stream
+    def read(self, size=-1):
+        if not 0 < size <= 1048576: raise AssertionError('unbounded read')
+        return self.stream.read(size)
+    def __getattr__(self, name): return getattr(self.stream, name)
+    def __enter__(self): return self
+    def __exit__(self, *exc): self.stream.close()
+sys.stdin = types.SimpleNamespace(buffer=Bounded(sys.stdin.buffer))
+real_open = builtins.open
+def guarded_open(path, mode='r', *args, **kwargs):
+    stream = real_open(path, mode, *args, **kwargs)
+    return Bounded(stream) if mode == 'rb' else stream
+builtins.open = guarded_open
+"""
+
+
+@pytest.mark.parametrize("operation", ["receive", "metadata", "archive"])
+def test_target_reads_are_bounded(tmp_path, operation):
+    from remrun.transport import (
+        _GET_FILE_METADATA_PROG, _MATERIALIZE_INPUT_PROG, _TAR_EXTRACT_PROG,
+        _request_b64, _tar_bytes_from_local,
+    )
+
+    path = tmp_path / "payload"
+    data = bytes(range(256)) * 8193
+    path.write_bytes(data)
+    if operation == "metadata":
+        program, args, stdin = _GET_FILE_METADATA_PROG, [str(path)], b""
+    elif operation == "receive":
+        program, args, stdin = _MATERIALIZE_INPUT_PROG, [str(path), str(len(data)), ""], data
+    else:
+        root = tmp_path / "extracted"
+        program, args = _TAR_EXTRACT_PROG, [_request_b64({"root": str(root), "paths": [path.name]})]
+        stdin = _tar_bytes_from_local(tmp_path, [path.name])
+    proc = subprocess.run([sys.executable, "-c", _READ_GUARD + program, *args],
+                          input=stdin, capture_output=True)
+    assert proc.returncode == 0, proc.stderr.decode()
+    if operation == "archive":
+        assert (root / path.name).read_bytes() == data
+
+
+def test_powershell_quotes_smart_apostrophes():
+    from remrun.transport import _ps_squote
+    for quote in "'‘’‚‛":
+        assert _ps_squote(f"owner{quote}s file.bin") == f"'owner{quote}{quote}s file.bin'"
