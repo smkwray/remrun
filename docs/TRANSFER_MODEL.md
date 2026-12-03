@@ -225,8 +225,10 @@ bytes (a `.gitattributes` rule) refuses the run on every target (exit 2,
 `lock-input-changed-by-checkout`). When the controller loses the setup's reply, the tree
 is kept and fenced like a command whose completion is unknown. A run from a clone under the project's
 `.worktrees/` folder uses the project's environment and needs no checkout on the target.
-Code imported through an editable install comes from the folder setup ran in rather than
-the commit; put `src` first on the import path to be sure.
+Setup refuses an editable install of the project (a `.pth` path or editable
+`direct_url.json` pointing into a checkout or a private tree), because that folder is
+removed after setup; install the project non-editably or skip it (for `uv sync`,
+`--no-install-project`).
 
 Ordinary runs ignore commit fences: a commit run never touches the target's checkout.
 On the controller, the run phases that write into a project's local tree (an ordinary

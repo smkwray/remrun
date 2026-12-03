@@ -6,7 +6,7 @@ remrun is a public alpha: configuration and command-line flags may still change 
 
 ## Requirements
 
-- Python 3.11 or newer and an `ssh` client on the controller (the machine you run remrun from). remrun has no other dependencies.
+- Python 3.11 or newer and an `ssh` client on the controller (the machine you run remrun from). On Windows, installing remrun also installs `tzdata`, which owner-presence timezones need; there are no other dependencies.
 - Key-based SSH login from the controller to each target. remrun runs `ssh` in batch mode, so it cannot answer password prompts.
 - Python 3 on each target: `python3` by default, or the name set in the device's `remote_python`.
 - On Windows targets, `pwsh` 7.3 or newer as the SSH shell. Commands there must be native programs or `.ps1` scripts; remrun rejects PowerShell cmdlets and `.cmd`/`.bat` files.
