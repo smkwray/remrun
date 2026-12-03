@@ -87,23 +87,48 @@ def test_unreachable_target_is_never_reported_as_a_missing_path(monkeypatch):
     monkeypatch.setattr(t, "_run", Recorder(lambda argv, inp: cp(255, stderr=refused)))
     with pytest.raises(TransportError, match="ssh connection failed.*Connection refused"):
         t.remote_path_exists("/srv/missing")
-    # A shell that answers nothing is no answer either.
-    monkeypatch.setattr(t, "_run", Recorder(lambda argv, inp: cp(0)))
-    with pytest.raises(TransportError, match="existence check failed"):
-        t.remote_path_exists("/srv/missing")
+    # A target that answers nothing, or both ways at once, has not answered.
+    for stdout in (b"", b"__REMRUN_ABSENT__\n__REMRUN_EXISTS__\n"):
+        monkeypatch.setattr(t, "_run", Recorder(lambda argv, inp, out=stdout: cp(0, out)))
+        with pytest.raises(TransportError, match="existence check failed"):
+            t.remote_path_exists("/srv/missing")
 
 
 @pytest.mark.skipif(os.name != "posix", reason="runs the target's POSIX shell script")
 def test_remote_path_exists_reads_the_target_shell_answer(monkeypatch, tmp_path):
-    t = SSHPosixTransport(device())
+    t = SSHPosixTransport(device(remote_python=sys.executable))
     t._address = "macbox"
     rec = Recorder(lambda argv, inp: subprocess.run(
         ["/bin/sh", "-c", argv[-1]], capture_output=True, timeout=30,
     ))
     monkeypatch.setattr(t, "_run", rec)
     (tmp_path / "it has spaces").mkdir()
+    (tmp_path / "file").write_text("x")
     assert t.remote_path_exists(str(tmp_path / "it has spaces")) is True
     assert t.remote_path_exists(str(tmp_path / "missing")) is False
+    assert t.remote_path_exists(str(tmp_path / "file" / "under-a-file")) is False
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="needs a POSIX user that permissions bind"
+)
+def test_a_path_the_target_cannot_inspect_is_not_reported_missing(monkeypatch, tmp_path):
+    """A file under a directory this user may not search exists; calling it absent
+    would refuse a healthy checkout as missing."""
+    t = SSHPosixTransport(device(remote_python=sys.executable))
+    t._address = "macbox"
+    monkeypatch.setattr(t, "_run", Recorder(lambda argv, inp: subprocess.run(
+        ["/bin/sh", "-c", argv[-1]], capture_output=True, timeout=30,
+    )))
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "present.txt").write_text("x")
+    locked.chmod(0)
+    try:
+        with pytest.raises(TransportError, match="Permission denied"):
+            t.remote_path_exists(str(locked / "present.txt"))
+    finally:
+        locked.chmod(0o700)
 
 
 def test_remove_remote_tree_requires_verified_absence(monkeypatch):

@@ -126,17 +126,31 @@ def _nonregular_result(proc: subprocess.CompletedProcess) -> list[str]:
 
 _PATH_EXISTS = "__REMRUN_EXISTS__"
 _PATH_ABSENT = "__REMRUN_ABSENT__"
+# Absent only when the OS says so (ENOENT, ENOTDIR); a path it cannot inspect, such as
+# one under a directory this user may not search, fails the probe instead.
+_PATH_EXISTS_PROG = (
+    "import errno,os,sys\n"
+    "try:\n"
+    " os.stat(sys.argv[1])\n"
+    "except OSError as e:\n"
+    " if e.errno not in (errno.ENOENT,errno.ENOTDIR):raise\n"
+    f" print({_PATH_ABSENT!r})\n"
+    "else:\n"
+    f" print({_PATH_EXISTS!r})\n"
+)
 
 
 def _path_exists_result(remote_path: str, proc: subprocess.CompletedProcess) -> bool:
-    """Parse an existence probe. Only the target's own answer counts: a connection
-    or shell failure raises, so an unreachable target never reads as a missing path."""
+    """Parse an existence probe. Only one clear answer from the target counts: a
+    connection or inspection failure, or contradictory answers, raise, so a target that
+    cannot answer never reads as a missing path."""
     answer = proc.stdout.decode("utf-8", "replace").split() if proc.returncode == 0 else []
-    if _PATH_EXISTS in answer:
-        return True
-    if _PATH_ABSENT in answer:
-        return False
-    detail = proc.stderr.decode("utf-8", "replace").strip() or "no answer"
+    markers = [token for token in answer if token in (_PATH_EXISTS, _PATH_ABSENT)]
+    if len(markers) == 1:
+        return markers[0] == _PATH_EXISTS
+    detail = proc.stderr.decode("utf-8", "replace").strip() or (
+        "contradictory answers" if markers else "no answer"
+    )
     what = "ssh connection failed" if proc.returncode == 255 else "existence check failed"
     raise TransportError(f"{what} (exit {proc.returncode}) checking {remote_path}: {detail}")
 
@@ -4568,7 +4582,7 @@ class SSHPosixTransport(_SSHCommon):
         address = self._address_or_resolve()
         p = self._expand_remote(remote_path)
         proc = self._remote(
-            address, f"test -e {shlex.quote(p)} && echo {_PATH_EXISTS} || echo {_PATH_ABSENT}"
+            address, shlex.join([self.device.remote_python, "-S", "-c", _PATH_EXISTS_PROG, p])
         )
         return _path_exists_result(remote_path, proc)
 
@@ -5781,9 +5795,15 @@ class SSHPowerShellTransport(_SSHCommon):
     def remote_path_exists(self, remote_path: str) -> bool:
         address = self._address_or_resolve()
         p = self._expand_remote(remote_path)
-        script = (f"if (Test-Path -LiteralPath {_ps_squote(p)}) "
-                  f"{{ Write-Output '{_PATH_EXISTS}' }} "
-                  f"else {{ Write-Output '{_PATH_ABSENT}' }}")
+        # Test-Path answers False for a path it may not inspect; only the provider's
+        # not-found error means absent, and any other error fails the probe.
+        script = (
+            f"try {{ $null = Get-Item -LiteralPath {_ps_squote(p)} -Force -ErrorAction Stop; "
+            f"Write-Output '{_PATH_EXISTS}' }}\n"
+            "catch [System.Management.Automation.ItemNotFoundException] "
+            f"{{ Write-Output '{_PATH_ABSENT}' }}\n"
+            "catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }"
+        )
         proc = self._ps_remote(address, script)
         return _path_exists_result(remote_path, proc)
 

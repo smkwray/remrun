@@ -151,9 +151,16 @@ def test_unreachable_target_is_never_reported_as_a_missing_path(monkeypatch):
     monkeypatch.setattr(t, "_run", Recorder(lambda argv, inp: cp(255, stderr=refused)))
     with pytest.raises(TransportError, match="ssh connection failed.*Connection refused"):
         t.remote_path_exists(r"C:\proj\missing")
-    monkeypatch.setattr(t, "_run", Recorder(lambda argv, inp: cp(0)))
-    with pytest.raises(TransportError, match="existence check failed"):
-        t.remote_path_exists(r"C:\proj\missing")
+    # A target that answers nothing, or both ways at once, has not answered.
+    for stdout in (b"", b"__REMRUN_EXISTS__\r\n__REMRUN_ABSENT__\r\n"):
+        monkeypatch.setattr(t, "_run", Recorder(lambda argv, inp, out=stdout: cp(0, out)))
+        with pytest.raises(TransportError, match="existence check failed"):
+            t.remote_path_exists(r"C:\proj\missing")
+    # The probe's own failure (access denied) carries the target's message.
+    denied = b"Access to the path 'C:\\proj\\locked' is denied."
+    monkeypatch.setattr(t, "_run", Recorder(lambda argv, inp: cp(1, stderr=denied)))
+    with pytest.raises(TransportError, match="is denied"):
+        t.remote_path_exists(r"C:\proj\locked\out")
 
 
 def test_remote_path_exists_reads_an_explicit_answer(monkeypatch):
@@ -163,9 +170,16 @@ def test_remote_path_exists_reads_an_explicit_answer(monkeypatch):
         rec = Recorder(lambda argv, inp, answer=answer: cp(0, answer))
         monkeypatch.setattr(t, "_run", rec)
         assert t.remote_path_exists(r"C:\proj\out") is expected
-        script = decoded(rec.commands[-1])
-        assert "Test-Path -LiteralPath 'C:\\proj\\out'" in script
-        assert "__REMRUN_EXISTS__" in script and "__REMRUN_ABSENT__" in script
+    script = decoded(rec.commands[-1])
+    # Test-Path says False for a path it may not inspect; only the provider's
+    # not-found error may mean absent, and every other error must fail the probe.
+    assert "Test-Path" not in script
+    assert "Get-Item -LiteralPath 'C:\\proj\\out' -Force -ErrorAction Stop" in script
+    absent = "catch [System.Management.Automation.ItemNotFoundException] " \
+             "{ Write-Output '__REMRUN_ABSENT__' }"
+    assert absent in script
+    assert script.count("__REMRUN_ABSENT__") == 1
+    assert "catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }" in script
 
 
 def test_remove_remote_tree_requires_verified_absence(monkeypatch):
