@@ -2791,6 +2791,7 @@ def _run_locked(
                 "command": plan.command,
                 "started_at": started_at,
                 "ended_at": utc_now_iso(),
+                "exit_code": EXIT_TRANSFER,
                 "error": str(exc),
                 "phase": "verify",
                 "completion_state": "not_started",
@@ -2798,7 +2799,11 @@ def _run_locked(
                 "terminal": True,
                 "plan": plan.as_dict(),
             })
-            return EXIT_TRANSFER
+            # This check only reads the target, so --auto may try the next candidate.
+            raise _PreflightConflict(
+                exit_code=EXIT_TRANSFER, conflict_dir=rdir,
+                detail=f"target check failed: {exc}", retryable=True,
+            ) from exc
         if problems:
             _refuse_candidate(
                 reporter=reporter, plan=plan, run_id=run_id, summary_path=summary_path,

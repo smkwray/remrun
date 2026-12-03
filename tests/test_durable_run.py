@@ -1059,6 +1059,43 @@ def test_untransferred_run_reports_an_unreachable_target_not_a_missing_checkout(
     assert not (state / "conflicts" / run_id).exists()
 
 
+def test_auto_untransferred_run_moves_on_when_a_candidate_cannot_be_checked(
+    durable_env, monkeypatch, capsys
+):
+    """Checking a target's checkout only reads it, so a candidate whose check loses its
+    connection is skipped, with the transfer error reported, like a missing checkout."""
+    state = durable_env["state"]
+    reachable = durable_env["remote_project"].parent.parent / "remote-other" / "proj1"
+    for root in (durable_env["remote_project"], reachable):
+        root.mkdir()
+    transports: dict[str, _FakeDurableTransport] = {}
+
+    def factory(device: Device):
+        transport = transports.setdefault(device.name, _FakeDurableTransport(device))
+        transport.load = 0.0 if device.name == "TEST" else 90.0  # rank TEST first
+        return transport
+
+    def unreachable(self, remote_path):  # noqa: ANN001
+        if self.device.name == "TEST":
+            raise TransportError("ssh connection failed (exit 255) checking it: refused")
+        return LocalSimTransport.remote_path_exists(self, remote_path)
+
+    monkeypatch.setattr(cli, "make_transport", factory)
+    monkeypatch.setattr(_FakeDurableTransport, "remote_path_exists", unreachable)
+    before = _run_ids(state)
+
+    assert main(["run", "--auto", "--transfer", "none", "--", *_MARK_JOB]) == EXIT_OK
+
+    assert transports["TEST"].exec_calls == 0
+    assert transports["OTHER"].exec_calls == 1
+    assert (reachable / "ran.txt").read_text() == "ran"
+    err = capsys.readouterr().err
+    assert "transfer_error" in err and "ssh connection failed" in err
+    assert "candidate_skipped" in err
+    (skipped,) = [r for r in _run_ids(state) - before if _summary(state, r)["target"] == "TEST"]
+    assert _summary(state, skipped)["phase"] == "verify"
+
+
 @pytest.mark.parametrize("failure", ["invalid_state", "failed_state", "lost_before_ack"])
 def test_polling_failure_keeps_the_verify_proof_in_the_summary(
     durable_env, monkeypatch, failure
