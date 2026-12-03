@@ -3943,20 +3943,26 @@ def booted():
     except Exception:
         pass
     return None
-# Stages of earlier receivers. One that names this host and a pid that is gone, or any
-# one last written before this machine's boot, has no live writer here. A directory
-# that several machines share can still hold one another machine writes; that writer
-# would have been idle since before this boot and for a day.
+# Stages of earlier receivers. An earlier receiver sets its stage's mtime to the
+# payload's before renaming it, so its age is measured from the later of mtime and
+# ctime (creation on Windows), which only a write or metadata change moves. One that
+# names this host and a pid is never reclaimed while that pid is alive; it is once the
+# pid is provably gone. Otherwise only one last touched before this machine's boot has
+# no live writer here. A directory that several machines share can still hold one
+# another machine writes; that writer would have been idle since before this boot and
+# for a day. Without either proof the stage stays.
 LEGACY = re.compile(r'\.remrun-(?:input-([0-9a-f]{16})-([1-9][0-9]{0,9})-[0-9a-f]{32}'
                     r'|input-[a-z0-9_]{8}|tar-[a-z0-9_]{8}|tar-[0-9a-f]{32})\.tmp')
-def abandoned(name, mtime=None):
+def abandoned(name, touched=None):
     legacy = LEGACY.fullmatch(name)
     if legacy:
+        if legacy[1] == hashlib.sha256(socket.gethostname().encode()).hexdigest()[:16] and \
+                int(legacy[2]) <= 0x7fffffff:
+            state = alive(int(legacy[2]))
+            if state is not None:
+                return not state
         boot = booted()
-        if boot is not None and mtime is not None and mtime < boot - 60:
-            return True
-        return legacy[1] == hashlib.sha256(socket.gethostname().encode()).hexdigest()[:16] and \
-            int(legacy[2]) <= 0x7fffffff and alive(int(legacy[2])) is False
+        return boot is not None and touched is not None and touched < boot - 60
     match = STAGE.fullmatch(name)
     if not match:
         return False
@@ -3981,8 +3987,11 @@ def stage(d):
             for entry in entries:
                 try:
                     info = entry.stat(follow_symlinks=False)
-                    if (stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff
-                            and abandoned(entry.name, info.st_mtime)):
+                    touched = info.st_mtime
+                    if LEGACY.fullmatch(entry.name):
+                        touched = max(touched, info.st_ctime)
+                    if (stat.S_ISREG(info.st_mode) and touched < cutoff
+                            and abandoned(entry.name, touched)):
                         path, path_dir = at(d, entry.name)
                         os.unlink(path, dir_fd=path_dir)
                 except FileNotFoundError:

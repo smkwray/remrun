@@ -547,41 +547,44 @@ def test_batch_push_reclaims_abandoned_stages(tmp_path):
     assert sorted(path.name for path in remote.iterdir()) == sorted(["a.txt", "b.txt", held.name])
 
 
-def test_receivers_reclaim_stages_left_by_earlier_versions(tmp_path):
-    """Earlier receivers named stages without a full owner. One that names this host and
-    a pid that is gone, or that was last written before this machine booted, is
-    reclaimed; a recovery backup and one a live writer may still hold are kept."""
+def test_receivers_reclaim_stages_left_by_earlier_versions():
+    """Earlier receivers named stages without a full owner. One naming this host and a
+    pid is reclaimed once that pid is gone and never while it lives; any other only
+    once last touched before this machine booted."""
     import socket
     import time
-
-    from remrun.transport import _MATERIALIZE_INPUT_PROG
 
     lib = _stage_owner()
     host = hashlib.sha256(socket.gethostname().encode()).hexdigest()[:16]
     dead = subprocess.Popen([sys.executable, "-c", "pass"])
     dead.wait()
-    boot = lib["booted"]()
-    assert boot is not None
-    live = f".remrun-input-{host}-{os.getpid()}-{'4' * 32}.tmp"
-    stages = {
-        f".remrun-input-{host}-{dead.pid}-{'1' * 32}.tmp": time.time() - 2 * 86400,
-        f".remrun-input-{host}-{os.getpid()}-{'2' * 32}.tmp": boot - 120,
-        ".remrun-input-ab12cd_3.tmp": boot - 120,
-        ".remrun-tar-ab12cd_3.tmp": boot - 120,
-        f".remrun-tar-{'3' * 32}.tmp": boot - 120,
-    }
-    backup = f".remrun-input-{host}-{dead.pid}-{'5' * 32}.tmp.bak"
-    for name, mtime in [*stages.items(), (backup, 1.0)]:
-        (tmp_path / name).write_bytes(b"partial")
-        os.utime(tmp_path / name, (mtime, mtime))
+    lib["booted"] = lambda: time.time() - 10 * 86400
+    before_boot, since_boot = time.time() - 11 * 86400, time.time() - 2 * 86400
+    assert lib["abandoned"](f".remrun-input-{host}-{dead.pid}-{'1' * 32}.tmp", since_boot)
+    assert not lib["abandoned"](f".remrun-input-{host}-{os.getpid()}-{'2' * 32}.tmp", before_boot)
+    for name in (".remrun-input-ab12cd_3.tmp", ".remrun-tar-ab12cd_3.tmp",
+                 f".remrun-tar-{'3' * 32}.tmp", f".remrun-input-{'f' * 16}-{dead.pid}-{'4' * 32}.tmp"):
+        assert lib["abandoned"](name, before_boot) and not lib["abandoned"](name, since_boot)
+    assert not lib["abandoned"](f".remrun-input-{host}-{dead.pid}-{'5' * 32}.tmp.bak", before_boot)
 
+
+def test_a_live_earlier_receivers_stage_survives_a_new_receive(tmp_path):
+    """During a rollout an earlier receiver still writes its stage and has set its
+    mtime to the payload's, from before this boot. A new receive in that directory
+    must leave it: its writer's pid is alive, and its ctime shows it was just touched."""
+    import socket
+
+    from remrun.transport import _MATERIALIZE_INPUT_PROG
+
+    boot = _stage_owner()["booted"]()
+    host = hashlib.sha256(socket.gethostname().encode()).hexdigest()[:16]
+    live = [f".remrun-input-{host}-{os.getpid()}-{'1' * 32}.tmp", ".remrun-tar-ab12cd_3.tmp"]
+    for name in live:
+        (tmp_path / name).write_bytes(b"partial")
+        os.utime(tmp_path / name, (boot - 3 * 86400, boot - 3 * 86400))
     subprocess.run([sys.executable, "-c", _MATERIALIZE_INPUT_PROG, str(tmp_path / "out"), "1", ""],
                    input=b"x", check=True, stdout=subprocess.DEVNULL)
-    assert {path.name for path in tmp_path.iterdir()} == {"out", backup}
-    # A live writer's stage, written since this boot, is never reclaimed.
-    lib["booted"] = lambda: time.time() - 10 * 86400
-    assert not lib["abandoned"](live, time.time() - 2 * 86400)
-    assert lib["abandoned"](live, time.time() - 11 * 86400)
+    assert {path.name for path in tmp_path.iterdir()} == {"out", *live}
 
 
 @pytest.mark.parametrize("case", ["short length", "signed length", "truncated", "oversized",
