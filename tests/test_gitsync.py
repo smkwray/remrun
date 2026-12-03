@@ -1275,8 +1275,8 @@ def test_branch_moved_during_the_sync_is_reported_and_others_still_sync(
     if seam == "transfer":
         real_pull = LocalSimTransport.pull_file
 
-        def pull_then_move(self, remote_path, local_path):
-            real_pull(self, remote_path, local_path)
+        def pull_then_move(self, remote_path, local_path, **kwargs):  # noqa: ANN003
+            real_pull(self, remote_path, local_path, **kwargs)
             move_alpha()
 
         monkeypatch.setattr(LocalSimTransport, "pull_file", pull_then_move)
@@ -1471,8 +1471,8 @@ def test_branch_deleted_during_the_transfer_is_reported_and_others_still_sync(
     zeta_head = commit_on(remote, "zeta", "zeta.txt", "zeta")
     real_pull = LocalSimTransport.pull_file
 
-    def pull_then_delete(self, remote_path, local_path):
-        real_pull(self, remote_path, local_path)
+    def pull_then_delete(self, remote_path, local_path, **kwargs):  # noqa: ANN003
+        real_pull(self, remote_path, local_path, **kwargs)
         git(local, "branch", "-q", "-D", "alpha")
 
     monkeypatch.setattr(LocalSimTransport, "pull_file", pull_then_delete)

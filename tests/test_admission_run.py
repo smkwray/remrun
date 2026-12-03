@@ -539,7 +539,7 @@ def test_commit_grant_ends_before_failed_delivery(admitted, monkeypatch, durable
     releases = _count_releases(monkeypatch)
     observed = []
 
-    def broken_pull(self, remote_path, local_path):
+    def broken_pull(self, remote_path, local_path, **kwargs):  # noqa: ANN003
         run_id = _only_run_id(admitted["state"])
         request_id = _run_admission(admitted, run_id)["request_id"]
         observed.append((admitted["ledger"].status(request_id)["state"], _lease_fences(admitted)))
