@@ -3278,16 +3278,135 @@ _READ_SMALL_FILE_PROG = (
     "sys.stdout.buffer.write(data)\n"
 )
 
-# Target-side half of VerifiedInputV1. Raw stdin is copied in fixed chunks into a
-# target-private temp file, hashed while written, fsynced, then atomically committed.
-_INPUT_IDENTITY_MISMATCH = "__REMRUN_INPUT_IDENTITY_MISMATCH__"
-# A PID can establish abandonment only on the host that created the stage.
-_RECEIVER_STAGE = r"""
-import re, socket, stat, time, uuid
-host = hashlib.sha256(socket.gethostname().encode()).hexdigest()[:16]
-prefix = '.remrun-input-' + host + '-'
-def writer_gone(pid):
-    if os.name == 'nt':
+# Target-side helpers shared by the receive and archive programs. A directory is a
+# descriptor on POSIX and a path on Windows, which has no ``dir_fd``.
+_TRANSFER_LIB = r"""
+import hashlib, json, os, re, stat, struct, sys, tarfile, time, uuid
+NT = os.name == 'nt'
+BINARY = getattr(os, 'O_BINARY', 0)
+NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+def header():
+    size = int(sys.stdin.buffer.readline(32))
+    data = b''
+    while len(data) < size:
+        block = sys.stdin.buffer.read(min(1048576, size - len(data)))
+        if not block:
+            raise ValueError('truncated transfer header')
+        data += block
+    return json.loads(data.decode('utf-8'))
+def safe(name):
+    name = str(name).replace('\\', '/')
+    parts = name.split('/')
+    if name.startswith('/') or any(p in ('', '.', '..') or ':' in p for p in parts):
+        raise ValueError('unsafe archive path: ' + name)
+    return name
+def at(d, name):
+    return (os.path.join(d, name), None) if NT else (name, d)
+def linked(rel):
+    return ValueError('archive path crosses a link or junction: ' + rel)
+def parent(root, rel, create):
+    # Each component is opened without following a link, so none can redirect the walk.
+    parts = rel.split('/')[:-1]
+    if NT:
+        d = root
+        for part in parts:
+            d = os.path.join(d, part)
+            if create:
+                try:
+                    os.mkdir(d)
+                except FileExistsError:
+                    pass
+            info = os.lstat(d)
+            if not stat.S_ISDIR(info.st_mode) or info.st_file_attributes & 0x400:
+                raise linked(rel)
+        return d
+    d = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            if create:
+                try:
+                    os.mkdir(part, 0o777, dir_fd=d)
+                except FileExistsError:
+                    pass
+            try:
+                step = os.open(part, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW, dir_fd=d)
+            except OSError:
+                if stat.S_ISLNK(os.stat(part, dir_fd=d, follow_symlinks=False).st_mode):
+                    raise linked(rel) from None
+                raise
+            os.close(d)
+            d = step
+    except BaseException:
+        os.close(d)
+        raise
+    return d
+def close(d):
+    if not NT:
+        os.close(d)
+def digest(f):
+    h = hashlib.sha256()
+    for block in iter(lambda: f.read(1048576), b''):
+        h.update(block)
+    return h.hexdigest()
+
+# A stage is owned by host, boot, pid and process start time, all in its name. It is
+# reclaimed only when that owner is provably gone: same machine and a later boot, or
+# no such pid, or the pid now names a process that started at another time. A stage
+# from another or an unidentified machine is never reclaimed here.
+def _read(path, size=64):
+    try:
+        with open(path, 'rb') as f:
+            return f.read(size).strip()
+    except OSError:
+        return b''
+def _machine():
+    value = _read('/etc/machine-id') or _read('/var/lib/dbus/machine-id')
+    try:
+        import ctypes
+        if not value and sys.platform == 'darwin':
+            raw = ctypes.create_string_buffer(16)
+            if ctypes.CDLL(None).gethostuuid(raw, (ctypes.c_long * 2)()) == 0:
+                value = raw.raw
+        if not value and NT:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Microsoft\Cryptography',
+                                0, winreg.KEY_READ | 0x100) as key:
+                value = str(winreg.QueryValueEx(key, 'MachineGuid')[0]).encode()
+    except Exception:
+        pass
+    return value
+def _token(value):
+    return hashlib.sha256(value).hexdigest()[:16] if value else '0'
+def started(pid):
+    # Linux counts ticks since boot (paired with the boot id); macOS and Windows
+    # report wall-clock creation, which already differs across boots.
+    try:
+        if sys.platform.startswith('linux'):
+            return int(_read('/proc/%d/stat' % pid, 4096).rsplit(b')', 1)[1].split()[19])
+        import ctypes
+        if sys.platform == 'darwin':
+            info = ctypes.create_string_buffer(136)  # struct proc_bsdinfo
+            if ctypes.CDLL('/usr/lib/libproc.dylib').proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, 136) != 136:
+                return None
+            sec, usec = struct.unpack_from('=QQ', info.raw, 120)
+            return sec * 1000000 + usec
+        if NT:
+            kernel = ctypes.windll.kernel32
+            kernel.OpenProcess.restype = ctypes.c_void_p
+            handle = kernel.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return None
+            try:
+                times = [ctypes.c_uint64() for _ in range(4)]
+                ok = kernel.GetProcessTimes(ctypes.c_void_p(handle), *map(ctypes.byref, times))
+                return times[0].value if ok else None
+            finally:
+                kernel.CloseHandle(ctypes.c_void_p(handle))
+    except Exception:
+        return None
+    return None
+def alive(pid):
+    if NT:
         import ctypes
         kernel = ctypes.windll.kernel32
         kernel.OpenProcess.restype = ctypes.c_void_p
@@ -3295,40 +3414,69 @@ def writer_gone(pid):
         kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
         handle = kernel.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
         if not handle:
-            return kernel.GetLastError() == 87  # no such PID; access denied is inconclusive
+            return False if kernel.GetLastError() == 87 else None  # 87: no such pid
         try:
-            return kernel.WaitForSingleObject(handle, 0) == 0  # terminated, even if a handle remains
+            return kernel.WaitForSingleObject(handle, 0) != 0  # 0: terminated
         finally:
             kernel.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
-        return True
+        return False
     except PermissionError:
         pass
-    return False
-cutoff = time.time() - 86400
-with os.scandir(parent) as entries:
-    for entry in entries:
-        match = re.fullmatch(re.escape(prefix) + r'([1-9][0-9]{0,9})-[0-9a-f]{32}\.tmp', entry.name)
-        if not match:
-            continue
-        try:
-            info = entry.stat(follow_symlinks=False)
-            pid = int(match[1])
-            if pid <= 0x7fffffff and stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff and writer_gone(pid):
-                os.unlink(entry.path)
-        except FileNotFoundError:
-            pass
-tmp = os.path.join(parent, f'{prefix}{os.getpid()}-{uuid.uuid4().hex}.tmp')
-fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_BINARY', 0), 0o600)
+    return True
+HOST = _token(_machine())
+BOOT = _token(_read('/proc/sys/kernel/random/boot_id'))
+OWNER = '%s-%s-%d-%d' % (HOST, BOOT, os.getpid(), started(os.getpid()) or 0)
+STAGE = re.compile(r'\.remrun-stage-([0-9a-f]{16}|0)-([0-9a-f]{16}|0)-([1-9][0-9]{0,9})-([0-9]{1,20})-[0-9a-f]{32}\.tmp')
+def abandoned(name):
+    match = STAGE.fullmatch(name)
+    if not match:
+        return False
+    host, boot, pid, start = match[1], match[2], int(match[3]), int(match[4])
+    if host == '0' or host != HOST or pid > 0x7fffffff:
+        return False
+    if boot != '0' and BOOT != '0' and boot != BOOT:
+        return True
+    state = alive(pid)
+    if state is not True:
+        return state is False
+    now = started(pid)
+    return start != 0 and now is not None and now != start
+SCANNED = set()
+def stage(d):
+    # Reclaim each directory's abandoned stages once per process, then stage in it.
+    key = os.path.normcase(os.path.abspath(d)) if NT else os.fstat(d)[1:3]
+    if key not in SCANNED:
+        SCANNED.add(key)
+        cutoff = time.time() - 86400
+        with os.scandir(d) as entries:
+            for entry in entries:
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff and abandoned(entry.name):
+                        path, path_dir = at(d, entry.name)
+                        os.unlink(path, dir_fd=path_dir)
+                except FileNotFoundError:
+                    pass
+    name = '.remrun-stage-%s-%s.tmp' % (OWNER, uuid.uuid4().hex)
+    path, path_dir = at(d, name)
+    return name, os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | BINARY | NOFOLLOW, 0o600,
+                         dir_fd=path_dir)
 """
-_MATERIALIZE_INPUT_PROG = (
-    "import hashlib,json,os,sys\n"
+
+# Target-side half of VerifiedInputV1. Raw stdin is copied in fixed chunks into a
+# target-private temp file, hashed while written, fsynced, then atomically committed.
+_INPUT_IDENTITY_MISMATCH = "__REMRUN_INPUT_IDENTITY_MISMATCH__"
+_MATERIALIZE_INPUT_PROG = _TRANSFER_LIB + (
     "dest,size,expected=sys.argv[1],int(sys.argv[2]),sys.argv[3]\n"
     "metadata=sys.argv[4:]\n"
     "parent=os.path.dirname(dest) or '.';os.makedirs(parent,exist_ok=True)\n"
-    + _RECEIVER_STAGE +
+    "d=parent if NT else os.open(parent,os.O_RDONLY|os.O_DIRECTORY)\n"
+    "try:name,fd=stage(d)\n"
+    "finally:close(d)\n"
+    "tmp=os.path.join(parent,name)\n"
     "h=hashlib.sha256();count=0\n"
     "try:\n"
     " with os.fdopen(fd,'wb') as out:\n"
@@ -3977,78 +4125,6 @@ def _extract_tar_to_local(
     return outcomes
 
 
-# Target-side transfer helpers shared by the archive programs. A directory is a
-# descriptor on POSIX and a path on Windows, which has no ``dir_fd``.
-_TRANSFER_LIB = r"""
-import hashlib, json, os, stat, sys, tarfile, uuid
-NT = os.name == 'nt'
-BINARY = getattr(os, 'O_BINARY', 0)
-NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
-def header():
-    size = int(sys.stdin.buffer.readline(32))
-    data = b''
-    while len(data) < size:
-        block = sys.stdin.buffer.read(min(1048576, size - len(data)))
-        if not block:
-            raise ValueError('truncated transfer header')
-        data += block
-    return json.loads(data.decode('utf-8'))
-def safe(name):
-    name = str(name).replace('\\', '/')
-    parts = name.split('/')
-    if name.startswith('/') or any(p in ('', '.', '..') or ':' in p for p in parts):
-        raise ValueError('unsafe archive path: ' + name)
-    return name
-def at(d, name):
-    return (os.path.join(d, name), None) if NT else (name, d)
-def linked(rel):
-    return ValueError('archive path crosses a link or junction: ' + rel)
-def parent(root, rel, create):
-    # Each component is opened without following a link, so none can redirect the walk.
-    parts = rel.split('/')[:-1]
-    if NT:
-        d = root
-        for part in parts:
-            d = os.path.join(d, part)
-            if create:
-                try:
-                    os.mkdir(d)
-                except FileExistsError:
-                    pass
-            info = os.lstat(d)
-            if not stat.S_ISDIR(info.st_mode) or info.st_file_attributes & 0x400:
-                raise linked(rel)
-        return d
-    d = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in parts:
-            if create:
-                try:
-                    os.mkdir(part, 0o777, dir_fd=d)
-                except FileExistsError:
-                    pass
-            try:
-                step = os.open(part, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW, dir_fd=d)
-            except OSError:
-                if stat.S_ISLNK(os.stat(part, dir_fd=d, follow_symlinks=False).st_mode):
-                    raise linked(rel) from None
-                raise
-            os.close(d)
-            d = step
-    except BaseException:
-        os.close(d)
-        raise
-    return d
-def close(d):
-    if not NT:
-        os.close(d)
-def digest(f):
-    h = hashlib.sha256()
-    for block in iter(lambda: f.read(1048576), b''):
-        h.update(block)
-    return h.hexdigest()
-"""
-
 # Push receiver. The header names every member with its planned target state
 # ([size, mtime_ns, sha256] or null for absent). A member is installed only while
 # its destination still matches that plan; the outcome of each is printed as JSON.
@@ -4097,10 +4173,8 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode='r|') as tf:
             raise ValueError('unrequested archive member: ' + rel)
         d = parent(root, rel, True)
         try:
-            name = '.remrun-tar-' + uuid.uuid4().hex + '.tmp'
+            name, fd = stage(d)
             path, path_dir = at(d, name)
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | BINARY | NOFOLLOW, 0o600,
-                         dir_fd=path_dir)
             try:
                 h = hashlib.sha256()
                 with os.fdopen(fd, 'wb') as out:

@@ -199,8 +199,8 @@ def test_materialize_input_uses_raw_stream_and_verified_receipt(monkeypatch):
     )
 
     assert seen["data"] == payload and seen["address"] == "macbox"
-    assert "remrun-input-" in seen["program"] and "sys.stdin.buffer.read(1048576)" in seen["program"]
-    assert "/tmp/stage/input.bin" in seen["script"] and "remrun-input-" not in seen["script"]
+    assert "remrun-stage-" in seen["program"] and "sys.stdin.buffer.read(1048576)" in seen["program"]
+    assert "/tmp/stage/input.bin" in seen["script"] and "remrun-stage-" not in seen["script"]
     assert receipt["sha256"] == "sha256:" + hashlib.sha256(payload).hexdigest()
 
 

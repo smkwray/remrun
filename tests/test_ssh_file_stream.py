@@ -454,3 +454,65 @@ def test_batch_push_keeps_a_target_file_that_changed_after_the_plan(tmp_path):
     assert (remote / "b.txt").read_text() == "local b.txt"
     assert (remote / "c.txt").read_text() == "appeared"
     assert sorted(path.name for path in remote.iterdir()) == ["a.txt", "b.txt", "c.txt"]
+
+
+def _stage_owner():
+    """The target-side ownership helpers, as the receivers run them on this host."""
+    from remrun.transport import _TRANSFER_LIB
+
+    namespace: dict = {}
+    exec(_TRANSFER_LIB, namespace)
+    return namespace
+
+
+def _stage_name(host, boot, pid, start):
+    return f".remrun-stage-{host}-{boot}-{pid}-{start}-{'0' * 32}.tmp"
+
+
+def test_stage_owner_is_gone_only_when_proved():
+    """A stage is reclaimable only when its writer is provably gone: a later boot of
+    the same machine, no such pid, or a pid that now names a process started at
+    another time. Another or an unidentified machine, or a live writer, keeps it."""
+    lib = _stage_owner()
+    lib["HOST"], lib["BOOT"] = "a" * 16, "b" * 16
+    live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    try:
+        start = lib["started"](live.pid)
+        assert start
+        mine, other = ("a" * 16, "b" * 16), ("c" * 16, "b" * 16)
+        assert not lib["abandoned"](_stage_name(*mine, live.pid, start))
+        assert lib["abandoned"](_stage_name(*mine, live.pid, start + 1))  # pid reused
+        assert lib["abandoned"](_stage_name(*mine, dead.pid, 0))
+        assert lib["abandoned"](_stage_name("a" * 16, "d" * 16, live.pid, start))  # rebooted
+        assert not lib["abandoned"](_stage_name(*other, dead.pid, 0))  # same name, other host
+        assert not lib["abandoned"](_stage_name("0", "b" * 16, dead.pid, 0))
+        assert not lib["abandoned"](_stage_name(*mine, live.pid, 0))  # start unknown
+    finally:
+        live.kill()
+        live.wait()
+
+
+def test_batch_push_reclaims_abandoned_stages(tmp_path):
+    """An interrupted archive receive leaves a stage behind; the next receive into
+    that directory removes it once it is a day old and its writer is gone."""
+    import time
+
+    lib = _stage_owner()
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+    for name in ("a.txt", "b.txt"):
+        (local / name).write_text(name)
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    abandoned = remote / _stage_name(lib["HOST"], lib["BOOT"], dead.pid, 0)
+    held = remote / _stage_name(lib["HOST"], lib["BOOT"], os.getpid(), lib["started"](os.getpid()))
+    for stage in (abandoned, held):
+        stage.write_bytes(b"partial")
+        old = time.time() - 2 * 86400
+        os.utime(stage, (old, old))
+
+    _local_pipe_posix().push_files(local, str(remote), ["a.txt", "b.txt"], expected={})
+    assert sorted(path.name for path in remote.iterdir()) == sorted(["a.txt", "b.txt", held.name])
