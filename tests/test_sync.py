@@ -430,10 +430,11 @@ class _BatchingLocalTransport:
             self.pull_file(Path(remote_root) / Path(rel), Path(local_root) / Path(rel))
         return dict.fromkeys(rel_paths, "pulled")
 
-    def push_files(self, local_root, remote_root, rel_paths):
+    def push_files(self, local_root, remote_root, rel_paths, *, expected):
         self.pushed_batches.append(list(rel_paths))
         for rel in rel_paths:
             self.push_file(Path(local_root) / Path(rel), Path(remote_root) / Path(rel))
+        return dict.fromkeys(rel_paths, "pushed")
 
     def delete_remote(self, remote_path):
         Path(remote_path).unlink(missing_ok=True)
@@ -507,8 +508,9 @@ def test_sync_push_fails_when_remote_verification_cannot_see_file(
     (local / "a.txt").write_text("A")
     transport = _BatchingLocalTransport(remote)
 
-    def discard_push(_local_root, _remote_root, rel_paths):
+    def discard_push(_local_root, _remote_root, rel_paths, *, expected):
         transport.pushed_batches.append(list(rel_paths))
+        return dict.fromkeys(rel_paths, "pushed")
 
     transport.push_files = discard_push
     monkeypatch.setattr("remrun.sync.make_transport", lambda d: transport)
@@ -566,7 +568,6 @@ def test_sync_bounds_batches_and_streams_large_file(tmp_path, monkeypatch, direc
         (src / name).write_bytes(name.encode() * size)
     # Exercise the SSH batch dispatch; only replace the network and the single-file
     # payload transfer (whose bounded pipes have their own subprocess tests).
-    import base64
     import json
     import shlex
     import subprocess
@@ -583,7 +584,9 @@ def test_sync_bounds_batches_and_streams_large_file(tmp_path, monkeypatch, direc
 
     def remote_python(address, script, input_bytes=None):
         argv = shlex.split(script)
-        batches.append(json.loads(base64.b64decode(argv[-1]))["paths"])
+        program_size, rest = input_bytes.split(b"\n", 1)
+        header_size, rest = rest[int(program_size):].split(b"\n", 1)
+        batches.append(list(json.loads(rest[:int(header_size)])["paths"]))
         return subprocess.run([sys.executable, *argv[1:]], input=input_bytes, capture_output=True)
 
     def single_file(source, target, **kwargs):
@@ -618,8 +621,9 @@ def test_sync_batch_preserves_edits_during_download(tmp_path, monkeypatch):
     for method in ("probe", "manifest", "expand_remote", "remote_join", "remote_path_exists"):
         monkeypatch.setattr(transport, method, getattr(local_backend, method))
 
-    def race(address, script):
-        proc = subprocess.run([sys.executable, *shlex.split(script)[1:]], capture_output=True)
+    def race(address, script, input_bytes):
+        proc = subprocess.run([sys.executable, *shlex.split(script)[1:]], input=input_bytes,
+                              capture_output=True)
         (local / "edited").write_text("local edit")
         (local / "delivered").write_text("incoming")
         return proc

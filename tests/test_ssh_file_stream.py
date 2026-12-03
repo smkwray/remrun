@@ -69,8 +69,12 @@ def test_push_file_streams_verified_chunks(transport, monkeypatch, tmp_path, fau
     def local_receiver(argv, **kwargs):
         proc = popen(python_argv(argv[-1]), **kwargs)
         write = proc.stdin.write
+        program = []
 
         def write_block(data):
+            if not program:
+                program.append(data)  # The receiver itself travels ahead of the file.
+                return write(data)
             assert 0 < len(data) <= 1024 * 1024
             writes.append(len(data))
             if fault == "corrupt" and len(writes) == 1:
@@ -272,7 +276,7 @@ builtins.open = guarded_open
 def test_target_reads_are_bounded(tmp_path, operation):
     from remrun.transport import (
         _GET_FILE_METADATA_PROG, _MATERIALIZE_INPUT_PROG, _TAR_EXTRACT_PROG,
-        _request_b64, _tar_bytes_from_local,
+        _stdin_header, _tar_bytes_from_local,
     )
 
     path = tmp_path / "payload"
@@ -284,8 +288,9 @@ def test_target_reads_are_bounded(tmp_path, operation):
         program, args, stdin = _MATERIALIZE_INPUT_PROG, [str(path), str(len(data)), ""], data
     else:
         root = tmp_path / "extracted"
-        program, args = _TAR_EXTRACT_PROG, [_request_b64({"root": str(root), "paths": [path.name]})]
-        stdin = _tar_bytes_from_local(tmp_path, [path.name])
+        program, args = _TAR_EXTRACT_PROG, []
+        stdin = (_stdin_header({"root": str(root), "paths": {path.name: None}})
+                 + _tar_bytes_from_local(tmp_path, [path.name]))
     proc = subprocess.run([sys.executable, "-c", _READ_GUARD + program, *args],
                           input=stdin, capture_output=True)
     assert proc.returncode == 0, proc.stderr.decode()
@@ -308,8 +313,8 @@ def test_ssh_pull_preserves_concurrent_delivery(transport, tmp_path, monkeypatch
     dest.write_bytes(b"before")
     source.write_bytes(b"remote")
     original_mtime = dest.stat().st_mtime_ns
-    def remote_metadata(address, command):
-        return subprocess.run(python_argv(command), capture_output=True)
+    def remote_metadata(address, command, input_bytes):
+        return subprocess.run(python_argv(command), input=input_bytes, capture_output=True)
 
     def download(remote_path, tmp):
         tmp.write_bytes(Path(remote_path).read_bytes())
@@ -324,3 +329,128 @@ def test_ssh_pull_preserves_concurrent_delivery(transport, tmp_path, monkeypatch
         with pytest.raises(PullConflict):
             transport.pull_file(str(source), dest)
     assert dest.read_bytes() == edit and dest.stat().st_mtime_ns == original_mtime
+
+
+def _local_pipe_posix() -> SSHPosixTransport:
+    """The production POSIX backend with a local shell in place of SSH."""
+    device = Device.from_mapping("macbox", {
+        "kind": "ssh-posix", "os": "posix", "shell": "sh", "remote_python": sys.executable,
+    })
+    backend = SSHPosixTransport(device)
+    backend._address = "example.com"
+    backend._ssh_base = lambda _address: ["/bin/sh", "-c"]
+    return backend
+
+
+def test_batch_commands_stay_within_the_windows_command_line():
+    """Windows OpenSSH may run a command through cmd.exe (8191 characters). A full
+    batch of long nested paths must not lengthen the command: the paths travel on
+    stdin."""
+    import json
+    import tempfile
+
+    from remrun.transport import _WINDOWS_REMOTE_COMMAND_LINE_LIMIT
+
+    backend = SSHPowerShellTransport(Device.from_mapping("winbox", {
+        "kind": "ssh-powershell", "os": "windows", "shell": "pwsh",
+    }))
+    backend._address = "example.com"
+    names = [f"results/{'nested-output-directory/' * 4}run-{i:03d}-{'x' * 48}.csv" for i in range(64)]
+    commands = []
+
+    def remote(argv, input_bytes=None, timeout=None, on_stdout=None):
+        commands.append(argv[-1])
+        return subprocess.CompletedProcess(argv, 0, json.dumps(dict.fromkeys(names, "pushed")).encode())
+
+    backend._run = remote
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        for name in names:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(b"x")
+        backend.push_files(root, "C:\\remote", names, expected={})
+        with pytest.raises(TransportError):  # The stub returns no archive.
+            backend.pull_files("C:\\remote", root / "back", names)
+    assert len(commands) == 2
+    for command in commands:
+        assert len(command) <= _WINDOWS_REMOTE_COMMAND_LINE_LIMIT
+        script = base64.b64decode(command.split("-EncodedCommand ")[1]).decode("utf-16-le")
+        assert "nested-output-directory" not in script
+
+
+def test_batch_push_refuses_a_linked_parent(tmp_path):
+    """A link in the target tree must not carry a batched write outside it."""
+    local, remote, outside = tmp_path / "local", tmp_path / "remote", tmp_path / "outside"
+    (local / "sub").mkdir(parents=True)
+    (local / "a.txt").write_text("a")
+    (local / "sub" / "b.txt").write_text("b")
+    remote.mkdir()
+    outside.mkdir()
+    (remote / "sub").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(TransportError, match="link"):
+        _local_pipe_posix().push_files(local, str(remote), ["a.txt", "sub/b.txt"], expected={})
+    assert list(outside.iterdir()) == []
+
+
+def test_batch_pull_refuses_a_linked_parent(tmp_path):
+    remote, outside, local = tmp_path / "remote", tmp_path / "outside", tmp_path / "local"
+    remote.mkdir()
+    outside.mkdir()
+    (remote / "a.txt").write_text("a")
+    (outside / "secret.txt").write_text("not part of the tree")
+    (remote / "sub").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(TransportError, match="link"):
+        _local_pipe_posix().pull_files(str(remote), local, ["a.txt", "sub/secret.txt"])
+    assert not (local / "sub").exists()
+
+
+def test_batch_push_accepts_only_requested_members(tmp_path, monkeypatch):
+    import io
+    import tarfile
+
+    import remrun.transport as transport_mod
+
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+    for name in ("a.txt", "b.txt"):
+        (local / name).write_text(name)
+
+    def smuggle(root, rel_paths):
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w") as tf:
+            for rel in ["a.txt", "extra.txt", "b.txt"]:
+                payload = b"extra" if rel == "extra.txt" else (root / rel).read_bytes()
+                info = tarfile.TarInfo(rel)
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+        return data.getvalue()
+
+    monkeypatch.setattr(transport_mod, "_tar_bytes_from_local", smuggle)
+    with pytest.raises(TransportError, match="unrequested archive member: extra.txt"):
+        _local_pipe_posix().push_files(local, str(remote), ["a.txt", "b.txt"], expected={})
+    assert not (remote / "extra.txt").exists()
+
+
+def test_batch_push_keeps_a_target_file_that_changed_after_the_plan(tmp_path):
+    from remrun.manifest import build_manifest
+
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (local / name).write_text(f"local {name}")
+    (remote / "a.txt").write_text("planned")
+    (remote / "b.txt").write_text("planned")
+    plan = build_manifest(remote, [], hash_below_bytes=1 << 30)
+    (remote / "a.txt").write_text("edited!")  # Another writer, after the plan.
+    (remote / "c.txt").write_text("appeared")
+
+    outcomes = _local_pipe_posix().push_files(
+        local, str(remote), ["a.txt", "b.txt", "c.txt"], expected=plan,
+    )
+    assert outcomes == {"a.txt": "conflict", "b.txt": "pushed", "c.txt": "conflict"}
+    assert (remote / "a.txt").read_text() == "edited!"
+    assert (remote / "b.txt").read_text() == "local b.txt"
+    assert (remote / "c.txt").read_text() == "appeared"
+    assert sorted(path.name for path in remote.iterdir()) == ["a.txt", "b.txt", "c.txt"]

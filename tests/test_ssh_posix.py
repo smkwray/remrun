@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import zlib
 from pathlib import Path
 
 import pytest
@@ -180,10 +181,11 @@ def test_materialize_input_uses_raw_stream_and_verified_receipt(monkeypatch):
     payload = b"raw\x00bytes"
     seen: dict[str, object] = {}
 
-    def remote_file(address, script, source, timeout=None):  # noqa: ANN001
+    def remote_file(address, script, source, timeout=None, *, prefix):  # noqa: ANN001
         data = source.read()
         digest = hashlib.sha256(data).hexdigest()
-        seen.update(address=address, script=script, data=data, timeout=timeout)
+        seen.update(address=address, script=script, data=data, timeout=timeout,
+                    program=zlib.decompress(prefix.split(b"\n", 1)[1]).decode())
         receipt = json.dumps({
             "schema": "verified-input-v1", "route": "stream", "bytes": len(data),
             "sha256": "sha256:" + digest,
@@ -197,7 +199,8 @@ def test_materialize_input_uses_raw_stream_and_verified_receipt(monkeypatch):
     )
 
     assert seen["data"] == payload and seen["address"] == "macbox"
-    assert "remrun-input-" in seen["script"] and "sys.stdin.buffer.read(1048576)" in seen["script"]
+    assert "remrun-input-" in seen["program"] and "sys.stdin.buffer.read(1048576)" in seen["program"]
+    assert "/tmp/stage/input.bin" in seen["script"] and "remrun-input-" not in seen["script"]
     assert receipt["sha256"] == "sha256:" + hashlib.sha256(payload).hexdigest()
 
 
@@ -591,6 +594,19 @@ def test_versioned_runner_install_and_rpc_use_framed_stdin(monkeypatch):
     assert rec.scripts[-1] == "python3 /state/runner.py rpc /state"
 
 
+def split_stdin(data: bytes) -> tuple[str, dict, bytes]:
+    """Split a target program's stdin into its program, JSON header and payload."""
+    import zlib
+
+    def take(buffer: bytes) -> tuple[bytes, bytes]:
+        line, rest = buffer.split(b"\n", 1)
+        return rest[:int(line)], rest[int(line):]
+
+    program, rest = take(data)
+    header, rest = take(rest)
+    return zlib.decompress(program).decode(), json.loads(header), rest
+
+
 def test_push_files_streams_tar_archive(monkeypatch, tmp_path: Path):
     t = SSHPosixTransport(device())
     t._address = "h"
@@ -599,13 +615,15 @@ def test_push_files_streams_tar_archive(monkeypatch, tmp_path: Path):
     (local / "a.txt").write_text("A")
     (local / "sub" / "b.txt").write_text("B")
     os.chmod(local / "sub" / "b.txt", 0o755)
-    rec = Recorder(lambda a, i: cp(0))
+    outcomes = {"a.txt": "pushed", "sub/b.txt": "pushed"}
+    rec = Recorder(lambda a, i: cp(0, json.dumps(outcomes).encode()))
     monkeypatch.setattr(t, "_run", rec)
-    t.push_files(local, "/root/out", ["a.txt", "sub/b.txt"])
-    script = rec.scripts[-1]
-    assert "tarfile" in script and "os.replace" in script and "os.fchmod" in script
+    assert t.push_files(local, "/root/out", ["a.txt", "sub/b.txt"], expected={}) == outcomes
+    program, header, payload = split_stdin(rec.calls[-1]["input"])
+    assert "tarfile" in program and "os.replace" in program and "os.fchmod" in program
+    assert header == {"root": "/root/out", "paths": {"a.txt": None, "sub/b.txt": None}}
     archive = tmp_path / "pushed.tar"
-    archive.write_bytes(rec.calls[-1]["input"])
+    archive.write_bytes(payload)
     with tarfile.open(archive, "r:*") as tf:
         assert sorted(tf.getnames()) == ["a.txt", "sub/b.txt"]
         # Same rule as push_file: propagate on POSIX, fixed 0o644 from Windows.
@@ -628,6 +646,9 @@ def test_pull_files_extracts_tar_archive(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(t, "_run", Recorder(lambda a, i: cp(0, archive.read_bytes())))
     out = tmp_path / "out"
     t.pull_files("/root/out", out, ["a.txt", "sub/b.txt"])
+    program, header, payload = split_stdin(t._run.calls[-1]["input"])
+    assert "tarfile" in program and payload == b""
+    assert header["paths"] == ["a.txt", "sub/b.txt"]
     assert (out / "a.txt").read_text() == "A"
     assert (out / "sub" / "b.txt").read_text() == "B"
     if os.name == "posix":

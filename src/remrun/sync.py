@@ -471,8 +471,14 @@ def run_sync_result(config: RemrunConfig, *, arg: str, device_name: str,
                     groups[outcomes[rel]].append(rel)
             if pushes:
                 transport.ensure_remote_dir(remote_root)
+                refused: set[str] = set()
                 for batch in _transfer_batches(pushes, local_m):
-                    transport.push_files(mapping.local_root, remote_root, batch)
+                    # A target file that changed since the plan stays as it is: a conflict.
+                    outcomes = transport.push_files(mapping.local_root, remote_root, batch,
+                                                    expected=remote_m)
+                    refused.update(rel for rel in batch if outcomes[rel] == "conflict")
+                result.conflicts.extend(sorted(refused))
+                pushes = [item for item in pushes if item.path not in refused]
                 try:
                     verified_remote = transport.manifest(remote_root, excludes, _HASH_ALL)
                     mismatches = [

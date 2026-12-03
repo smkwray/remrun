@@ -167,7 +167,8 @@ def test_remote_file_upload_uses_clean_child_env_and_keeps_binary_bytes(
         seen.update(argv=argv, kwargs=kwargs)
         return proc
 
-    def fake_stream_file(process, source, timeout):  # noqa: ANN001
+    def fake_stream_file(process, source, timeout, prefix):  # noqa: ANN001
+        assert prefix == b"program"
         data = source.read()
         process.stdin.write(data)
         process.stdin.close()
@@ -180,7 +181,7 @@ def test_remote_file_upload_uses_clean_child_env_and_keeps_binary_bytes(
     monkeypatch.setattr(transport_mod.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(transport_mod, "_stream_file_process", fake_stream_file)
     result, count, digest = _transport()._remote_file(
-        "winbox", "pwsh-upload", io.BytesIO(payload), timeout=3,
+        "winbox", "pwsh-upload", io.BytesIO(payload), timeout=3, prefix=b"program",
     )
 
     kwargs = seen["kwargs"]
