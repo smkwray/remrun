@@ -560,7 +560,7 @@ def test_launch_reclamation_is_fail_safe_when_process_snapshot_fails(tmp_path, m
     conn = observer._writer(tmp_path)
     try:
         conn.execute("BEGIN IMMEDIATE")
-        assert observer._cleanup_stale_locked(conn) == 0
+        assert observer._cleanup_stale_locked(conn, "CTRL") == 0
         conn.execute("COMMIT")
     finally:
         conn.close()
@@ -880,7 +880,7 @@ def test_launch_cleanup_preserves_windows_row_when_name_is_missing(tmp_path, mon
     conn = observer._writer(tmp_path)
     try:
         conn.execute("BEGIN IMMEDIATE")
-        assert observer._cleanup_stale_locked(conn) == 0
+        assert observer._cleanup_stale_locked(conn, "CTRL") == 0
         conn.execute("COMMIT")
     finally:
         conn.close()
@@ -1693,7 +1693,8 @@ def test_retire_ended_checks_exact_process_generation(tmp_path, monkeypatch, cap
     pid = 900001
     platform_id = {"macos": "darwin"}.get(observer._platform_name(), observer._platform_name())
     original = observer.ProcessRow(pid, 1, f"{platform_id}:{pid}:100", 100, 0, 0, 1)
-    observer._register(tmp_path, _metadata().payload(), original)
+    observer._register(tmp_path, _metadata().payload(), original, owner_kind="posix_pgid",
+                       owner_key=str(pid), owner_process=original, witness=original)
     if observed == "no-start":
         conn = observer._writer(tmp_path)
         conn.execute("UPDATE owned_jobs_v2 SET root_identity=''")
@@ -1706,7 +1707,8 @@ def test_retire_ended_checks_exact_process_generation(tmp_path, monkeypatch, cap
         raise ProcessLookupError()
 
     monkeypatch.setattr(observer.os, "kill", absent)
-    args = ["query", "--retire-ended", "--state-root", str(tmp_path)]
+    monkeypatch.setattr(observer.os, "killpg", absent, raising=False)
+    args = ["query", "--retire-ended", "--controller", "CTRL", "--state-root", str(tmp_path)]
     assert observer.main([*args, "--dry-run"]) == 0
     preview = json.loads(capsys.readouterr().out)["retirements"][0]
     assert preview["status"] == ("would retire" if decision == "retired" else decision)
@@ -1719,7 +1721,8 @@ def test_retire_ended_checks_exact_process_generation(tmp_path, monkeypatch, cap
 
 @pytest.mark.parametrize(("handle", "keeper_alive", "members", "status"), [
     (None, False, set(), "cannot prove ended"),
-    (None, True, set(), "cannot prove ended"),
+    # The keeper holds the Job Object until it is empty: while it runs, the job is live.
+    (None, True, set(), "live"),
     (1, False, set(), "cannot prove ended"),
     (1, True, {301}, "live"),
     (1, True, set(), "retired"),
@@ -1739,7 +1742,8 @@ def test_windows_sweep_requires_verified_job_boundary(tmp_path, monkeypatch, cap
     monkeypatch.setattr(observer, "_win_close", lambda _handle: None)
     # Pass the native Path before simulating Windows on a POSIX test host.
     monkeypatch.setattr(observer, "_state_root", lambda _root: tmp_path)
-    assert observer.main(["query", "--state-root", str(tmp_path), "--retire-ended"]) == 0
+    assert observer.main(["query", "--state-root", str(tmp_path), "--retire-ended",
+                          "--controller", "CTRL"]) == 0
     assert json.loads(capsys.readouterr().out)["retirements"][0]["status"] == status
     assert len(observer._read_records(tmp_path)[0]) == int(status != "retired")
 
@@ -1765,7 +1769,8 @@ def test_native_observe_sweep_checks_child_group(tmp_path, monkeypatch, capsys, 
     monkeypatch.setattr(observer.sys, "platform", "linux")
     monkeypatch.setattr(observer, "_state_root", lambda _root: tmp_path)
     monkeypatch.setattr(observer.os, "killpg", probe_group, raising=False)
-    assert observer.main(["query", "--state-root", str(tmp_path), "--retire-ended"]) == 0
+    assert observer.main(["query", "--state-root", str(tmp_path), "--retire-ended",
+                          "--controller", "CTRL"]) == 0
     row, = json.loads(capsys.readouterr().out)["retirements"]
     assert row["status"] == ("cannot prove ended" if group_exists else "retired")
 
@@ -1798,5 +1803,118 @@ def test_observer_publishes_registry_schema_and_tables_together(tmp_path, monkey
         assert {row[0] for row in conn.execute("SELECT name FROM sqlite_master")} >= {
             observer.LEGACY_TABLE, observer.OWNED_TABLE,
         }
+    finally:
+        conn.close()
+
+
+def _insert_legacy_row(root: Path, metadata: dict[str, object], process: observer.ProcessRow) -> None:
+    """A row as an older observer wrote it: the legacy table, its root and nothing else."""
+    conn = observer._writer(root)
+    try:
+        conn.execute(
+            "INSERT INTO active_jobs("
+            "token,schema,job_id,project,source_controller,target,phase,command_label,"
+            "command_sha256,member_count,root_pid,root_identity,started_at_ns"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("legacy-token", 1, metadata["job_id"], metadata["project"],
+             metadata["source_controller"], metadata["target"], metadata["phase"],
+             metadata["command_label"], metadata["command_sha256"], 1, process.pid,
+             process.identity, time.time_ns()),
+        )
+    finally:
+        conn.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_sweep_and_registration_keep_a_job_whose_group_outlives_its_root(tmp_path, capsys):
+    # Another controller's job: its root exited, but a process it started still runs
+    # in the same process group. Root exit is not proof that the job ended.
+    root = subprocess.Popen(
+        ["/bin/sh", "-c", "sleep 30 & echo $!; read _"], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, text=True, start_new_session=True,
+    )
+    child = int(root.stdout.readline())
+    try:
+        other = JobObservation.for_command(
+            job_id="other-job", project="project-a", source_controller="OTHER",
+            target="TARGET", phase="command", command=["tool"],
+        ).payload()
+        _insert_legacy_row(tmp_path, other, observer._processes()[root.pid])
+        root.stdin.close()
+        root.wait(timeout=5)
+        os.kill(child, 0)
+        base = ["query", "--state-root", str(tmp_path), "--retire-ended"]
+        assert observer.main([*base, "--controller", "CTRL"]) == 0
+        row, = json.loads(capsys.readouterr().out)["retirements"]
+        assert row["status"] == "other controller"
+        assert observer.main([*base, "--all-controllers"]) == 0
+        row, = json.loads(capsys.readouterr().out)["retirements"]
+        assert row["status"] == "cannot prove ended"
+        # Registration by the row's own controller applies the same proof.
+        current = observer._processes()[os.getpid()]
+        token = observer._register(tmp_path, other, current, owner_kind="controller_operation",
+                                   owner_key=f"{current.pid}:{current.identity}")
+        assert observer._unregister(tmp_path, token)
+        records, errors = observer._read_records(tmp_path)
+        assert errors == [] and [record["job_id"] for record in records] == ["other-job"]
+    finally:
+        try:
+            os.killpg(root.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if root.poll() is None:
+            root.kill()
+            root.wait(timeout=5)
+
+
+def test_unsupported_and_malformed_rows_are_kept_while_the_rest_proceed(
+    tmp_path, monkeypatch, capsys
+):
+    # One row a newer writer published, and one with a field of the wrong type, must
+    # neither block the sweep and registration nor ever be deleted or rewritten.
+    platform_id = {"macos": "darwin"}.get(observer._platform_name(), observer._platform_name())
+    ended = observer.ProcessRow(900002, 1, f"{platform_id}:900002:100", 100, 0, 0, 1)
+    observer._register(tmp_path, _metadata().payload(), ended, owner_kind="posix_pgid",
+                       owner_key="900002", owner_process=ended, witness=ended, token="ended")
+    conn = observer._writer(tmp_path)
+    try:
+        for token, schema, job_id in (("future", 3, "future-job"), ("malformed", 2, b"\xff")):
+            conn.execute(
+                "INSERT INTO owned_jobs_v2 SELECT ?,?,?,project,source_controller,target,phase,"
+                "command_label,command_sha256,member_count,root_pid,root_identity,started_at_ns,"
+                "owner_kind,owner_key,owner_pid,owner_identity,witness_pid,witness_identity "
+                "FROM owned_jobs_v2 WHERE token='ended'", (token, schema, job_id),
+            )
+        kept = conn.execute(
+            "SELECT * FROM owned_jobs_v2 WHERE token IN ('future','malformed') ORDER BY token"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    def absent(_pid, _sig):
+        raise ProcessLookupError()
+
+    monkeypatch.setattr(observer, "_processes", lambda: {})
+    monkeypatch.setattr(observer.os, "kill", absent)
+    monkeypatch.setattr(observer.os, "killpg", absent, raising=False)
+    args = ["query", "--state-root", str(tmp_path), "--controller", "CTRL"]
+    assert observer.main([*args, "--retire-ended"]) == 0
+    report = json.loads(capsys.readouterr().out)["retirements"]
+    assert sorted(row["status"] for row in report) == ["retired", "unsupported", "unsupported"]
+    unsupported = [row["row_id"] for row in report if row["status"] == "unsupported"]
+    for row_id in unsupported:  # never by hand either
+        assert observer.main([*args, "--retire-row", row_id, "--confirmed-ended"]) == 0
+        assert json.loads(capsys.readouterr().out)["errors"][0]["kind"] == "not_retired"
+    monkeypatch.undo()
+    current = observer._processes()[os.getpid()]
+    token = observer._register(tmp_path, _metadata().payload(), current,
+                               owner_kind="controller_operation",
+                               owner_key=f"{current.pid}:{current.identity}")
+    conn = observer._writer(tmp_path)
+    try:
+        assert conn.execute(
+            "SELECT * FROM owned_jobs_v2 WHERE token IN ('future','malformed') ORDER BY token"
+        ).fetchall() == kept
+        assert conn.execute("SELECT token FROM owned_jobs_v2 WHERE token=?", (token,)).fetchone()
     finally:
         conn.close()

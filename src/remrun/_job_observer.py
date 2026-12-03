@@ -1177,18 +1177,21 @@ def _identity_state(
 
 
 def _retirement_state(row: dict, snapshot: dict[int, ProcessRow]) -> tuple[str, str]:
-    """Use raw recorded identities: a missing witness must never inherit the root PID."""
-    if (not isinstance(row.get("token"), str) or not _SAFE.fullmatch(row["token"])
-            or not isinstance(row.get("started_at_ns"), int) or row["started_at_ns"] <= 0
-            or not isinstance(row.get("command_sha256"), str)
-            or not _HEX64.fullmatch(row["command_sha256"])):
-        return "cannot prove ended", "the registered job generation is incomplete"
+    """Whether a registered job provably ended, from its raw recorded identities.
+
+    A matching witness is checked first, so doubt about one recorded generation never
+    hides another that is still running. Ended needs proof that the job's whole
+    ownership boundary is empty: no process left in its POSIX process group, or an
+    empty Windows Job Object. A root that exited is not that proof, since descendants
+    it started may still run. A missing witness never inherits the root PID.
+    """
     kind = row.get("owner_kind", "legacy_child")
     platform = "windows" if os.name == "nt" else sys.platform
-    fields = ("root",) if kind == "legacy_child" else ("root", "witness", "owner")
     states = {}
-    for field in fields:
+    for field in ("root", "witness", "owner"):
         pid, identity = row.get(field + "_pid"), row.get(field + "_identity")
+        if kind == "legacy_child" and field != "root" and pid is None and identity is None:
+            continue  # an old writer recorded only the root
         if (not isinstance(pid, int) or not 0 < pid <= 0x7fffffff
                 or not isinstance(identity, str)
                 or not re.fullmatch(rf"{platform}:{pid}:[1-9][0-9]*", identity)):
@@ -1197,19 +1200,17 @@ def _retirement_state(row: dict, snapshot: dict[int, ProcessRow]) -> tuple[str, 
             states[field] = _identity_state(pid, identity, snapshot)
     if states["root"] == "match":
         return "live", "the registered root PID and start time match"
-    if "unknown" in states.values():
-        return "cannot prove ended", "a recorded process generation is missing or inaccessible"
-    if kind in {"windows_job", "windows_job_v2"}:
-        if (os.name != "nt" or row.get("owner_key") != _win_job_name(row["token"])
-                or kind != "windows_job_v2"):
-            return "cannot prove ended", "the exact Windows Job Object is unverified"
-        if states["owner"] != "match":
-            return "cannot prove ended", "the Windows Job Object keeper generation is unavailable"
-        # Pin the named object before rechecking its keeper: a lost handle/name
-        # is compatible with surviving descendants even after the root exits.
+    if kind in {"windows_job", "windows_job_v2"} and states.get("owner") == "match":
+        # The keeper holds the Job Object until it is empty. Pin the named object
+        # before rechecking the keeper: only verified kernel membership can show it
+        # ended, and anything less leaves the job live.
+        token = row.get("token")
+        if (os.name != "nt" or kind != "windows_job_v2" or not isinstance(token, str)
+                or not _SAFE.fullmatch(token) or row.get("owner_key") != _win_job_name(token)):
+            return "live", "the Windows Job Object keeper is running"
         handle = _win_open_job(row["owner_key"])
         if handle is None:
-            return "cannot prove ended", "the registered Windows Job Object name is unavailable"
+            return "live", "the Windows Job Object keeper is running"
         try:
             if _identity_state(row["owner_pid"], row["owner_identity"]) != "match":
                 return "cannot prove ended", "the Windows Job Object keeper generation is unavailable"
@@ -1220,6 +1221,13 @@ def _retirement_state(row: dict, snapshot: dict[int, ProcessRow]) -> tuple[str, 
         return "ended", "the verified Windows Job Object is empty and the root ended"
     if "match" in states.values():
         return "live", "a registered process generation is still present"
+    if (not isinstance(row.get("token"), str) or not _SAFE.fullmatch(row["token"])
+            or not isinstance(row.get("started_at_ns"), int) or row["started_at_ns"] <= 0
+            or not isinstance(row.get("command_sha256"), str)
+            or not _HEX64.fullmatch(row["command_sha256"])):
+        return "cannot prove ended", "the registered job generation is incomplete"
+    if "unknown" in states.values():
+        return "cannot prove ended", "a recorded process generation is missing or inaccessible"
     if kind == "posix_pgid":
         # Native observe gives the child a new group. A remote observer makes
         # itself the group leader before publishing the child generation.
@@ -1229,18 +1237,53 @@ def _retirement_state(row: dict, snapshot: dict[int, ProcessRow]) -> tuple[str, 
         try:
             os.killpg(int(pgid), 0)
         except ProcessLookupError:
-            pass
-        else:
-            return "cannot prove ended", "a process group with the recorded ID still exists"
-    elif kind not in {"legacy_child", "controller_operation"}:
-        return "cannot prove ended", "the ownership kind is unverified"
-    return "ended", "the registered processes ended or their PIDs have different start times"
+            return "ended", "no process is left in the registered process group"
+        return "cannot prove ended", "a process group with the recorded ID still exists"
+    if kind == "controller_operation":
+        # The operation is the controller process itself (its owner key names it).
+        return "ended", "the registered controller process ended"
+    if kind in {"windows_job", "windows_job_v2"}:
+        return "cannot prove ended", "the Job Object keeper ended, so its membership is unverifiable"
+    if kind == "legacy_child":
+        return "cannot prove ended", "the record names no process group or Job Object"
+    return "cannot prove ended", "the ownership kind is unverified"
+
+
+_INTEGER_COLUMNS = ("schema", "member_count", "root_pid", "started_at_ns", "owner_pid",
+                    "witness_pid")
+_TEXT_COLUMNS = ("token", "job_id", "project", "source_controller", "target", "phase",
+                 "command_label", "command_sha256", "root_identity", "owner_kind", "owner_key",
+                 "owner_identity", "witness_identity")
+
+
+def _unsupported_row(row: dict, expected_schema: int) -> str | None:
+    """Why a row cannot be judged at all, or None. Such a row is kept byte for byte."""
+    if row.get("schema") != expected_schema:
+        return "the record schema is not supported; the row is kept unchanged"
+    for names, kind in ((_INTEGER_COLUMNS, int), (_TEXT_COLUMNS, str)):
+        for name in names:
+            value = row.get(name)
+            if value is not None and type(value) is not kind:
+                return f"the record's {name} is malformed; the row is kept unchanged"
+    return None
+
+
+def _report_text(value: object) -> str | None:
+    return value if isinstance(value, str) else None
 
 
 def _retire_table_locked(
     conn: sqlite3.Connection, table: str, snapshot: dict[int, ProcessRow] | None, *,
-    dry_run: bool = False, row_id: str | None = None, report: list[dict] | None = None,
+    controller: str | None, dry_run: bool = False, row_id: str | None = None,
+    report: list[dict] | None = None,
 ) -> int:
+    """Retire this table's rows that provably ended; return how many were removed.
+
+    With ``controller``, only rows that controller registered are considered; others
+    are reported and kept. A row with an unsupported schema or malformed fields is
+    reported and kept byte for byte, and never blocks the rest. ``row_id`` retires one exact generation
+    an operator confirmed ended, unless a witness shows it live.
+    """
     if table not in {LEGACY_TABLE, OWNED_TABLE}:
         raise RegistryError("unsupported active-job table")
     cursor = conn.cursor()
@@ -1250,25 +1293,30 @@ def _retire_table_locked(
     ).fetchall()
     if len(rows) > MAX_ACTIVE_JOBS:
         raise RegistryError(f"{table} exceeds its hard row bound")
+    expected_schema = REGISTRY_SCHEMA if table == LEGACY_TABLE else OWNED_REGISTRY_SCHEMA
     removed = 0
     for raw in rows:
         row = dict(raw)
-        if report is not None:
-            # Bind manual confirmation to one physical table and the entire
-            # published generation, including subsequent root/witness updates.
-            generation = hashlib.sha256(json.dumps([table, row], sort_keys=True).encode()).hexdigest()
-            if row_id is not None and generation != row_id:
-                continue
-        expected_schema = REGISTRY_SCHEMA if table == LEGACY_TABLE else OWNED_REGISTRY_SCHEMA
-        if row["schema"] != expected_schema:
-            raise RegistryError(f"unsupported record schema in {table}")
-        try:
-            if snapshot is None:
-                state, detail = "cannot prove ended", "the process snapshot is unavailable"
-            else:
+        # Bind manual confirmation to one physical table and the entire published
+        # generation, including subsequent root/witness updates.
+        generation = hashlib.sha256(json.dumps(
+            [table, row], sort_keys=True, default=lambda value: {"blob": bytes(value).hex()},
+        ).encode()).hexdigest()
+        if row_id is not None and generation != row_id:
+            continue
+        unsupported = _unsupported_row(row, expected_schema)
+        if unsupported is not None:
+            state, detail = "unsupported", unsupported
+        elif controller is not None and row.get("source_controller") != controller:
+            state = "other controller"
+            detail = "registered by another controller; pass --all-controllers to include it"
+        elif snapshot is None:
+            state, detail = "cannot prove ended", "the process snapshot is unavailable"
+        else:
+            try:
                 state, detail = _retirement_state(row, snapshot)
-        except (OSError, RegistryError) as exc:
-            state, detail = "cannot prove ended", str(exc)
+            except (OSError, RegistryError, TypeError, ValueError) as exc:
+                state, detail = "cannot prove ended", str(exc)
         if state == "ended" or (row_id is not None and state == "cannot prove ended"):
             if row_id is not None:
                 detail = "operator confirmed this registry generation ended"
@@ -1279,12 +1327,18 @@ def _retire_table_locked(
                 removed += 1
                 state = "retired"
         if report is not None:
-            report.append({"row_id": generation, "job_id": row["job_id"], "project": row["project"],
-                           "status": state, "detail": detail})
+            report.append({
+                "row_id": generation, "job_id": _report_text(row.get("job_id")),
+                "project": _report_text(row.get("project")),
+                "controller": _report_text(row.get("source_controller")),
+                "status": state, "detail": detail,
+            })
     return removed
 
 
-def _retire_rows(root: Path, *, dry_run: bool, row_id: str | None) -> dict:
+def _retire_rows(
+    root: Path, *, controller: str | None, dry_run: bool, row_id: str | None,
+) -> dict:
     path = _db_path(root)
     rows = []
     errors = []
@@ -1310,20 +1364,22 @@ def _retire_rows(root: Path, *, dry_run: bool, row_id: str | None) -> dict:
                 snapshot = None
                 errors.append({"kind": "process_query_failed", "detail": str(exc)})
             for table in tables:
-                _retire_table_locked(conn, table, snapshot, dry_run=dry_run, row_id=row_id,
-                                     report=rows)
+                _retire_table_locked(conn, table, snapshot, controller=controller,
+                                     dry_run=dry_run, row_id=row_id, report=rows)
             conn.commit()
         finally:
             conn.close()
     if row_id is not None and not rows:
         errors.append({"kind": "generation_missing", "detail": "no row matches the confirmed generation"})
-    if row_id is not None and rows and rows[0]["status"] == "live":
-        errors.append({"kind": "still_live", "detail": "the confirmed row still has a live process"})
+    for row in rows if row_id is not None else ():
+        if row["status"] not in {"retired", "would retire"}:
+            errors.append({"kind": "not_retired", "detail": f"the row is {row['status']}: {row['detail']}"})
     return {"schema": QUERY_SCHEMA, "status": "partial" if errors else "ok", "jobs": [],
             "retirements": rows, "errors": errors}
 
 
-def _cleanup_stale_locked(conn: sqlite3.Connection) -> int:
+def _cleanup_stale_locked(conn: sqlite3.Connection, controller: str) -> int:
+    """Registration-time cleanup: the sweep's decision, for the registering controller."""
     try:
         snapshot = _processes()
     except Exception:
@@ -1331,7 +1387,7 @@ def _cleanup_stale_locked(conn: sqlite3.Connection) -> int:
         # never evidence that every registered job ended.
         return 0
     return sum(
-        _retire_table_locked(conn, table, snapshot)
+        _retire_table_locked(conn, table, snapshot, controller=controller)
         for table in (LEGACY_TABLE, OWNED_TABLE)
     )
 
@@ -1368,7 +1424,7 @@ def _register(
     conn = _writer(root)
     try:
         conn.execute("BEGIN IMMEDIATE")
-        _cleanup_stale_locked(conn)
+        _cleanup_stale_locked(conn, str(metadata["source_controller"]))
         legacy_count = int(conn.execute(f"SELECT COUNT(*) FROM {LEGACY_TABLE}").fetchone()[0])
         owned_count = int(conn.execute(f"SELECT COUNT(*) FROM {OWNED_TABLE}").fetchone()[0])
         if legacy_count + owned_count >= MAX_ACTIVE_JOBS:
@@ -2846,6 +2902,9 @@ def _parser() -> argparse.ArgumentParser:
     retire.add_argument("--retire-row")
     query_parser.add_argument("--confirmed-ended", action="store_true")
     query_parser.add_argument("--dry-run", action="store_true")
+    scope = query_parser.add_mutually_exclusive_group()
+    scope.add_argument("--controller")
+    scope.add_argument("--all-controllers", action="store_true")
     keeper = sub.add_parser("hold-windows-job")
     keeper.add_argument("--state-root", required=True)
     keeper.add_argument("--token", required=True)
@@ -2895,9 +2954,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.confirmed_ended != (args.retire_row is not None):
             raise ValueError("--retire-row requires --confirmed-ended")
         if args.retire_ended or args.retire_row is not None:
-            payload = _retire_rows(root, dry_run=args.dry_run, row_id=args.retire_row)
-        elif args.dry_run:
-            raise ValueError("--dry-run requires retirement")
+            if args.controller is None and not args.all_controllers:
+                raise ValueError("retirement requires --controller or --all-controllers")
+            controller = None if args.all_controllers else _bounded_text(
+                args.controller, "controller", 64
+            )
+            payload = _retire_rows(root, controller=controller, dry_run=args.dry_run,
+                                   row_id=args.retire_row)
+        elif args.dry_run or args.controller is not None or args.all_controllers:
+            raise ValueError("--dry-run and the controller scope require retirement")
         else:
             payload = _query(root, args.sample_interval)
     except Exception as exc:

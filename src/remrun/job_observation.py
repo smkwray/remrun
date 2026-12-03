@@ -22,12 +22,20 @@ _SAFE = re.compile(r"[^A-Za-z0-9._:@+-]+")
 
 @dataclass(frozen=True)
 class RegistryRetirement:
+    """A ``fleet jobs`` registry sweep, or one confirmed row, for one controller.
+
+    ``controller`` limits it to rows that controller registered; None includes every
+    controller's rows.
+    """
     dry_run: bool
+    controller: str | None
     row_id: str | None = None
 
     def arguments(self) -> list[str]:
         args = (["--retire-row", self.row_id, "--confirmed-ended"]
                 if self.row_id is not None else ["--retire-ended"])
+        args += (["--all-controllers"] if self.controller is None
+                 else ["--controller", self.controller])
         return [*args, "--dry-run"] if self.dry_run else args
 
 

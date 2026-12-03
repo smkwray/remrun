@@ -16,7 +16,7 @@ import sys
 import threading
 from pathlib import Path
 
-from ..job_observation import RegistryRetirement
+from ..job_observation import RegistryRetirement, controller_label
 from ..config import load_config
 from ..output import Reporter, emit_json_document
 from ..state import default_state_root
@@ -1489,11 +1489,14 @@ def cmd_jobs(args, reporter: Reporter) -> int:
         raise ValueError("--retire-row requires one --device and an exact row ID from --retire-ended")
     if confirmed != (row_id is not None):
         raise ValueError("--retire-row requires --confirmed-ended after verifying the row ended")
+    all_controllers = getattr(args, "all_controllers", False)
     retirement = None
     if getattr(args, "retire_ended", False) or row_id is not None:
-        retirement = RegistryRetirement(dry_run, row_id)
-    elif dry_run:
-        raise ValueError("--dry-run requires --retire-ended or --retire-row")
+        retirement = RegistryRetirement(
+            dry_run, None if all_controllers else controller_label(), row_id,
+        )
+    elif dry_run or all_controllers:
+        raise ValueError("--dry-run and --all-controllers require --retire-ended or --retire-row")
 
     quiet = getattr(args, "json", False) or getattr(args, "no_progress", False)
     stream = not retirement and not quiet and sys.stdout.isatty()
@@ -1555,7 +1558,10 @@ def cmd_jobs(args, reporter: Reporter) -> int:
         for view in views:
             print(f"{view.name}  {view.status}  {view.detail}".rstrip())
             for row in view.payload.get("retirements", []):
-                print(f"  {row['project']}  {row['job_id']}  {row['status']}  {row['detail']}")
+                # An unsupported row may carry no readable name, so it is named by its ID.
+                name = (f"row {row['row_id']}" if row["status"] == "unsupported"
+                        else f"{row['project']}  {row['job_id']}")
+                print(f"  {name}  {row['status']}  {row['detail']}")
                 if row.get("command"):
                     print(f"    {row['command']}")
     elif incremental is None:
@@ -1806,6 +1812,8 @@ def build_parser() -> argparse.ArgumentParser:
     retire.add_argument("--retire-row", metavar="ROW_ID", help="retire one exact registry generation")
     pj.add_argument("--confirmed-ended", action="store_true", help="confirm the selected row ended")
     pj.add_argument("--dry-run", action="store_true", help="preview registry retirement")
+    pj.add_argument("--all-controllers", dest="all_controllers", action="store_true",
+                    help="also retire rows registered by other controllers")
     pj.add_argument("--sample-interval", dest="sample_interval", type=float, default=0.2,
                     help="bounded CPU sampling interval per target in seconds (default 0.2)")
     pj.add_argument("--timeout", type=float, default=45.0,

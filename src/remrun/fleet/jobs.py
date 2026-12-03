@@ -20,6 +20,9 @@ from ..job_observation import RegistryRetirement, device_registry_root
 from ..transport import TransportError, make_transport
 
 _QUERY_STATUSES = {"ok", "partial", "unknown", "unsupported"}
+_RETIREMENT_STATUSES = {
+    "retired", "would retire", "live", "cannot prove ended", "other controller", "unsupported",
+}
 
 
 @dataclass
@@ -114,8 +117,10 @@ def probe_device(
         if local:
             root = device_registry_root(device)
             if retirement:
-                payload = _job_observer._retire_rows(root, dry_run=retirement.dry_run,
-                                                     row_id=retirement.row_id)
+                payload = _job_observer._retire_rows(
+                    root, controller=retirement.controller, dry_run=retirement.dry_run,
+                    row_id=retirement.row_id,
+                )
             else:
                 payload = _job_observer._query(root, sample_interval)
         else:
@@ -142,11 +147,15 @@ def probe_device(
             for row in rows:
                 if (not isinstance(row, dict) or not isinstance(row.get("row_id"), str)
                         or not re.fullmatch(r"[0-9a-f]{64}", row["row_id"])
-                        or row.get("status") not in {"retired", "would retire", "live", "cannot prove ended"}):
+                        or row.get("status") not in _RETIREMENT_STATUSES):
                     raise ValueError("observer returned an invalid retirement row")
+                # Only a row nothing shows alive may be confirmed by hand.
                 if row["status"] == "cannot prove ended":
-                    row["command"] = shlex.join(["remrun", "fleet", "jobs", "--device", device.name,
-                                                 "--retire-row", row["row_id"], "--confirmed-ended"])
+                    scope = ["--all-controllers"] if retirement.controller is None else []
+                    row["command"] = shlex.join([
+                        "remrun", "fleet", "jobs", "--device", device.name, *scope,
+                        "--retire-row", row["row_id"], "--confirmed-ended",
+                    ])
         raw_jobs = payload.get("jobs")
         if not isinstance(raw_jobs, list):
             raise ValueError("observer jobs is not a list")
