@@ -114,7 +114,7 @@ from .state import (
 )
 from .transport import (
     CommandCancelledError, CommandNotStartedError, DurablePrestartError, DurableStateError, ExecResult, TelemetryRequest,
-    TransportError, finalize_durable_result, make_transport,
+    TransportError, _guard_command_start_evidence, finalize_durable_result, make_transport,
 )
 
 KNOWN_COMMANDS = {
@@ -988,11 +988,23 @@ def cmd_admit(args: argparse.Namespace, reporter: Reporter) -> int:
     return EXIT_INTERNAL
 
 
-def _report_unresolved(reporter: Reporter, client, request_ids: list[str]) -> None:  # noqa: ANN001
-    reporter.event(
-        "admission_unresolved", request_ids=request_ids, authority=client.authority,
-        guidance="run `remrun admit list` on this controller to retry these withdrawals",
-    )
+def _report_unresolved(
+    reporter: Reporter, client, request_ids: list[str], unsaved: dict[str, str],  # noqa: ANN001
+) -> None:
+    saved = [request_id for request_id in request_ids if request_id not in unsaved]
+    if saved:
+        reporter.event(
+            "admission_unresolved", request_ids=saved, authority=client.authority,
+            guidance="run `remrun admit list` on this controller to retry these withdrawals",
+        )
+    for request_id, message in unsaved.items():
+        reporter.event(
+            "admission_unresolved", request_ids=[request_id], authority=client.authority,
+            message=f"its retry record could not be saved: {message}",
+            guidance=f"it may still hold a place or a grant; once that ledger answers, check "
+                     f"`remrun admit status {request_id}` and release a grant or cancel a "
+                     "waiting request",
+        )
 
 
 def _admission_place(document: dict) -> dict:
@@ -2114,19 +2126,30 @@ def cmd_run(args: argparse.Namespace, reporter: Reporter) -> int:
 
 
 def _command_end_proven(code: object, started: object, guard: object) -> bool:
+    """Whether a result proves the command is not running.
+
+    A guarded result proves it only by refusing before the command started, or by
+    reporting the started command's exit code and a completed process-tree cleanup.
+    """
     if guard is None:
         return type(code) is int or started is False
-    if not isinstance(guard, dict) or guard.get("cleanup_complete", True) is not True:
+    if not isinstance(guard, dict):
         return False
-    refused = guard.get("status") == "refused" and guard.get("command_started") is False
-    return refused or type(guard.get("command_exit_code")) is int
+    if _guard_command_start_evidence(guard) is False:
+        return True
+    return guard.get("cleanup_complete") is True and type(guard.get("command_exit_code")) is int
 
 
 def _checkpoint_unknown_result(result: ExecResult, summary_path: Path, reporter: Reporter) -> bool:
-    guard = result.memory_guard
-    if _command_end_proven(result.exit_code, True, guard):
+    if _command_end_proven(result.exit_code, True, result.memory_guard):
         return False
-    summary = read_json(summary_path)
+    _record_unknown_completion(read_json(summary_path), summary_path, reporter, result.memory_guard)
+    return True
+
+
+def _record_unknown_completion(
+    summary: dict, summary_path: Path, reporter: Reporter, guard: object,
+) -> None:
     summary.update(completion_state="unknown", terminal=True, ended_at=utc_now_iso(),
                    error="target result could not confirm command completion", memory_guard=guard)
     if isinstance(guard, dict):
@@ -2134,7 +2157,6 @@ def _checkpoint_unknown_result(result: ExecResult, summary_path: Path, reporter:
     write_json(summary_path, summary)
     reporter.event("completion_unknown", run_id=summary["run_id"], reason=summary["error"],
                    guidance=summary.get("guidance"))
-    return True
 
 
 def _possibly_running(
@@ -5636,20 +5658,30 @@ def cmd_resume(args: argparse.Namespace, reporter: Reporter) -> int:
                 "durable finalization checkpoint has invalid exit code"
             )
         hazard = read_unknown_completion_hazard(plan.project.project_id, run_id=fence_run)
-        if hazard is not None:
-            if (
-                hazard.get("run_id") != args.run_id
-                or hazard.get("target") != plan.target.name
-            ):
-                raise UnknownCompletionHazardError(
-                    "durable completion fence changed after finalization checkpoint"
-                )
-            if not clear_unknown_completion_hazard(
-                plan.project.project_id, args.run_id, per_run=untransferred
-            ):
-                raise UnknownCompletionHazardError(
-                    "durable completion fence could not be cleared"
-                )
+        if hazard is not None and (
+            hazard.get("run_id") != args.run_id or hazard.get("target") != plan.target.name
+        ):
+            raise UnknownCompletionHazardError(
+                "durable completion fence changed after finalization checkpoint"
+            )
+        if plan.admission is not None and not _command_end_proven(
+            summary.get("command_exit_code"), summary.get("command_started"),
+            summary.get("memory_guard"),
+        ):
+            # Older finalizers could checkpoint a guard stop whose processes may survive.
+            # Its fence stays so that `resolve-unknown` can record the end and release.
+            if hazard is not None:
+                summary["guidance"] = _unknown_completion_guidance(hazard, per_run=untransferred)
+            _record_unknown_completion(summary, summary_path, reporter,
+                                       summary.get("memory_guard"))
+            _release_after_recovery(plan, args.run_id, reporter, config)
+            return EXIT_INFRA
+        if hazard is not None and not clear_unknown_completion_hazard(
+            plan.project.project_id, args.run_id, per_run=untransferred
+        ):
+            raise UnknownCompletionHazardError(
+                "durable completion fence could not be cleared"
+            )
         summary["completion_state"] = "complete"
         summary["terminal"] = True
         write_json(summary_path, summary)

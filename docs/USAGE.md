@@ -70,6 +70,8 @@ An ordinary run holds its project's lock on the controller for the whole run, so
 
 If a run is killed or the machine sleeps, its lock stays under `locks/project/<hash>/` in the state folder. The next run removes it and reports `stale_lock_reclaimed` when the recorded process has provably exited on this machine and no unknown completion is recorded for the project. Otherwise it refuses and explains why after `not reclaimed:`. Never delete a lock by hand while the project has an unknown completion.
 
+The lock table's `.guard` file, which a process holds only while it takes or checks a lock, is likewise removed, with `stale_lock_reclaimed`, once its recorded process has provably exited. A `.guard` directory left by an older remrun names no process and is not reclaimed: remove it once no remrun process is running.
+
 The steps that write into the local project tree (an ordinary run's preflight and pullback, and a commit run's pullback) also take a local-write lock for that tree. Another process waits for it for up to 30 minutes and then fails that step with exit `3` before writing anything. `remrun sync` does not take this lock.
 
 ### When completion is unknown

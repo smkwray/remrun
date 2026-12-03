@@ -395,7 +395,10 @@ and coordinator in controller state. If cleanup cannot be confirmed, the run emi
 `admission_unresolved` with the request ids. Run `remrun admit list` on that controller
 to retry the withdrawals.
 Each confirmed withdrawal removes its saved request. An unreadable record is reported
-with its path so other requests can still be recovered.
+with its path so other requests can still be recovered. A request whose record cannot be
+saved is still withdrawn; if that withdrawal is not confirmed either, its
+`admission_unresolved` event carries the save error, and `admit list` cannot retry it:
+check it with `remrun admit status ID`.
 
 A declared run handles SIGTERM and, where available, SIGHUP when Python delivers the
 signal. On Windows, an external `os.kill(pid, SIGTERM)` uses `TerminateProcess` and

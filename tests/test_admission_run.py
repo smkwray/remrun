@@ -200,6 +200,22 @@ def test_lost_completion_keeps_the_grant_until_the_end_is_confirmed(
     assert admitted["ledger"].status(request_id)["state"] == "released"
 
 
+def test_release_recovers_a_lock_table_left_by_a_killed_process(admitted, monkeypatch):
+    # A process killed inside the release lock table must not keep the grant forever.
+    monkeypatch.setattr(cli, "make_transport", _LostMidCommand)
+    assert main(["run", "TEST", "--cpu", "4", "--", sys.executable, "-c", WRITE_RAN]) \
+        == EXIT_INFRA
+    run_id = _only_run_id(admitted["state"])
+    request_id = _run_admission(admitted, run_id)["request_id"]
+    table = cli._cancel_lock("proj1", "TEST", run_id, cli.Reporter()).project_id
+    killed = ("import os; from remrun.state import ProjectLock; "
+              f"ProjectLock({table!r}, 'TEST')._acquire_guard(); os._exit(9)")
+    env = {**os.environ, "PYTHONPATH": str(Path(admission.__file__).resolve().parents[1])}
+    assert subprocess.run([sys.executable, "-c", killed], env=env, timeout=60).returncode == 9
+    assert main(["resolve-unknown", run_id, "--confirmed-ended"]) == EXIT_OK
+    assert admitted["ledger"].status(request_id)["state"] == "released"
+
+
 def test_detached_durable_run_keeps_its_grant_until_resume_finalizes_it(
     admitted, monkeypatch,
 ):
@@ -718,17 +734,11 @@ def test_signal_during_grant_release_reconciles_the_outcome(admitted, monkeypatc
     assert admitted["ledger"].status(request_id)["state"] == "released"
 
 
-@pytest.mark.parametrize("durable", [False, True], ids=["ordinary", "durable"])
-@pytest.mark.parametrize(("command_code", "cleanup"), [(None, False), (137, False), (None, True)])
-def test_inconclusive_guard_keeps_compute_and_outputs(
-    admitted, monkeypatch, durable, command_code, cleanup,
-):
-    from test_commit_run import _lease_fences
+def _guarded(admitted, monkeypatch, durable: bool, guard: dict, prefix: str = "") -> str:
+    """Make the target's memory guard report ``guard``; return the command that does it."""
     from remrun.memory_guard import MemoryReservation
     from remrun.transport import _finalize_guarded_result
 
-    _prepare_commit(admitted)
-    _install_fake(monkeypatch)
     reservation = MemoryReservation(
         lease_id="lease", lease_token="lease-token", state_root=str(admitted["state"]),
         allowance_bytes=GIB, control_overhead_bytes=GIB, capacity_bytes=2 * GIB,
@@ -736,11 +746,10 @@ def test_inconclusive_guard_keeps_compute_and_outputs(
         safe_concurrency=1, expires_at=time.time() + 60, command_limit_bytes=GIB,
         allowance_basis="explicit_command_limit",
     )
-    guard = {**asdict(reservation), "schema": 1, "status": "terminated",
-             "reason": "command_memory_limit", "command_started": True,
-             "command_exit_code": command_code, "cleanup_complete": cleanup}
-    marker = "\n__REMRUN_GUARD_RESULT_test__ " + json.dumps(guard)
-    command = f"{WRITE_RAN}; import sys; print({marker!r}, file=sys.stderr); sys.exit(125)"
+    marker = "\n__REMRUN_GUARD_RESULT_test__ " + json.dumps(
+        {**asdict(reservation), "schema": 1, **guard})
+    helper_exit = guard["command_exit_code"] if guard["status"] == "ok" else 125
+    command = f"{prefix}import sys; print({marker!r}, file=sys.stderr); sys.exit({helper_exit})"
     if durable:
         launch = _FakeDurableTransport.launch_durable
 
@@ -763,17 +772,61 @@ def test_inconclusive_guard_keeps_compute_and_outputs(
             )
 
         monkeypatch.setattr(_FakeDurableTransport, "exec", guarded_exec)
+    return command
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["ordinary", "durable"])
+@pytest.mark.parametrize(("status", "command_code", "cleanup"), [
+    ("terminated", None, False), ("terminated", 137, False), ("terminated", None, True),
+    # A started command's exit code says nothing about processes it left behind.
+    ("ok", 0, "absent"),
+])
+def test_inconclusive_guard_keeps_compute_and_outputs(
+    admitted, monkeypatch, durable, status, command_code, cleanup,
+):
+    from test_commit_run import _lease_fences
+
+    _prepare_commit(admitted)
+    _install_fake(monkeypatch)
+    guard = {"status": status, "reason": "command_memory_limit", "command_started": True,
+             "command_exit_code": command_code}
+    if cleanup != "absent":
+        guard["cleanup_complete"] = cleanup
+    command = _guarded(admitted, monkeypatch, durable, guard, prefix=f"{WRITE_RAN}; ")
     code = main(["run", *(["--durable"] if durable else []), "TEST", "--cpu", "1",
                  "--transfer", "commit", "--output", "ran.txt", "--", sys.executable, "-c", command])
     run_id = _only_run_id(admitted["state"])
     request_id = _run_admission(admitted, run_id)["request_id"]
     assert admitted["ledger"].status(request_id)["state"] == "granted"
     summary = cli.read_json(admitted["state"] / "runs" / run_id / "summary.json")
-    assert summary["memory_guard"]["cleanup_complete"] is cleanup
+    assert summary["memory_guard"].get("cleanup_complete") is (
+        None if cleanup == "absent" else cleanup)
     assert summary["completion_state"] == "unknown"
     assert code == EXIT_INFRA and _lease_fences(admitted) == {run_id: ["ran.txt"]}
     assert not (admitted["project"] / "ran.txt").exists()
     assert main(["resolve-unknown", run_id, "--confirmed-ended"]) == EXIT_OK
+    assert admitted["ledger"].status(request_id)["state"] == "released"
+
+
+@pytest.mark.parametrize("durable", [False, True], ids=["ordinary", "durable"])
+def test_guard_refusal_before_start_releases_compute_and_fence(admitted, monkeypatch, durable):
+    from remrun._win_telemetry import _guard_payload
+
+    # The target guard refused before creating any process, so it has no cleanup to
+    # report: its own payload says cleanup_complete is null, not true.
+    refusal = _guard_payload(status="refused", reason="host_memory_reserve",
+                             detail="available memory is at the reserve", command_started=False,
+                             command_exit_code=None, max_command_bytes=GIB, min_available_bytes=GIB)
+    assert refusal["cleanup_complete"] is None
+    _install_fake(monkeypatch)
+    command = _guarded(admitted, monkeypatch, durable, refusal)
+    code = main(["run", *(["--durable"] if durable else []), "TEST", "--cpu", "1", "--",
+                 sys.executable, "-c", command])
+    run_id = _only_run_id(admitted["state"])
+    request_id = _run_admission(admitted, run_id)["request_id"]
+    summary = cli.read_json(admitted["state"] / "runs" / run_id / "summary.json")
+    assert (code, summary["completion_state"]) == (cli.EXIT_GUARD, "complete")
+    assert cli.read_unknown_completion_hazard("proj1") is None
     assert admitted["ledger"].status(request_id)["state"] == "released"
 
 
@@ -833,6 +886,48 @@ def test_second_signal_during_withdrawal_save_keeps_recovery(admitted, monkeypat
     assert main(["admit", "list"]) == EXIT_OK
     assert admitted["ledger"].status(request_id)["state"] == "released"
     assert not saved.exists()
+
+
+@pytest.mark.parametrize("withdraw_fails", [False, True], ids=["withdrawn", "unresolved"])
+def test_unsaved_withdrawal_is_still_sent_and_the_signal_kept(
+    admitted, monkeypatch, capsys, withdraw_fails,
+):
+    # Without a retry record, the ledger call is the only cleanup the request gets.
+    _install_fake(monkeypatch)
+    acquire, withdraw = AdmissionClient.acquire, AdmissionClient.withdraw
+
+    def lost(client, request):
+        acquire(client, request)
+        raise AdmissionUnavailable("reply lost")
+
+    def disk_full(client, request):
+        signal.raise_signal(signal.SIGTERM)  # arrives while records are being saved
+        raise OSError(28, "No space left on device")
+
+    def offline_or_withdraw(client, request):
+        if withdraw_fails:
+            raise AdmissionUnavailable("offline")
+        return withdraw(client, request)
+
+    monkeypatch.setattr(AdmissionClient, "acquire", lost)
+    monkeypatch.setattr(AdmissionClient, "save_withdrawal", disk_full)
+    monkeypatch.setattr(AdmissionClient, "withdraw", offline_or_withdraw)
+    previous = signal.signal(signal.SIGTERM, lambda *_: None)
+    try:
+        code = main(["run", "TEST", "--cpu", "1", "--", sys.executable, "-c", WRITE_RAN])
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert code == EXIT_CANCELLED
+    (request_id, state, end_reason), = admitted["ledger"]._db.execute(
+        "SELECT request_id, state, end_reason FROM requests").fetchall()
+    unresolved = [line for line in capsys.readouterr().err.splitlines()
+                  if "admission_unresolved" in line]
+    if withdraw_fails:
+        line, = unresolved
+        assert state == "granted" and "No space left on device" in line
+        assert f"remrun admit status {request_id}" in line and "admit list" not in line
+    else:
+        assert (state, end_reason, unresolved) == ("released", "withdrawn", [])
 
 
 def test_corrupt_withdrawal_does_not_block_intact_request(admitted, capsys):
@@ -917,3 +1012,33 @@ def test_recovery_honors_guard_evidence_in_older_terminal_summary(admitted, monk
     assert cli.clear_unknown_completion_hazard("proj1", run_id)
     main(["resume", run_id])
     assert admitted["ledger"].status(request_id)["state"] == "granted"
+
+
+def test_resumed_older_checkpoint_keeps_fence_for_inconclusive_guard(
+    admitted, monkeypatch, capsys,
+):
+    _install_fake(monkeypatch, "detached")
+    monkeypatch.setattr(cli, "DURABLE_STATUS_RETRY_SECONDS", 0.0)
+    assert main(["run", "--durable", "TEST", "--cpu", "1", "--",
+                 sys.executable, "-c", WRITE_RAN]) == EXIT_INFRA
+    run_id = _only_run_id(admitted["state"])
+    request_id = _run_admission(admitted, run_id)["request_id"]
+    path = admitted["state"] / "runs" / run_id / "summary.json"
+    summary = cli.read_json(path)
+    # An older finalizer checkpointed a guard stop whose process tree it could not
+    # confirm had ended, then stopped before clearing the fence.
+    summary.update(completion_state="finalization_complete", terminal=False,
+                   exit_code=cli.EXIT_GUARD, command_exit_code=None,
+                   memory_guard={"status": "failed_safe", "command_started": True,
+                                 "command_exit_code": None, "cleanup_complete": False})
+    cli.write_json(path, summary)
+    capsys.readouterr()
+    assert main(["resume", run_id]) == EXIT_INFRA
+    assert cli.read_unknown_completion_hazard("proj1")["run_id"] == run_id
+    assert cli.read_json(path)["completion_state"] == "unknown"
+    assert admitted["ledger"].status(request_id)["state"] == "granted"
+    err = capsys.readouterr().err
+    assert "completion_unknown" in err and f"resolve-unknown {run_id} --confirmed-ended" in err
+    # The fence it kept is what lets the operator's confirmation give the grant back.
+    assert main(["resolve-unknown", run_id, "--confirmed-ended"]) == EXIT_OK
+    assert admitted["ledger"].status(request_id)["state"] == "released"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import subprocess
@@ -65,6 +66,69 @@ def test_abandoned_guard_error_names_manual_recovery_path(
         lock.acquire()
 
     assert str(lock.guard) in str(exc.value)
+
+
+def _killed_inside_guard(lock: ProjectLock) -> None:
+    """Another process takes ``lock``'s table guard and is killed before releasing it."""
+    code = ("import os, sys; from pathlib import Path; from remrun.state import ProjectLock; "
+            "ProjectLock(sys.argv[1], 'MACBOX', Path(sys.argv[2]))._acquire_guard(); os._exit(9)")
+    src = Path(state_module.__file__).resolve().parents[1]
+    result = subprocess.run([sys.executable, "-c", code, lock.project_id, str(lock.state_root)],
+                            env={**os.environ, "PYTHONPATH": str(src)}, timeout=60)
+    assert result.returncode == 9 and lock.guard.exists()
+
+
+def _fast_clock(monkeypatch) -> None:
+    clock = itertools.count()
+    monkeypatch.setattr(state_module.time, "time", lambda: float(next(clock)))
+    monkeypatch.setattr(state_module.time, "sleep", lambda _seconds: None)
+
+
+def test_guard_left_by_a_killed_holder_is_reclaimed(tmp_path: Path):
+    events: list[tuple[str, object]] = []
+    lock = ProjectLock("proj", "MACBOX", state_root=tmp_path,
+                       report=lambda name, **fields: events.append((name, fields["path"])))
+    _killed_inside_guard(lock)
+    lock.acquire().release()
+    assert events == [("stale_lock_reclaimed", str(lock.guard))]
+    assert sorted(path.name for path in lock.root.iterdir()) == []
+
+
+@pytest.mark.parametrize("liveness", [True, None], ids=["running", "unprovable"])
+def test_guard_of_a_holder_not_proven_dead_is_kept(tmp_path: Path, monkeypatch, liveness):
+    owner = ProjectLock("proj", "MACBOX", state_root=tmp_path)
+    with owner.guarded():
+        held = owner.guard.read_bytes()
+        _liveness(monkeypatch, {os.getpid(): liveness})
+        _fast_clock(monkeypatch)
+        with pytest.raises(LockError) as exc:
+            ProjectLock("proj", "WINBOX", state_root=tmp_path).acquire()
+        assert owner.guard.read_bytes() == held
+        assert str(owner.guard) in str(exc.value)
+
+
+def test_stale_view_of_a_dead_guard_never_removes_its_successor(tmp_path: Path, monkeypatch):
+    late = ProjectLock("proj", "MACBOX", state_root=tmp_path)
+    _killed_inside_guard(late)
+    successor = ProjectLock("proj", "WINBOX", state_root=tmp_path)
+    real_liveness = state_module.pid_liveness
+    taken: list[bool] = []
+
+    def successor_reclaims_first(pid):  # noqa: ANN001
+        # While `late` looks at the dead holder, another contender reclaims the guard
+        # and takes it. `late` must then leave that live successor's guard alone.
+        if pid != os.getpid() and not taken:
+            taken.append(True)
+            successor._acquire_guard()
+        return real_liveness(pid)
+
+    monkeypatch.setattr(state_module, "pid_liveness", successor_reclaims_first)
+    _fast_clock(monkeypatch)
+    with pytest.raises(LockError):
+        late.acquire()
+    assert json.loads(successor.guard.read_text(encoding="utf-8"))["pid"] == os.getpid()
+    successor._release_guard()
+    assert not successor.guard.exists()
 
 
 def _held_by(tmp_path: Path, *, pid: int, run_id: str | None = "run-old",

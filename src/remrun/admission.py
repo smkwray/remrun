@@ -777,7 +777,7 @@ def admit_first(
     *,
     wait_seconds: float,
     report: Callable[[dict[str, Any]], None],
-    unresolved: Callable[[list[str]], None],
+    unresolved: Callable[[list[str], dict[str, str]], None],
     keep_waiting: bool = False,
     on_grant: Callable[[AdmissionRequest], None] | None = None,
     clock: Callable[[], float] = time.monotonic,
@@ -791,7 +791,7 @@ def admit_first(
     still withdrawn by its exact identity, and a late acquire then lands cancelled. A
     request id that names someone else's request is never withdrawn. Every other request
     made here is withdrawn, as is every one on an error or interrupt; ``unresolved`` is
-    given the ids whose withdrawal could not be confirmed.
+    given the ids whose withdrawal could not be confirmed (see ``_withdraw_all``).
 
     Returns the kept request's last document: granted, or ended. At the deadline it is
     returned still waiting when ``keep_waiting``; otherwise it is withdrawn and
@@ -849,31 +849,50 @@ def admit_first(
 def _withdraw_all(
     client: AdmissionClient,
     requests: list[AdmissionRequest],
-    unresolved: Callable[[list[str]], None],
+    unresolved: Callable[[list[str], dict[str, str]], None],
     *,
     quiet: bool = False,
 ) -> None:
-    """Withdraw each request; report the ones that could not be, then raise unless quiet."""
+    """Withdraw each request; report the ones that could not be, then raise unless quiet.
+
+    ``unresolved`` also gets, for each of those whose retry record could not be saved,
+    why: nothing will retry it.
+    """
     if not requests:
         return
     pending = dict.fromkeys(item.request_id for item in requests)
-    error: Exception | None = None
+    records: dict[str, Path] = {}
+    unsaved: dict[str, str] = {}
+    errors: list[Exception] = []
+
+    def withdraw(request: AdmissionRequest) -> None:
+        try:
+            client.withdraw(request)
+            if request.request_id in records:
+                records[request.request_id].unlink(missing_ok=True)
+            del pending[request.request_id]
+        except Exception as exc:  # noqa: BLE001 - attempt every request
+            errors.append(exc)
+
     try:
         # Publish the entire batch before the first interruptible ledger call.
         with _defer_withdrawal_interrupts():
-            records = {item.request_id: client.save_withdrawal(item) for item in requests}
+            for request in requests:
+                try:
+                    records[request.request_id] = client.save_withdrawal(request)
+                except Exception as exc:  # noqa: BLE001 - its withdrawal is still sent
+                    unsaved[request.request_id] = str(exc)
+            for request in requests:
+                if request.request_id in unsaved:
+                    withdraw(request)  # its only cleanup, so no interrupt cuts it short
         for request in requests:
-            try:
-                client.withdraw(request)
-                records[request.request_id].unlink(missing_ok=True)
-                del pending[request.request_id]
-            except Exception as exc:  # noqa: BLE001 - attempt every request
-                error = error or exc
+            if request.request_id in records:
+                withdraw(request)
     finally:
         if pending:
-            unresolved(list(pending))
-    if error is not None and not quiet:
-        raise error
+            unresolved(list(pending), {item: unsaved[item] for item in pending if item in unsaved})
+    if errors and not quiet:
+        raise errors[0]
 
 
 class DeclaredRunInterrupt:
@@ -890,27 +909,29 @@ class DeclaredRunInterrupt:
 
 @contextmanager
 def _defer_withdrawal_interrupts() -> Iterator[None]:
-    """Let Python finish publishing all retry records before delivering an interrupt."""
+    """Hold interrupts until the block ends, then deliver one however the block ended."""
     interrupted = False
 
     def defer(_signum, _frame):
         nonlocal interrupted
         interrupted = True
 
-    with ExitStack() as restore:
-        if threading.current_thread() is threading.main_thread():
-            for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)):
-                if sig is None:
-                    continue
-                previous = signal.getsignal(sig)
-                if isinstance(previous, DeclaredRunInterrupt) or (
-                    sig == signal.SIGINT and previous is signal.default_int_handler
-                ):
-                    restore.callback(signal.signal, sig, previous)
-                    signal.signal(sig, defer)
-        yield
-    if interrupted:
-        raise KeyboardInterrupt
+    try:
+        with ExitStack() as restore:
+            if threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+                    if sig is None:
+                        continue
+                    previous = signal.getsignal(sig)
+                    if isinstance(previous, DeclaredRunInterrupt) or (
+                        sig == signal.SIGINT and previous is signal.default_int_handler
+                    ):
+                        restore.callback(signal.signal, sig, previous)
+                        signal.signal(sig, defer)
+            yield
+    finally:
+        if interrupted:
+            raise KeyboardInterrupt
 
 
 def _sleep(seconds: float) -> None:

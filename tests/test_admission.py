@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import signal
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -395,8 +396,8 @@ class LedgerClient:
         return self.ledger.withdraw(item)
 
 
-def _no_unresolved(request_ids: list[str]) -> None:
-    raise AssertionError(f"cleanup could not be confirmed for {request_ids}")
+def _no_unresolved(request_ids: list[str], unsaved: dict[str, str]) -> None:
+    raise AssertionError(f"cleanup could not be confirmed for {request_ids} ({unsaved})")
 
 
 class LostReply(LedgerClient):
@@ -435,15 +436,31 @@ def test_lost_acquire_reply_with_persistent_cleanup_failure_names_the_request(
     ledger, clock,
 ) -> None:
     # When cleanup cannot be confirmed, the caller must learn which request may be left.
-    reported: list[list[str]] = []
+    reported: list[tuple[list[str], dict[str, str]]] = []
     client = LostReply(ledger, clock, withdraw_fails=True)
     with pytest.raises(AdmissionUnavailable):
         admit_first(client,
-                    [request("job", "alpha", cpu=4)], wait_seconds=0,
-                    report=lambda _doc: None, unresolved=reported.append, clock=clock)
-    assert reported == [["job"]]
+                    [request("job", "alpha", cpu=4)], wait_seconds=0, report=lambda _doc: None,
+                    unresolved=lambda *args: reported.append(args), clock=clock)
+    assert reported == [(["job"], {})]
     assert list((default_state_root() / "admission" / "withdrawals").glob("*.json"))
     assert ledger.status("job")["state"] == "granted"  # left, but named
+
+
+def test_signal_held_during_withdrawal_save_survives_an_escaping_error() -> None:
+    # A declared run's interrupt that arrives while retry records are saved must still
+    # stop the run, even when the save section itself ends in an error.
+    handler = admission.DeclaredRunInterrupt()
+    previous = signal.signal(signal.SIGTERM, handler)
+    try:
+        with pytest.raises(KeyboardInterrupt) as raised:
+            with admission._defer_withdrawal_interrupts():
+                signal.raise_signal(signal.SIGTERM)
+                raise OSError("No space left on device")
+        assert isinstance(raised.value.__context__, OSError)
+        assert signal.getsignal(signal.SIGTERM) is handler
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 def test_lost_acquire_reply_delayed_commit_lands_cancelled(ledger, clock) -> None:
