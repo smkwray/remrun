@@ -1089,7 +1089,10 @@ def postrun_pullback(
     # Case-fold collision guard for the local pull target (APFS/NTFS): an incoming output whose name
     # folds onto an existing/other local path would collapse into one file — flag it, don't collapse.
     collide: set[str] = set()
-    if case_insensitive(current_os_key()):
+    # A controller that tells case apart holds both spellings as two files; one that
+    # ignores it cannot, so a deletion whose name survives in another spelling is held.
+    fold_names = case_insensitive(current_os_key())
+    if fold_names:
         groups = casefold_collisions(list(cur_local) + list(changed))
         collide = {p for ps in groups.values() for p in ps if p in set(changed)}
 
@@ -1217,7 +1220,7 @@ def postrun_pullback(
         for rel in deleted:
             local_path = local_root / rel
             pre_local_entry = pre_local_manifest.get(rel)
-            if remote_spellings.get(path_identity(rel), set()) - {rel}:
+            if fold_names and remote_spellings.get(path_identity(rel), set()) - {rel}:
                 result.conflicts.append(rel)  # renamed in case or form only: keep it
                 continue
             if launch_equal_deletes and pre_local_entry is not None:

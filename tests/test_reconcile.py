@@ -2411,3 +2411,37 @@ def test_hashed_pull_rechecks_after_checkout_authorization(tmp_path):
     outcomes = transport.pull_files(remote, local, [target.name], destinations={target.name: destination})
     assert outcomes == {target.name: "conflict"} and target.read_bytes() == b"edited"
     assert destination.conflict_copy.read_bytes() == b"remote"
+
+
+def _pull_after(t, local, remote_root, tmp_path, pre_local, pre_remote, **kwargs):  # noqa: ANN001, ANN003
+    return postrun_pullback(
+        transport=t, local_root=local, remote_root=remote_root, hash_below_bytes=1_000_000,
+        pre_remote_manifest=pre_remote, pre_local_manifest=pre_local,
+        backup_root=tmp_path / "state" / "backup",
+        conflict_remote_root=tmp_path / "state" / "remote", **kwargs,
+    )
+
+
+def test_distinct_names_on_a_case_sensitive_controller_are_deleted_as_listed(
+    tmp_path: Path, monkeypatch
+):
+    """Where the controller tells `a.txt` from `A.txt`, they are two files: a command
+    that deletes only `a.txt` has its deletion mirrored, never held for `A.txt`."""
+    from test_commit_run import _case_sensitive_target_lookups
+
+    local, remote_root, t, _backup = setup(tmp_path)
+    (local / "a.txt").write_text("lower", encoding="utf-8")
+    remote = Path(remote_root)
+    remote.mkdir(parents=True)
+    (remote / "A.txt").write_text("upper", encoding="utf-8")
+    after = build_manifest(remote, [], hash_below_bytes=1_000_000)
+    pre_local = build_manifest(local, [], hash_below_bytes=1_000_000)
+    # The target listed both at launch; this filesystem can hold only one of them.
+    pre_remote = {**after, "a.txt": pre_local["a.txt"]}
+    monkeypatch.setattr(reconcile_module, "case_insensitive", lambda key: False)
+    _case_sensitive_target_lookups(monkeypatch)
+
+    post = _pull_after(t, local, remote_root, tmp_path, pre_local, pre_remote,
+                       excludes=[], post_remote_manifest=after)
+    assert (post.conflicts, post.deleted_local) == ([], ["a.txt"])
+    assert not (local / "a.txt").exists()
