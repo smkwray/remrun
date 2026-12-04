@@ -1770,6 +1770,43 @@ def test_a_grant_is_never_released_while_its_runs_fence_still_stands(
     assert read_unknown_completion_hazard("proj1", run_id=stopped) is None
 
 
+@pytest.mark.parametrize("sweep", ["admit", "clean"])
+def test_a_malformed_fence_holds_only_its_own_projects_grant_releases(
+    env, monkeypatch, capsys, sweep
+):
+    """A fence that does not parse stops every check of its project, but never the grant
+    releases other projects' abandoned runs still owe: both sweeps pay those, keep the
+    bad bytes and report them, and hold the releases of the bad fence's own project."""
+    released: list[str] = []
+    elsewhere = "20260101T000000Z-LOCAL_SIM-proj2-cccccc"
+    _fake_coordinator(monkeypatch, released, {"now": False}, {f"req-{elsewhere}": {
+        "state": "granted", "device": "LOCAL_SIM", "root_project": "proj2"}})
+    owed = "20260101T000000Z-LOCAL_SIM-proj1-aaaaaa"
+    _granted_run(env, owed, days=30, abandoned=True)
+    summary = env["state"] / "runs" / elsewhere / "summary.json"
+    summary.parent.mkdir(parents=True)
+    summary.write_text(json.dumps({
+        "run_id": elsewhere, "project_id": "proj2", "completion_state": "abandoned",
+        "plan": {"project": {"project_id": "proj2"}, "target": {"name": "LOCAL_SIM"},
+                 "admission": {"request_id": f"req-{elsewhere}", "coordinator": "COORD"}},
+        "unknown_resolution": {"action": "abandoned", "resolved_at": _days_ago(1),
+                               "end": "controller gone", "pending": ["release_grant"],
+                               "project_id": "proj2", "target": "LOCAL_SIM", "mode": "safe"},
+    }), encoding="utf-8")
+    bad = unknown_completion_hazard_path("proj2")
+    bad.parent.mkdir(parents=True)
+    bad.write_text("{torn", encoding="utf-8")
+
+    code = main(["admit", "list"] if sweep == "admit" else ["clean"])
+
+    assert released == [f"req-{owed}"]
+    assert bad.read_text(encoding="utf-8") == "{torn"
+    err = capsys.readouterr().err
+    assert str(bad) in err
+    # `clean` still refuses to prune while a fence it cannot read pins the journal.
+    assert code == (EXIT_OK if sweep == "admit" else EXIT_INTERNAL)
+
+
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
     fence = unknown_completion_hazard_path("proj1")
     write_unknown_completion_hazard("proj1", "LOCAL_SIM", OLD_RUN, created_at="yesterday")

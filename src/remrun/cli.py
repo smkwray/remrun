@@ -2882,7 +2882,14 @@ def _settle_before_admission(reporter: Reporter, config, *, limit: int = 8) -> N
     try:
         days = load_retention(config).abandon_unresolved_days
         due: dict[str, tuple[dict[str, Any], bool]] = {}
-        for fence, per_run in unknown_completion_fences():
+        try:
+            fences_found = unknown_completion_fences()
+        except UnknownCompletionHazardError as exc:
+            # Its bytes stay, and every check of its project stays closed; owed releases
+            # of other runs (``_fence_names``) are still retried below.
+            reporter.event("stale_run_unsettled", reason=f"settling before admission: {exc}")
+            fences_found = []
+        for fence, per_run in fences_found:
             run_id = str(fence["run_id"])
             age = fence_age(fence, now)
             if age is None or age < _settles_after(run_id, days)[1]:
@@ -2920,16 +2927,24 @@ def _settle_expired(
     now: datetime | None = None,
 ) -> list[dict[str, object]]:
     """``_settle_fence`` for every fence on this controller, then ``_settle_pending``
-    for every abandoned run that still owes a release. Bad fence bytes raise."""
+    for every abandoned run that still owes a release. Bad fence bytes raise, once the
+    owed releases are retried: those of other projects never wait on them, and those of
+    the bad fence's own project stay held (``_fence_names``)."""
     config = config or load_config()
     settled = []
-    for fence, per_run in unknown_completion_fences():
+    try:
+        fences, bad = unknown_completion_fences(), None
+    except UnknownCompletionHazardError as exc:
+        fences, bad = [], exc
+    for fence, per_run in fences:
         found = _settle_fence(fence, per_run=per_run, reporter=reporter, config=config,
                               probe=probe, dry_run=dry_run, now=now)
         if found is not None:
             settled.append(found)
     for run_id in _owed_releases():
         _settle_pending(run_id, reporter, config, network=probe, dry_run=dry_run)
+    if bad is not None:
+        raise bad
     return settled
 
 
