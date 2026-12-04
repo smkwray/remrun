@@ -1269,11 +1269,10 @@ def abandonment(summary: object) -> dict[str, Any] | None:
 
 
 def abandonment_owes(resolution: dict[str, Any]) -> list[str] | None:
-    """What an abandonment record still owes, its ``pending``; None when that is not a
-    list of names, so nothing may act on the record or remove it."""
+    """What an abandonment record still owes, its ``pending``; None when that is not an
+    explicit list of names (missing and null included), so nothing may act on the
+    record or remove it."""
     pending = resolution.get("pending")
-    if pending is None:
-        return []
     if not isinstance(pending, list) or not all(isinstance(item, str) for item in pending):
         return None
     return list(pending)

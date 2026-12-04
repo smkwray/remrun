@@ -2049,13 +2049,21 @@ def test_a_fence_named_in_other_case_still_pins_its_run(env, capsys):
     assert shouted.exists()
 
 
-def test_prune_never_deletes_a_malformed_abandonment_record(env, monkeypatch, capsys):
-    """A record whose `pending` is not a list of names is reported for repair; pruning
-    applies the same rule and keeps it, even under `clean --keep 0`."""
+@pytest.mark.parametrize("pending", [False, None, "missing"])
+def test_prune_never_deletes_a_malformed_abandonment_record(
+    env, monkeypatch, capsys, pending
+):
+    """A record must say what it still owes as an explicit list of names. One whose
+    `pending` is anything else, missing or null included, may still owe a grant
+    release: it is reported for repair, and pruning keeps it, even under
+    `clean --keep 0`."""
     _fake_coordinator(monkeypatch, [], {"now": False})
     broken = _granted_run(env, OLD_RUN, days=30, abandoned=True)
     record = json.loads(broken.read_text(encoding="utf-8"))
-    record["unknown_resolution"]["pending"] = False
+    if pending == "missing":
+        del record["unknown_resolution"]["pending"]
+    else:
+        record["unknown_resolution"]["pending"] = pending
     broken.write_text(json.dumps(record), encoding="utf-8")
     broken_bytes = broken.read_bytes()
 

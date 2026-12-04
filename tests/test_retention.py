@@ -238,7 +238,7 @@ def test_an_abandoned_run_is_aged_from_its_abandonment(tmp_path: Path):
     runs = tmp_path / "runs"
     d = make_run(runs, 400)
     summary = {"run_id": d.name, "completion_state": "abandoned", "unknown_resolution": {
-        "action": "abandoned", "reason": "test",
+        "action": "abandoned", "reason": "test", "pending": [],
         "resolved_at": (NOW - timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }}
     (d / "summary.json").write_text(json.dumps(summary))
