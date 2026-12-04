@@ -660,8 +660,9 @@ def _listed(folder: Path, suffix: str = "") -> list[Path]:
 def _same_file(listed: Path, canonical: Path) -> bool:
     """Whether a fence found by listing is the very file a direct read of its run looks
     up. A name that only folds to the canonical one (``_fs_name``) may still be another
-    file, on a volume that tells case apart where the platform's usual one does not."""
-    if listed == canonical:
+    file, on a volume that tells case apart where the platform's usual one does not.
+    Exact strings are compared first: Windows path equality already ignores case."""
+    if str(listed) == str(canonical):
         return True
     try:
         return os.path.samefile(listed, canonical)

@@ -2176,6 +2176,18 @@ def test_a_listed_fence_that_is_not_the_file_its_run_reads_is_reported(
     assert misnamed.exists()
 
 
+def test_a_fence_name_differing_only_in_case_is_not_the_same_file_by_name_alone():
+    """Windows path equality ignores case, so on a case-sensitive Windows volume it would
+    take `X.JSON` for the run's `X.json` without asking the filesystem. Only the exact
+    name, or the filesystem's own word, makes them one file."""
+    from pathlib import PureWindowsPath
+
+    listed = PureWindowsPath(r"C:\state\hazards\project\p\runs\X.JSON")
+    canonical = PureWindowsPath(r"C:\state\hazards\project\p\runs\X.json")
+    assert listed == canonical  # what Windows path equality says
+    assert state_module._same_file(listed, canonical) is False  # neither exists here
+
+
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
     """A fence whose created_at does not parse never expires. It is reported as an error
     of its project, which stays fenced: its other expired fences are not settled either,
