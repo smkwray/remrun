@@ -1880,6 +1880,29 @@ def test_a_malformed_fence_holds_only_its_own_projects_grant_releases(
     assert code == (EXIT_OK if sweep == "admit" else EXIT_INTERNAL)
 
 
+def test_a_project_wide_fence_claiming_outputs_never_bypasses_the_project_lock(
+    env, capsys
+):
+    """Only a commit run's own fence leases outputs. A project-wide fence that claims
+    some is malformed: settling must not take it for a commit run, take that run's lock
+    instead of the live project lock, and abandon a run still in progress."""
+    write_unknown_completion_hazard("proj1", "LOCAL_SIM", OLD_RUN, created_at=_days_ago(30))
+    fence = unknown_completion_hazard_path("proj1")
+    record = json.loads(fence.read_text(encoding="utf-8"))
+    fence.write_text(json.dumps({**record, "outputs": ["out/"]}), encoding="utf-8")
+    fence_bytes = fence.read_bytes()
+    live = ProjectLock("proj1", "LOCAL_SIM", run_id=OLD_RUN).acquire()
+    try:
+        code = main(["clean"])
+    finally:
+        live.release()
+
+    err = capsys.readouterr().err
+    assert "stale_run_abandoned" not in err and "cannot lease outputs" in err
+    assert fence.read_bytes() == fence_bytes
+    assert code == EXIT_INTERNAL  # reported, and pruning refused while it stands
+
+
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
     fence = unknown_completion_hazard_path("proj1")
     write_unknown_completion_hazard("proj1", "LOCAL_SIM", OLD_RUN, created_at="yesterday")

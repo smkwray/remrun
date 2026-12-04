@@ -2676,7 +2676,8 @@ def _settle_fence(
     if age < settles_after:
         return None
     found["age_days"] = round(age / timedelta(days=1), 1)
-    mode = "commit" if "outputs" in fence else "none" if per_run else "safe"
+    # Where the fence lies decides whose lock owns the run, before anything it says.
+    mode = ("commit" if "outputs" in fence else "none") if per_run else "safe"
 
     def kept(reason: str) -> None:
         if probe:
@@ -7073,7 +7074,7 @@ def cmd_resolve_unknown(args: argparse.Namespace, reporter: Reporter) -> int:
         if _abandoned_run(args.run_id) is not None:  # settled just now
             return _report_abandoned(args.run_id, reporter, end_confirmed=True)
         raise
-    mode = "commit" if "outputs" in hazard else "none" if per_run else "safe"
+    mode = ("commit" if "outputs" in hazard else "none") if per_run else "safe"
     lock = _owning_lock(project_id, mode, args.run_id, str(hazard["target"]), reporter,
                         settling=hazard).acquire()
     try:

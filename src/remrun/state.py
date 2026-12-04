@@ -329,6 +329,7 @@ def _validate_unknown_completion_hazard(
     *,
     project_id: str,
     path: Path,
+    per_run: bool,
     run_id: str | None = None,
 ) -> dict[str, Any]:
     if not isinstance(data, dict):
@@ -368,6 +369,13 @@ def _validate_unknown_completion_hazard(
             f"unknown-completion hazard is malformed at {path}: "
             "controller must be a non-empty string"
         )
+    if "outputs" in data and not per_run:
+        # Only a commit run's own fence leases outputs; one on the project-wide fence
+        # would make settling take the wrong run's lock.
+        raise UnknownCompletionHazardError(
+            f"unknown-completion hazard is malformed at {path}: "
+            "a project-wide fence cannot lease outputs"
+        )
     outputs = data.get("outputs", [])
     if not isinstance(outputs, list) or not all(
         isinstance(item, str) and item for item in outputs
@@ -401,7 +409,7 @@ def read_unknown_completion_hazard(
             f"unknown-completion hazard is unreadable at {path}: {type(exc).__name__}"
         ) from exc
     return _validate_unknown_completion_hazard(
-        data, project_id=project_id, path=path, run_id=run_id
+        data, project_id=project_id, path=path, per_run=run_id is not None, run_id=run_id
     )
 
 
@@ -517,7 +525,8 @@ def per_run_completion_fences(
             raise UnknownCompletionHazardError(
                 f"unknown-completion hazard is unreadable at {path}: {type(exc).__name__}"
             ) from exc
-        record = _validate_unknown_completion_hazard(data, project_id=project_id, path=path)
+        record = _validate_unknown_completion_hazard(
+            data, project_id=project_id, path=path, per_run=True)
         if unknown_completion_hazard_path(
             project_id, state_root, run_id=record["run_id"]
         ) != path:
@@ -573,7 +582,7 @@ def _listed_fence(path: Path, per_run: bool, state_root: Path) -> dict[str, Any]
             f"unknown-completion hazard is malformed at {path}: missing project_id"
         )
     record = _validate_unknown_completion_hazard(
-        data, project_id=data["project_id"], path=path
+        data, project_id=data["project_id"], path=path, per_run=per_run
     )
     expected = unknown_completion_hazard_path(
         record["project_id"], state_root, run_id=record["run_id"] if per_run else None
