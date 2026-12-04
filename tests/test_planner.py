@@ -225,6 +225,17 @@ def test_commit_paths_are_normalized_prefixes_and_overlap_by_prefix(
     assert paths_overlap("caf\u00e9/", "cafe\u0301/a") and not paths_overlap("OUT/", "output/")
 
 
+def test_a_slash_less_output_lease_covers_the_folder_it_may_become() -> None:
+    """A slash-less `out` returns the file `out` or everything under the folder `out/`,
+    so a lease on it, including one an older run stored before that, must keep another
+    run off `out/sub`: both runs would otherwise return the same files."""
+    from remrun.planner import paths_overlap
+
+    assert paths_overlap("out", "out/sub") and paths_overlap("out/inner/x", "out")
+    assert paths_overlap("OUT", "out/inner/") and paths_overlap("a/b", "a/b/c/d.csv")
+    assert not paths_overlap("out", "outer/x") and not paths_overlap("out/a", "out/ab/c")
+
+
 
 
 def _plan_commit_output(monkeypatch, tmp_path: Path, output: str):
@@ -250,6 +261,8 @@ def _plan_commit_output(monkeypatch, tmp_path: Path, output: str):
     "a/node_modules/b/", "a/node_modules/", "a/node_modules/b.txt",
     # Refused before too: the file itself, or only what is inside the directory.
     "results.tmp", "a/dist/", "a/dist/app.js", ".git/", ".git/config",
+    # A slash-less output may be a folder, so what is inside it counts too.
+    "a/dist",
 ])
 def test_an_output_at_or_under_a_global_exclude_is_refused(
     monkeypatch, tmp_path: Path, output: str

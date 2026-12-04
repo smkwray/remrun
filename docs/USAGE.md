@@ -57,7 +57,7 @@ The target can be a device name, `--auto`, the word `auto`, or nothing (which me
 | `--workload NAME` | Select a declared resource workload ([PROJECT_CONFIG.md](PROJECT_CONFIG.md)) |
 | `--transfer safe\|none\|commit` | Choose how files move; see [Transfer modes](#transfer-modes) |
 | `--verify PATH` | With `--transfer none`, check that the target's copy of this file matches yours |
-| `--output PATH`, `--input PATH` | With `--transfer commit`, the paths to return and the working-tree files to copy over the commit |
+| `--output PATH`, `--input PATH` | With `--transfer commit`, the paths to return (a file or folder; a trailing `/` accepts only a folder) and the working-tree files to copy over the commit |
 | `--durable` | Hand the command to a supervisor on the target; see [Durable runs](#durable-runs) |
 | `--memory-limit-mib N` | Hard memory limit for the command's process tree on a guarded target |
 | `--bypass-memory-guard` | Skip memory admission and the guard; needs a named target and cannot be combined with `--memory-limit-mib` |

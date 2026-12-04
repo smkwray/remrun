@@ -42,7 +42,7 @@ def _project_path(raw: object, flag: str, *, directory_ok: bool = False) -> str:
     """One path flag value as a root-anchored, normalized, project-relative POSIX path.
 
     No globs, so two paths overlap exactly when one is a prefix of the other. With
-    ``directory_ok``, a trailing ``/`` names a directory and everything under it.
+    ``directory_ok``, a trailing ``/`` keeps only the folder (see ``output_scope``).
     """
     text = str(raw).strip().replace("\\", "/")
     is_dir = directory_ok and text.endswith("/") and len(text) > 1
@@ -54,7 +54,7 @@ def _project_path(raw: object, flag: str, *, directory_ok: bool = False) -> str:
         or any(part in {"", ".", ".."} for part in parts)
         or any(char in body for char in ":*?[]\x00")
     ):
-        kind = "a file path, or a directory written dir/," if directory_ok else "a file path"
+        kind = "a file or folder path" if directory_ok else "a file path"
         raise ValueError(
             f"{flag} takes {kind} relative to the project root, without globs: {raw!r}"
         )
@@ -68,15 +68,12 @@ def _verify_path(raw: object) -> str:
 
 def paths_overlap(first: str, second: str) -> bool:
     """Whether two normalized ``--output`` paths may name a common file: a prefix test on
-    their ``path_identity``. The controller's filesystem may ignore case and Unicode
-    normalization, so ``out/`` and ``OUT/`` overlap; on a case-sensitive one this
-    over-matches, which only refuses a lease (fail closed)."""
-    first, second = path_identity(first), path_identity(second)
-    if first.rstrip("/") == second.rstrip("/"):
-        return True
-    return (first.endswith("/") and second.startswith(first)) or (
-        second.endswith("/") and first.startswith(second)
-    )
+    their ``path_identity``. Either may be a folder (a slash-less ``out`` covers the
+    folder ``out/`` too), so ``out`` overlaps ``out/sub``. The controller's filesystem
+    may ignore case and Unicode normalization, so ``out/`` and ``OUT/`` overlap; on a
+    case-sensitive one this over-matches, which only refuses a lease (fail closed)."""
+    first, second = path_identity(first).rstrip("/"), path_identity(second).rstrip("/")
+    return first == second or second.startswith(first + "/") or first.startswith(second + "/")
 
 
 def make_run_plan(
@@ -119,16 +116,16 @@ def make_run_plan(
         # a global exclude names VCS, environment, cache, sync or remrun-private paths
         # (`.git/`, `node_modules/`, `results.tmp/`, `.remrun-*`); returning those is
         # never intended. A pattern may match the output itself, one of its directories
-        # (`*.tmp` matches `results.tmp`, not `results.tmp/x`), or, for a directory
-        # output, only what is inside it (`**/dist/**`); each one refuses it.
+        # (`*.tmp` matches `results.tmp`, not `results.tmp/x`), or, since any output may
+        # be a folder, only what is inside it (`**/dist/**`); each one refuses it.
         for path in output_paths:
             parts = path.rstrip("/").split("/")
             probes = ["/".join(parts[:depth]) for depth in range(1, len(parts) + 1)]
-            if path.endswith("/"):
-                probes.append(path + "x")
+            inside = path.rstrip("/") + "/x"
+            probes.append(inside)
             matched = next((probe for probe in probes if should_exclude(probe, tree_excludes)), None)
             if matched is not None:
-                where = "what is under it" if matched == path + "x" else matched
+                where = "what is under it" if matched == inside else matched
                 raise ValueError(
                     f"--output {path} is under a [transfer] global_exclude pattern "
                     f"(one matches {where}); remrun never returns such paths"

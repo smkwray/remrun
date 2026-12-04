@@ -209,8 +209,8 @@ class RunPlan:
     # Project-relative files whose target copy must hash-equal the local one before an
     # untransferred (``transfer_mode == "none"``) run dispatches.
     verify: tuple[str, ...] = ()
-    # ``transfer_mode == "commit"``: the declared outputs (files, or ``dir/`` prefixes)
-    # that return to the project, and the working-tree files copied over the commit.
+    # ``transfer_mode == "commit"``: the declared outputs (``output_scope`` gives the
+    # paths they cover) and the working-tree files copied over the commit.
     outputs: tuple[str, ...] = ()
     inputs: tuple[str, ...] = ()
     # The global excludes alone; a commit run's private tree is manifested with these so

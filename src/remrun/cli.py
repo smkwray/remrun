@@ -352,8 +352,9 @@ def _add_transfer_arguments(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--output", action="append", default=[], metavar="PATH",
-        help="with --transfer commit, a project-relative file, or directory written dir/, "
-             "that the command produces and remrun pulls back (repeatable, required)",
+        help="with --transfer commit, a project-relative file or folder that the command "
+             "produces and remrun pulls back; a trailing / accepts only a folder "
+             "(repeatable, required)",
     )
     p.add_argument(
         "--input", action="append", default=[], metavar="PATH",

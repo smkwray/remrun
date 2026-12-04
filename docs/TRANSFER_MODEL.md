@@ -102,11 +102,15 @@ no baseline   -> commit runs never read or advance the ordinary baseline
 no project lock -> each run leases its outputs instead
 ```
 
-A declared output returns whatever project or global exclude matches it: `out/`
-covers the directory and everything under it (`out/x.tmp` included), `out/a.csv` covers
-one file. An output that a global exclude covers (the pattern matches the path itself, a
+A declared output returns whatever project or global exclude matches it. `out` covers
+the file `out`, or, if the command makes a folder there, that folder and everything
+under it (`out/x.tmp` included); `out/` accepts only the folder. A run never swaps a
+file for a folder or the reverse: when the project holds a file where the command made
+a folder, or a folder where it made a file, the pullback stops (exit 3) or saves a
+conflict (exit 2), leaves the local side as it is, and keeps the tree and the lease.
+An output that a global exclude covers (the pattern matches the path itself, a
 directory above it, or everything in it: `.git/`, `node_modules/`, `results.tmp/`) is
-refused when the run is planned. Paths are compared as prefixes.
+refused when the run is planned. Paths are compared as prefixes, so `out` and `out/sub` overlap.
 
 Refusals before the target is chosen (exit 2, nothing written anywhere):
 

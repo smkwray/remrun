@@ -129,6 +129,17 @@ def path_within(rel: str, paths: Iterable[str], *, fold: bool = False) -> bool:
     return any(rel == path or (path.endswith("/") and rel.startswith(path)) for path in paths)
 
 
+def output_scope(outputs: Iterable[str]) -> tuple[str, ...]:
+    """The paths that ``--output`` values cover, as ``path_within``, ``build_manifest``
+    and ``nonregular_paths`` take them. ``X/`` is the folder X only; a slash-less ``X``
+    is the file X or everything under the folder X (a path cannot be both), so it adds
+    ``X/``. Spelled out this way, a target runner reads them as its controller does."""
+    return tuple(dict.fromkeys(
+        spelling for path in outputs
+        for spelling in ((path,) if path.endswith("/") else (path, path + "/"))
+    ))
+
+
 def nonregular_paths(root: Path, paths: Iterable[str]) -> list[str]:
     """Project paths at, above or under ``paths`` (files, or ``dir/``) that are neither
     regular files nor plain directories: symlinks, junctions, FIFOs, sockets, devices.

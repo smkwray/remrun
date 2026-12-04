@@ -23,7 +23,7 @@ import pytest
 
 import remrun.admission as admission
 import remrun.cli as cli
-from remrun.cli import EXIT_CONFLICT, EXIT_INFRA, EXIT_INTERNAL, EXIT_OK, main
+from remrun.cli import EXIT_CONFLICT, EXIT_INFRA, EXIT_INTERNAL, EXIT_OK, EXIT_TRANSFER, main
 from remrun.models import Device
 from remrun.profile import command_key, load_profiles
 from remrun.state import clear_unknown_completion_hazard, write_unknown_completion_hazard
@@ -662,6 +662,109 @@ def test_everything_under_a_directory_output_returns_even_globally_excluded_name
     assert summary["files_pulled_post"] == 3 and summary["work"]["state"] == "removed"
 
 
+@pytest.mark.parametrize("folder", [True, False])
+def test_a_slash_less_output_returns_a_file_or_a_whole_folder(commit_env, folder):
+    """A path cannot be both a file and a folder, so `--output reports` means the file
+    `reports` or everything under the folder `reports/`. A command that made the folder
+    once had every file there judged an unexpected write: nothing returned, exit 2."""
+    env = commit_env
+    code = (
+        _write("reports/a.txt", "a") + ";" + _write("reports/sub/b.txt", "b")
+        if folder else _write("reports", "one file")
+    )
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "reports", "--", *_py(code),
+    ])
+    assert status == EXIT_OK
+    reports = env["project"] / "reports"
+    if folder:
+        assert (reports / "a.txt").read_text() == "a"
+        assert (reports / "sub" / "b.txt").read_text() == "b"
+    else:
+        assert reports.read_text() == "one file"
+    summary = _summary(env["state"], run_id)
+    assert summary["files_pulled_post"] == (2 if folder else 1)
+    assert summary["work"]["state"] == "removed" and summary["work"]["unexpected_writes"] == 0
+
+
+def test_a_write_beside_a_slash_less_output_is_still_unexpected(commit_env):
+    """Only the path itself and what is under it belong to `--output reports`; a
+    sibling sharing its name as a prefix is outside every output, as before."""
+    env = commit_env
+    code = _write("reports/a.txt", "a") + ";" + _write("reports2/b.txt", "b")
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "reports", "--", *_py(code),
+    ])
+    assert status == EXIT_CONFLICT
+    assert (env["project"] / "reports" / "a.txt").read_text() == "a"
+    assert not (env["project"] / "reports2").exists()
+    work = _summary(env["state"], run_id)["work"]
+    assert work["state"] == "retained" and work["unexpected_paths"] == ["reports2/b.txt"]
+
+
+@pytest.mark.parametrize("tracked", [True, False])
+def test_a_folder_made_where_the_project_has_a_file_never_replaces_it(commit_env, tracked):
+    """`--output result` may come back as a folder while the project holds a file
+    `result`. The two cannot both exist, so the run must not end clean, and the local
+    file is never deleted or overwritten."""
+    env = commit_env
+    local = env["project"] / "result"
+    local.write_text("local file", encoding="utf-8")
+    if tracked:
+        _git(env["project"], "add", "result")
+        _git(env["project"], "commit", "-qm", "result")
+    code = (
+        "import os;os.path.isfile('result') and os.remove('result');"
+        + _write("result/a.txt", "folder")
+    )
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "result", "--", *_py(code),
+    ])
+    assert status == EXIT_TRANSFER  # no folder can be made through the file
+    assert local.is_file() and local.read_text() == "local file"
+    work = _summary(env["state"], run_id)["work"]
+    assert work["state"] == "retained"
+    assert (Path(work["tree"]) / "result" / "a.txt").read_text() == "folder"
+
+
+@pytest.mark.parametrize("tracked", [True, False])
+def test_a_file_made_where_the_project_has_a_folder_never_replaces_it(commit_env, tracked):
+    """`--output result` may come back as a file while the project holds a folder
+    `result/`. Nothing under the local folder is deleted or overwritten, and the run
+    does not end clean."""
+    env = commit_env
+    held = env["project"] / "result" / "old.txt"
+    held.parent.mkdir()
+    held.write_text("local folder", encoding="utf-8")
+    if tracked:
+        _git(env["project"], "add", "result")
+        _git(env["project"], "commit", "-qm", "result")
+    code = "import shutil;shutil.rmtree('result',ignore_errors=True);" + _write("result", "file")
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "result", "--", *_py(code),
+    ])
+    # The pullback stops at the folder (exit 3); were it to reach the install, that
+    # never replaces an unplanned path and saves the file as a conflict (exit 2).
+    assert status in (EXIT_TRANSFER, EXIT_CONFLICT)
+    assert held.read_text() == "local folder"
+    work = _summary(env["state"], run_id)["work"]
+    assert work["state"] == "retained"
+    assert (Path(work["tree"]) / "result").read_text() == "file"
+
+
+def test_an_edited_tracked_file_under_a_slash_less_output_is_not_source_dirty(commit_env):
+    """The pullback owns everything under `--output out`, as under `out/`, so a tracked
+    file edited there is not a dirty source that refuses the run."""
+    env = commit_env
+    (env["project"] / "out" / "keep.txt").write_text("edited output\n", encoding="utf-8")
+    status, _run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out", "--",
+        *_py(_write("out/r.txt", "r")),
+    ])
+    assert status == EXIT_OK
+    assert (env["project"] / "out" / "r.txt").read_text() == "r"
+
+
 @_posix_links
 def test_symlinks_the_command_leaves_under_an_output_are_held_never_dropped(commit_env):
     """Manifests cannot represent a symlink, so a link the command makes under
@@ -747,6 +850,23 @@ def test_a_symlink_at_an_output_before_launch_is_refused(commit_env):
     _git(env["project"], "update-index", "--skip-worktree", "out/link")
     (env["project"] / "out" / "link").unlink()
     assert _git(env["project"], "status", "--porcelain", "--untracked-files=no") == ""
+    assert _launch(env["state"], argv) == (EXIT_CONFLICT, None)
+    assert not env["target_state"].exists()
+
+
+@_posix_links
+def test_a_symlink_under_a_slash_less_output_before_launch_is_refused(commit_env):
+    """`--output out` covers the folder `out/`, so a link inside it, locally or only in
+    HEAD, refuses the run before any target, exactly as `--output out/` does."""
+    env = commit_env
+    argv = ["run", "LOCAL_SIM", "--transfer", "commit", "--output", "out", "--",
+            *_py("print(1)")]
+    (env["project"] / "out" / "link").symlink_to("keep.txt")
+    assert _launch(env["state"], argv) == (EXIT_CONFLICT, None)
+    _git(env["project"], "add", "out/link")
+    _git(env["project"], "commit", "-qm", "link")
+    _git(env["project"], "update-index", "--skip-worktree", "out/link")
+    (env["project"] / "out" / "link").unlink()
     assert _launch(env["state"], argv) == (EXIT_CONFLICT, None)
     assert not env["target_state"].exists()
 
@@ -2394,6 +2514,43 @@ def test_a_lease_differing_only_in_case_or_unicode_form_still_overlaps(commit_en
         clear_unknown_completion_hazard(
             "proj1", "20260101T000000Z-LOCAL_SIM-proj1-aaaaaa", per_run=True
         )
+
+
+def test_a_slash_less_lease_overlaps_an_output_inside_it(commit_env, monkeypatch):
+    """Two runs whose outputs are `out` and `out/sub` may both return `out/sub/...`,
+    since `out` may come back as a folder; the second is refused before any target."""
+    env = commit_env
+    transports = _detached_commit_transport(monkeypatch)
+    first_code, first = _launch(env["state"], [
+        "run", "--durable", "TEST", "--transfer", "commit", "--output", "out", "--",
+        *_py(_write("out/a.txt", "a")),
+    ])
+    assert first_code == EXIT_INFRA  # detached while the job runs
+    assert _lease_fences(env) == {first: ["out"]}
+    seeded = _work_dirs(env)
+    overlap_code, overlap = _launch(env["state"], [
+        "run", "--durable", "TEST", "--transfer", "commit", "--output", "out/sub", "--",
+        *_py("print(1)"),
+    ])
+    assert (overlap_code, overlap) == (EXIT_CONFLICT, None)
+    assert _work_dirs(env) == seeded and transports["TEST"].launch_calls == 1
+
+
+def test_an_older_slash_less_lease_blocks_an_output_inside_it(commit_env, capsys):
+    """A lease stored as `out` by a run launched before slash-less outputs covered
+    folders still holds `out/inner`: that run may yet return a folder there."""
+    env = commit_env
+    write_unknown_completion_hazard(
+        "proj1", "LOCAL_SIM", "20260101T000000Z-LOCAL_SIM-proj1-aaaaaa",
+        per_run=True, outputs=["out"],
+    )
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/inner", "--",
+        *_py("print(1)"),
+    ])
+    assert (status, run_id) == (EXIT_CONFLICT, None)
+    assert "output-leased" in capsys.readouterr().err
+    assert not (env["target_state"] / "work").exists()
 
 
 def test_an_ordinary_run_is_not_blocked_by_a_commit_lease(commit_env):
