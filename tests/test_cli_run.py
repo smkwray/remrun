@@ -2065,6 +2065,47 @@ def test_a_fence_an_older_remrun_wrote_for_a_slashed_target_names_the_file_to_de
     assert fence.read_bytes() == fence_bytes
 
 
+def test_a_retried_settle_asks_the_registry_again_and_withdraws_if_the_job_runs(
+    env, monkeypatch, capsys
+):
+    """A registry outage let a settle record its abandonment; it stopped before clearing
+    the fence. The retry asks the registry again: the job is seen running, so the fence
+    stays and the recorded abandonment is withdrawn, leaving the summary as it was."""
+    summary_path = _stale_run(env, OLD_RUN, days=30, per_run=True)
+    original = json.loads(summary_path.read_text(encoding="utf-8"))
+    devices = env["remrun_root"] / "config" / "devices.toml"
+    devices.write_text(devices.read_text(encoding="utf-8").replace(
+        "[devices.LOCAL_SIM]\n", "[devices.LOCAL_SIM]\nobserve_jobs = true\n"), encoding="utf-8")
+    outage = {"now": True}
+    row = {"job_id": OLD_RUN, "project": "proj1", "target": "LOCAL_SIM", "state": "RUNNING",
+           "source_controller": cli_module.controller_label(), "phase": "command"}
+
+    class Registry:
+        def query_observed_jobs(self, **_kwargs):  # noqa: ANN003, ANN201
+            if outage["now"]:
+                raise TransportError("injected registry outage")
+            return {"status": "ok", "jobs": [row]}
+
+    monkeypatch.setattr(cli_module, "make_transport", lambda device: Registry())
+    real_clear = cli_module.clear_unknown_completion_hazard
+
+    def dies(*args, **kwargs):  # noqa: ANN002, ANN003
+        raise KeyboardInterrupt  # the process is killed here
+
+    monkeypatch.setattr(cli_module, "clear_unknown_completion_hazard", dies)
+    assert main(["clean"]) == cli_module.EXIT_CANCELLED
+    assert json.loads(summary_path.read_text())["completion_state"] == "abandoned"
+    monkeypatch.setattr(cli_module, "clear_unknown_completion_hazard", real_clear)
+    outage["now"] = False
+    capsys.readouterr()
+
+    assert main(["clean"]) == EXIT_OK
+
+    assert read_unknown_completion_hazard("proj1", run_id=OLD_RUN) is not None
+    assert "abandonment recorded for it is withdrawn" in capsys.readouterr().err
+    assert json.loads(summary_path.read_text(encoding="utf-8")) == original
+
+
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
     """A fence whose created_at does not parse never expires. It is reported as an error
     of its project, which stays fenced: its other expired fences are not settled either,

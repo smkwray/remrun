@@ -2732,16 +2732,27 @@ def _settle_fence(
             return None
         resolution = abandonment(summary)
         newly = resolution is None
+        if not newly and abandonment_owes(resolution) is None:
+            if probe:
+                reporter.event("stale_run_unsettled", **found,
+                               reason="its abandonment record's pending is not a list of "
+                                      "names; nothing was changed")
+            return None
+        # Asked again even when an interrupted settle already recorded its decision: the
+        # fence still stands, and a job seen running now keeps it.
+        running = _registry_shows_running(
+            run_id, project_id, target, _launch_controller(run_id, fence, durable),
+            config, ask=probe and not dry_run)
+        if running is None:
+            if dry_run:
+                reporter.event("stale_run_needs_live_check", **found)
+            return None  # left for a site that may contact the target
+        if running:
+            if not newly and not dry_run and _withdraw_abandonment(summary, resolution, run_id):
+                return kept(f"{target}'s job registry shows its command running; the "
+                            "abandonment recorded for it is withdrawn")
+            return kept(f"{target}'s job registry shows its command running")
         if newly:
-            running = _registry_shows_running(
-                run_id, project_id, target, _launch_controller(run_id, fence, durable),
-                config, ask=probe and not dry_run)
-            if running is None:
-                if dry_run:
-                    reporter.event("stale_run_needs_live_check", **found)
-                return None  # left for a site that may contact the target
-            if running:
-                return kept(f"{target}'s job registry shows its command running")
             if not probe and grant is not None and not _grant_is_local(grant, config):
                 return None  # its grant goes back through another device's ledger
             if durable:
@@ -2758,6 +2769,9 @@ def _settle_fence(
                 "action": "abandoned", "reason": reason,
                 "resolved_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "end": end,
                 "pending": pending, "project_id": project_id, "target": target, "mode": mode,
+                # What the summary said before, should the decision be withdrawn.
+                "previous": {key: (summary or {}).get(key)
+                             for key in ("completion_state", "terminal")},
             }
         owed = abandonment_owes(resolution)
         if owed is None:
@@ -2789,6 +2803,24 @@ def _settle_fence(
         return found
     finally:
         _release_all(held)
+
+
+def _withdraw_abandonment(summary: dict, resolution: dict, run_id: str) -> bool:
+    """Withdraw an abandonment recorded by a settle that stopped before clearing the fence,
+    once the job is seen running: the summary's completion fields go back to what they
+    were before (``previous``), so the run reads as it did and a later settle decides
+    afresh. A record without ``previous`` stays; the fence keeps the run fenced anyway."""
+    previous = resolution.get("previous")
+    if not isinstance(previous, dict):
+        return False
+    for key in ("completion_state", "terminal"):
+        if previous.get(key) is None:
+            summary.pop(key, None)
+        else:
+            summary[key] = previous[key]
+    summary.pop("unknown_resolution", None)
+    write_json(run_dir(run_id) / "summary.json", summary, durable=True)
+    return True
 
 
 def _settle_pending(
