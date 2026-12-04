@@ -7225,25 +7225,33 @@ def cmd_resolve_unknown(args: argparse.Namespace, reporter: Reporter) -> int:
     try:
         if _abandoned_run(args.run_id) is not None:
             return _report_abandoned(args.run_id, reporter, owned=True, end_confirmed=True)
-        summary_path, summary, project_id, hazard, per_run = _resolve_lookup(args.run_id)
-        existing = summary.get("unknown_resolution")
-        half_settled = abandonment(summary) is not None
-        if half_settled:
-            # Abandoned while its fence stood (a settle that stopped half way): the
-            # operator confirms the end, and what abandoning still owes stays recorded.
-            existing["end"] = CONFIRMED_END
-        elif not isinstance(existing, dict) or existing.get("action") != "confirmed-ended":
-            summary["unknown_resolution"] = {
-                "action": "confirmed-ended",
-                "resolved_at": utc_now_iso(),
-            }
-        write_json(summary_path, summary, durable=True)
-        if not clear_unknown_completion_hazard(
-            project_id, args.run_id, per_run=per_run, expected=hazard
-        ):
-            raise UnknownCompletionHazardError(
-                f"unknown-completion hazard changed while resolving run {args.run_id!r}"
-            )
+        # A `cancel` holds the run's cancel lock from deciding to hand the run off until
+        # it owns the run; holding it too while the fence goes keeps the two apart. It is
+        # let go before the grant release, which takes it itself.
+        cancel = _acquire_all([_cancel_lock(project_id, str(hazard["target"]), args.run_id,
+                                            reporter)])
+        try:
+            summary_path, summary, project_id, hazard, per_run = _resolve_lookup(args.run_id)
+            existing = summary.get("unknown_resolution")
+            half_settled = abandonment(summary) is not None
+            if half_settled:
+                # Abandoned while its fence stood (a settle that stopped half way): the
+                # operator confirms the end, and what abandoning still owes stays recorded.
+                existing["end"] = CONFIRMED_END
+            elif not isinstance(existing, dict) or existing.get("action") != "confirmed-ended":
+                summary["unknown_resolution"] = {
+                    "action": "confirmed-ended",
+                    "resolved_at": utc_now_iso(),
+                }
+            write_json(summary_path, summary, durable=True)
+            if not clear_unknown_completion_hazard(
+                project_id, args.run_id, per_run=per_run, expected=hazard
+            ):
+                raise UnknownCompletionHazardError(
+                    f"unknown-completion hazard changed while resolving run {args.run_id!r}"
+                )
+        finally:
+            _release_all(cancel)
         if half_settled:
             # Its grant is paid as settling pays it: only one the ledger binds to the run.
             _settle_pending(args.run_id, reporter, network=True, owned=True)

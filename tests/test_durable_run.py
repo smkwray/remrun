@@ -2594,13 +2594,15 @@ def test_a_take_over_reports_the_result_the_leaving_controller_finalized(
     assert _summary(durable_env["state"], run_id)["completion_state"] == "complete"
 
 
-@pytest.mark.parametrize("paused_before", ["_cancel_lock", "_run_lock"])
+@pytest.mark.parametrize("paused_before", ["_cancel_lock"])
 def test_a_cancel_whose_run_is_resolved_meanwhile_does_nothing(
     durable_env, monkeypatch, capsys, paused_before
 ):
-    """`cancel` reads the run's fence, then pauses, and the run is resolved meanwhile.
-    Under each lock it takes, the cancel checks that exact fence again: finding it gone,
-    it stops nothing and pulls nothing back over the project's files."""
+    """`cancel` reads the run's fence, then pauses, and the run is resolved before the
+    cancel takes its cancel lock. Under each lock it takes, the cancel checks that exact
+    fence again: finding it gone, it stops nothing and pulls nothing back over the
+    project's files. (Once the cancel holds its cancel lock, `resolve-unknown` waits:
+    test_resolve_unknown_cannot_interleave_with_a_cancel_handing_off.)"""
     fake, run_id = _detached_run(durable_env, monkeypatch)
     pullbacks = _count_pullbacks(monkeypatch)
     real = getattr(cli, paused_before)
@@ -2646,6 +2648,36 @@ def test_a_cancel_whose_run_is_settled_and_pruned_meanwhile_recreates_nothing(
     assert cleaned == [EXIT_OK]
     assert fake.cancel_calls == []
     assert not (durable_env["state"] / "runs" / run_id).exists()
+
+
+def test_resolve_unknown_cannot_interleave_with_a_cancel_handing_off(
+    durable_env, monkeypatch, capsys
+):
+    """While `cancel` reads the run's status for the process waiting on it, that process
+    exits, and `resolve-unknown` then `clean --keep 0` run. `resolve-unknown` takes the
+    run's cancel lock as well, so it waits its turn instead of clearing the fence under
+    the cancel: the journal stays, and the cancel finalizes the run whole."""
+    fake, run_id = _detached_run(durable_env, monkeypatch)
+    waiting = ProjectLock("proj1", "TEST", run_id=run_id).acquire()
+    real_status = fake.durable_status
+    meanwhile: list[int] = []
+
+    def waiter_exits_and_others_run(*args, **kwargs):  # noqa: ANN002, ANN003
+        if not meanwhile:
+            meanwhile.append(-1)
+            waiting.release()
+            meanwhile[0] = main(["resolve-unknown", run_id, "--confirmed-ended"])
+            meanwhile.append(main(["clean", "--keep", "0"]))
+        return real_status(*args, **kwargs)
+
+    monkeypatch.setattr(fake, "durable_status", waiter_exits_and_others_run)
+
+    assert main(["cancel", run_id]) == 137
+
+    assert meanwhile == [EXIT_INTERNAL, EXIT_OK]
+    summary = _summary(durable_env["state"], run_id)
+    assert (summary["completion_state"], summary["exit_code"]) == ("complete", 137)
+    assert "unknown_resolution" not in summary
 
 
 def test_one_process_at_a_time_waits_on_an_untransferred_run(durable_env, monkeypatch, capsys):
