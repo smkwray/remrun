@@ -2644,8 +2644,9 @@ def _settle_fence(
     is ``[logging] abandon_unresolved_after_days`` (1x) old: owning its lock proves that
     controller gone. A durable run settles at 2x; before then, `remrun resume` finalizes
     it and delivers its result. Settling never asks a target for durable status. The run
-    is owned first: its lock (``_owning_lock``) is taken without waiting, and a holder
-    that is running, or not provably gone, keeps everything. The fence is then read again
+    is owned first: its lock (``_owning_lock``) and its cancel lock are taken without
+    waiting, and a holder of either that is running, or not provably gone, keeps
+    everything. The fence is then read again
     and only that exact record is settled. A ``RUNNING`` row for exactly this run in an
     observing target's job registry keeps everything, at any age.
 
@@ -2682,14 +2683,23 @@ def _settle_fence(
             reporter.event("stale_run_kept", **found, reason=reason)
 
     owner = _owning_lock(project_id, mode, run_id, target, reporter, settling=fence)
-    lock = None
-    if owned or dry_run:
-        if owner.possibly_held():
+    # A `cancel` holds the run's cancel lock from deciding to hand the run off until it
+    # owns the run itself; settling takes it too, so neither acts under the other.
+    cancel = _cancel_lock(project_id, target, run_id, reporter)
+    held: list[ProjectLock] = []
+    if dry_run:
+        if owner.possibly_held() or cancel.possibly_held():
             return kept("a remrun process on this controller may still hold its lock")
     else:
         try:
-            lock = owner.acquire()
+            if owned and owner.possibly_held():
+                return kept("a remrun process on this controller may still hold its lock")
+            if not owned:
+                held.append(owner.acquire())
+            held.append(cancel.acquire())
         except LockError as exc:
+            for lock in reversed(held):
+                lock.release()
             return kept(f"its lock is held, or its holder cannot be proved gone: {exc}")
     try:
         fence_run = run_id if per_run else None
@@ -2753,7 +2763,7 @@ def _settle_fence(
             reporter.event("stale_run_abandoned", **found)
         return found
     finally:
-        if lock is not None:
+        for lock in reversed(held):
             lock.release()
 
 
@@ -6798,13 +6808,15 @@ def _request_durable_stop(
     status: dict[str, object],
     hazard: dict[str, object],
     summary_path: Path | None,
+    cancel_held: bool = False,
 ) -> bool:
     """Record the request, then ask the target observer to stop exactly this run.
 
     Nothing is signalled until the target has acknowledged a running command and
     the saved launch record is complete: before that, ownership is not published.
     ``summary_path`` is None when another controller process is waiting on the run
-    and owns its summary. True only when the observer confirms the tree is gone.
+    and owns its summary. ``cancel_held``: the caller already holds the run's cancel
+    lock. True only when the observer confirms the tree is gone.
     """
     run_id = str(record["run_id"])
     guidance = _unknown_completion_guidance(hazard, per_run=plan.transfer_mode != "safe")
@@ -6822,13 +6834,18 @@ def _request_durable_stop(
     # One cancel of a run at a time: the earlier evidence is read, the job signalled
     # and the outcome saved as one step, so a concurrent cancel that signals nothing
     # can never overwrite another's "signalled but unconfirmed" with "nothing sent".
+    if cancel_held:
+        return _request_durable_stop_locked(
+            reporter=reporter, transport=transport, plan=plan, record=record, rdir=rdir,
+            summary_path=summary_path, run_id=run_id, guidance=guidance,
+        )
     cancel_lock = _cancel_lock(plan.project.project_id, plan.target.name, run_id, reporter)
     try:
         cancel_lock.acquire(wait_seconds=DURABLE_CANCEL_PENDING_SECONDS)
     except LockError as exc:
         reporter.event(
             "cancel_refused", run_id=run_id,
-            reason=f"another cancel of this run is still in progress: {exc}",
+            reason=f"another cancel, or a settle, of this run is still in progress: {exc}",
             guidance=guidance,
         )
         return False
@@ -6936,34 +6953,27 @@ def cmd_cancel(args: argparse.Namespace, reporter: Reporter) -> int:
         "reporter": reporter, "transport": transport, "plan": plan, "record": record,
         "rdir": rdir, "hazard": hazard,
     }
-    if _finalizer_holds(plan, run_id, reporter):
-        # The original `run` (or a `resume`) is still waiting on this run and owns its
-        # summary and finalization; racing it could pull outputs back twice.
-        status = transport.durable_status(run_id, token)
-        _validate_durable_identity(status, record)
-        if status.get("state") == "failed":
-            # Completion is unknown, exactly as the waiting controller will report it.
-            reporter.event(
-                "completion_unknown", run_id=run_id,
-                reason="target durable state is missing, corrupt, mismatched, or ambiguous",
-                guidance=_unknown_completion_guidance(
-                    hazard, per_run=plan.transfer_mode != "safe"
-                ),
-            )
-            return EXIT_INFRA
-        if status.get("state") != "complete" and not _request_durable_stop(
-            **stop, status=status, summary_path=None
-        ):
-            return EXIT_INFRA
+    # The run's cancel lock, which settling also takes, is held until this cancel has
+    # either handed the run to the process waiting on it or owns the run itself, so a
+    # settle can never abandon a run this cancel stops in between.
+    cancel_lock = _cancel_lock(plan.project.project_id, plan.target.name, run_id, reporter)
+    try:
+        cancel_lock.acquire(wait_seconds=DURABLE_CANCEL_PENDING_SECONDS)
+    except LockError as exc:
         reporter.event(
-            "cancel_handed_off", run_id=run_id, state=status.get("state"),
-            note=(
-                "the controller already waiting on this run finalizes it; if that "
-                f"process stops waiting, run `remrun resume {run_id}`"
-            ),
+            "cancel_refused", run_id=run_id,
+            reason=f"another cancel, or a settle, of this run is still in progress: {exc}",
+            guidance=_unknown_completion_guidance(hazard, per_run=plan.transfer_mode != "safe"),
         )
-        return EXIT_OK
-    lock = _run_lock(plan, run_id, reporter, adopt_dead_run=True).acquire()
+        return EXIT_INFRA
+    try:
+        code = _cancel_for_finalizer(run_id, plan, reporter, transport, token, record, hazard,
+                                     stop)
+        if code is not None:
+            return code
+        lock = _run_lock(plan, run_id, reporter, adopt_dead_run=True).acquire()
+    finally:
+        cancel_lock.release()
     try:
         if _abandoned_run(run_id) is not None:  # settled while this cancel started
             return _report_abandoned(run_id, reporter, owned=True)
@@ -7004,6 +7014,46 @@ def cmd_cancel(args: argparse.Namespace, reporter: Reporter) -> int:
         return code
     finally:
         lock.release()
+
+
+def _cancel_for_finalizer(
+    run_id: str, plan: RunPlan, reporter: Reporter, transport, token: str,  # noqa: ANN001
+    record: dict[str, object], hazard: dict[str, object], stop: dict[str, object],
+) -> int | None:
+    """Under the run's cancel lock: stop the run for the process still waiting on it (the
+    original `run`, or a `resume`), which owns its summary and finalization, so that
+    racing it never pulls outputs back twice. Returns the exit code, or None when no
+    such process waits on the run, or it stopped waiting before the stop was done:
+    then this cancel finalizes the run itself."""
+    if not _finalizer_holds(plan, run_id, reporter):
+        return None
+    status = transport.durable_status(run_id, token)
+    _validate_durable_identity(status, record)
+    if status.get("state") == "failed":
+        # Completion is unknown, exactly as the waiting controller will report it.
+        reporter.event(
+            "completion_unknown", run_id=run_id,
+            reason="target durable state is missing, corrupt, mismatched, or ambiguous",
+            guidance=_unknown_completion_guidance(hazard, per_run=plan.transfer_mode != "safe"),
+        )
+        return EXIT_INFRA
+    if status.get("state") != "complete" and not _request_durable_stop(
+        **stop, status=status, summary_path=None, cancel_held=True
+    ):
+        return EXIT_INFRA
+    if not _finalizer_holds(plan, run_id, reporter):
+        reporter.event("cancel_takes_over", run_id=run_id,
+                       note="the process waiting on this run stopped waiting; this cancel "
+                            "finalizes it")
+        return None
+    reporter.event(
+        "cancel_handed_off", run_id=run_id, state=status.get("state"),
+        note=(
+            "the controller already waiting on this run finalizes it; if that "
+            f"process stops waiting, run `remrun resume {run_id}`"
+        ),
+    )
+    return EXIT_OK
 
 
 def cmd_resolve_unknown(args: argparse.Namespace, reporter: Reporter) -> int:

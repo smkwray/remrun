@@ -1539,11 +1539,13 @@ def test_renaming_the_controller_never_hides_a_running_durable_job(
 def test_cancel_refuses_while_a_settle_holds_the_run_and_stops_nothing(
     durable_env, monkeypatch, capsys
 ):
-    """A process settling a run holds its lock but never finalizes it. A `cancel` that
+    """A process settling a run holds its locks but never finalizes it. A `cancel` that
     starts meanwhile must not take it for the controller that will finalize the run,
     stop the job and report a hand-off: that would leave the fence and the outputs
-    behind. It says the run is busy, stops nothing, and can be tried again."""
+    behind. It waits for the settle (here not at all), is refused, stops nothing, and
+    can be tried again."""
     fake, run_id, _fence = _expired_untransferred_durable_run(durable_env, monkeypatch, days=30)
+    monkeypatch.setattr(cli, "DURABLE_CANCEL_PENDING_SECONDS", 0.0)
     cancelled: list[int] = []
     real_check = cli._registry_shows_running
 
@@ -1558,7 +1560,7 @@ def test_cancel_refuses_while_a_settle_holds_the_run_and_stops_nothing(
     assert main(["clean"]) == EXIT_OK
 
     err = capsys.readouterr().err
-    assert cancelled == [EXIT_INTERNAL] and "is busy" in err
+    assert cancelled == [EXIT_INFRA] and "cancel_refused" in err and "a settle" in err
     assert "cancel_handed_off" not in err and fake.cancel_calls == []
 
 
@@ -2400,6 +2402,39 @@ def test_cancel_stops_an_untransferred_run_and_clears_only_its_own_fence(
     assert not _project_fences(durable_env["state"])
     summary = _summary(durable_env["state"], run_id)
     assert (summary["completion_state"], summary["exit_code"]) == ("complete", 137)
+
+
+def test_a_cancel_whose_waiting_controller_leaves_finalizes_the_run_itself(
+    durable_env, monkeypatch, capsys
+):
+    """The controller waiting on a run stops waiting while `cancel` reads the run's
+    status, and `clean` then tries to settle the expired run. The cancel lock keeps
+    that settle out, and the cancel, finding nobody left to hand the run to, finalizes
+    it itself instead of reporting a hand-off: nothing is abandoned under the stop."""
+    fake, run_id = _detached_untransferred_run(durable_env, monkeypatch)
+    (fence,) = (durable_env["state"] / "hazards" / "project").glob("*/runs/*.json")
+    _age_fence(fence, 30)
+    waiting = ProjectLock(f"proj1 untransferred run {run_id}", "TEST", run_id=run_id).acquire()
+    real_status = fake.durable_status
+    cleaned: list[int] = []
+
+    def waiter_leaves_and_clean_runs(*args, **kwargs):  # noqa: ANN002, ANN003
+        if not cleaned:
+            waiting.release()
+            cleaned.append(main(["clean"]))
+        return real_status(*args, **kwargs)
+
+    monkeypatch.setattr(fake, "durable_status", waiter_leaves_and_clean_runs)
+    capsys.readouterr()
+
+    code = main(["cancel", run_id])
+
+    err = capsys.readouterr().err
+    assert cleaned == [EXIT_OK] and "stale_run_abandoned" not in err
+    assert code == 137 and "cancel_handed_off" not in err
+    summary = _summary(durable_env["state"], run_id)
+    assert (summary["completion_state"], summary["exit_code"]) == ("complete", 137)
+    assert _run_fences(durable_env["state"]) == set()
 
 
 def test_one_process_at_a_time_waits_on_an_untransferred_run(durable_env, monkeypatch, capsys):

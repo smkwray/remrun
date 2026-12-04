@@ -123,8 +123,8 @@ With `--auto`, remrun may try other candidates only until it records `durable_ta
 
 - On POSIX targets it sends SIGTERM to the run's process group, so the command can flush or checkpoint, and SIGKILL to anything still there ten seconds later. The stopped command usually reports exit code 143, or 137 if it had to be killed. On Windows it terminates the run's Job Object at once.
 - Processes the command moved to another process group, session or Job Object are not stopped.
-- If another remrun process is waiting on the run (the original `run --durable`, or a `resume`), `cancel` only stops the command and exits `0`, and the waiting process finalizes it.
-- If remrun is settling the run at that moment ([When completion is unknown](#when-completion-is-unknown)), `cancel` stops nothing and fails, saying the run is busy; run it again shortly.
+- If another remrun process is waiting on the run (the original `run --durable`, or a `resume`), `cancel` only stops the command and exits `0`, and the waiting process finalizes it. If that process stops waiting before the stop is done, `cancel` finalizes the run itself.
+- If remrun is settling the run at that moment ([When completion is unknown](#when-completion-is-unknown)), `cancel` waits up to two minutes for it and then goes on, or reports what the settle did; if the settle is still going, `cancel` stops nothing and exits `4`; run it again shortly.
 - If the run is still starting, or the target has no record of it, `cancel` stops nothing and exits `4`. If it cannot confirm that the processes are gone, completion stays unknown: check that they ended, then run `resolve-unknown`.
 
 Durable runs do not restart after a target reboot, cannot be adopted by another controller, and do not stop another controller from starting an unrelated run of the project.
