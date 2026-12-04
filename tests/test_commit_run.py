@@ -969,7 +969,7 @@ def test_a_command_deletion_is_mirrored_only_when_the_launch_bytes_are_proven_eq
     local file is kept and the run reports a conflict."""
     env = commit_env
     keep = env["project"] / "out" / "keep.txt"
-    argv = ["run", "LOCAL_SIM", "--transfer", "commit", "--output", "out", "--",
+    argv = ["run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
             *_py("import os;os.remove('out/keep.txt')")]
     assert _launch(env["state"], argv)[0] == EXIT_OK
     assert not keep.exists()
@@ -980,6 +980,22 @@ def test_a_command_deletion_is_mirrored_only_when_the_launch_bytes_are_proven_eq
     ))
     assert _launch(env["state"], argv)[0] == EXIT_CONFLICT
     assert keep.read_text() == "tracked output\n"
+
+
+def test_a_slash_less_output_never_mirrors_a_deletion_inside_its_folder(commit_env):
+    """A slash-less output that turns out to be a folder returns what the command wrote
+    there, but deletes nothing locally: before it covered folders, such a deletion was
+    an unexpected write that changed nothing, and it still changes nothing."""
+    env = commit_env
+    keep = env["project"] / "out" / "keep.txt"
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out", "--",
+        *_py("import os;os.remove('out/keep.txt');open('out/new.txt','w').write('new')"),
+    ])
+    assert status == EXIT_CONFLICT
+    assert keep.read_text() == "tracked output\n"
+    assert (env["project"] / "out" / "new.txt").read_text() == "new"
+    assert _summary(env["state"], run_id)["work"]["state"] == "retained"
 
 
 def test_a_case_fold_collision_keeps_the_lease_and_the_tree(commit_env, monkeypatch):

@@ -1235,6 +1235,10 @@ def finalize_commit_outputs(
             unhashed=plan.excludes,
             report=report,
             launch_equal_deletes=True,
+            keep_deleted_under=(
+                [] if plan.output_scope is None
+                else [f"{out}/" for out in plan.outputs if not out.endswith("/")]
+            ),
         )
     except ManifestFormatError as exc:
         # A malformed launch record cannot attribute outputs: nothing is delivered.

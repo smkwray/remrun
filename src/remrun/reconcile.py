@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import shutil
 import stat
 from collections import Counter
@@ -990,6 +989,7 @@ def postrun_pullback(
     report: Callable[..., None] | None = None,
     post_remote_manifest: Manifest | None = None,
     launch_equal_deletes: bool = False,
+    keep_deleted_under: list[str] | tuple[str, ...] = (),
 ) -> PullbackResult:
     """Pull command-caused remote changes back to local project paths.
 
@@ -1014,6 +1014,9 @@ def postrun_pullback(
     than the local tree, such as a commit run's HEAD), a deletion is mirrored only when
     the launch manifests hash the local and remote copies to the same bytes; otherwise
     deleting the command's copy says nothing about the local one, which is kept.
+    Deletions at or under ``keep_deleted_under`` (``dir/`` prefixes) are never
+    mirrored. A held deletion is a conflict only while a local copy is there to keep;
+    its absence is proved without ever unlinking, and one already gone is no conflict.
 
     Each local re-check and the write it decides happen under the local tree's write
     lock, so a concurrent pullback or preflight of another remrun process that wrote
@@ -1225,18 +1228,32 @@ def postrun_pullback(
         for rel in deleted:
             local_path = local_root / rel
             pre_local_entry = pre_local_manifest.get(rel)
-            # A deletion that would remove nothing locally is never held as a conflict.
-            present = os.path.lexists(local_path)
-            if present and fold_names and remote_spellings.get(path_identity(rel), set()) - {rel}:
-                result.conflicts.append(rel)  # renamed in case or form only: keep it
+            seeded = pre_remote_manifest.get(rel)
+            keep = (
+                # Under a folder a slash-less output became: its deletions are never
+                # mirrored, as when such an output covered only a file.
+                path_within(rel, keep_deleted_under)
+                # Renamed in case or form only on a controller that cannot hold both.
+                or (fold_names and bool(remote_spellings.get(path_identity(rel), set()) - {rel}))
+                # The command never saw the local bytes.
+                or (launch_equal_deletes and pre_local_entry is not None and (
+                    seeded is None or seeded.sha256 is None
+                    or pre_local_entry.sha256 != seeded.sha256
+                ))
+            )
+            if keep:
+                # Prove the local path absent without ever unlinking it: a copy that is
+                # there, or comes back, is kept as a conflict; one already gone is no
+                # conflict, since the deletion removes nothing.
+                outcome = transport.mirror_delete(
+                    local_root, remote_root, rel, expected=None, delete_local=True,
+                )
+                if outcome == "absent":
+                    next_local.pop(rel, None)
+                    next_remote.pop(rel, None)
+                else:
+                    result.conflicts.append(rel)
                 continue
-            if present and launch_equal_deletes and pre_local_entry is not None:
-                seeded = pre_remote_manifest.get(rel)
-                if seeded is None or seeded.sha256 is None or (
-                    pre_local_entry.sha256 != seeded.sha256
-                ):
-                    result.conflicts.append(rel)  # the command never saw the local bytes
-                    continue
             if pre_local_entry is not None and pre_local_entry.legacy_metadata:
                 # Compare the old launch record using the evidence it actually held.
                 # Pin the current version for the subsequent backup and unlink.

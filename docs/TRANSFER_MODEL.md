@@ -116,9 +116,11 @@ remrun from before slash-less outputs covered folders still covers only what eac
 output names.
 
 Only regular files return: a folder output brings back the files in it, and an empty
-folder the command makes is not created locally. A file the command deletes is deleted
-locally only when its local copy at launch hashed the same as the commit's copy the
-command started from. A local edit, or a file above `hash_small_files_below_mb` that
+folder the command makes is not created locally. Nothing is deleted locally under a
+slash-less output that became a folder: a file the command deleted there is kept and
+reported as a conflict (exit 2); write the output as `dir/` to have deletions mirrored.
+Under a `dir/` output, a file the command deletes is deleted locally only when its
+local copy at launch hashed the same as the commit's copy the command started from. A local edit, or a file above `hash_small_files_below_mb` that
 was not hashed, is kept and reported as a conflict (exit 2). So is a file the command
 renamed in case or Unicode form only (`keep.txt` to `KEEP.txt`, `out/` to `OUT/`) on
 a controller that ignores case (macOS, Windows): it cannot hold both spellings, and
