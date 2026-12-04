@@ -2030,6 +2030,22 @@ def test_a_fence_named_in_other_case_still_pins_its_run(env, capsys):
     assert shouted.exists()
 
 
+def test_prune_never_deletes_a_malformed_abandonment_record(env, monkeypatch, capsys):
+    """A record whose `pending` is not a list of names is reported for repair; pruning
+    applies the same rule and keeps it, even under `clean --keep 0`."""
+    _fake_coordinator(monkeypatch, [], {"now": False})
+    broken = _granted_run(env, OLD_RUN, days=30, abandoned=True)
+    record = json.loads(broken.read_text(encoding="utf-8"))
+    record["unknown_resolution"]["pending"] = False
+    broken.write_text(json.dumps(record), encoding="utf-8")
+    broken_bytes = broken.read_bytes()
+
+    assert main(["clean", "--keep", "0"]) == EXIT_OK
+
+    assert "pending is not a list of names" in capsys.readouterr().err
+    assert broken.read_bytes() == broken_bytes
+
+
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
     """A fence whose created_at does not parse never expires. It is reported as an error
     of its project, which stays fenced: its other expired fences are not settled either,

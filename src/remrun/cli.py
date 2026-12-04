@@ -115,6 +115,7 @@ from .state import (
     read_manifest,
     read_unknown_completion_hazard,
     abandonment,
+    abandonment_owes,
     run_dir,
     run_lock_key,
     unknown_completion_fences,
@@ -2758,7 +2759,7 @@ def _settle_fence(
                 "resolved_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "end": end,
                 "pending": pending, "project_id": project_id, "target": target, "mode": mode,
             }
-        owed = _owed(resolution)
+        owed = abandonment_owes(resolution)
         if owed is None:
             if probe:
                 reporter.event("stale_run_unsettled", **found,
@@ -2817,7 +2818,7 @@ def _settle_pending(
         return []
     if resolution is None:
         return []
-    pending = _owed(resolution)
+    pending = abandonment_owes(resolution)
     project_id, target, mode = (resolution.get(key) for key in ("project_id", "target", "mode"))
     if pending is not None and not pending and not end_confirmed:
         return []
@@ -2841,7 +2842,7 @@ def _settle_pending(
             if problem is not None:
                 reporter.event("stale_run_unsettled", run_id=run_id, reason=problem)
             return pending
-        pending = _owed(resolution)
+        pending = abandonment_owes(resolution)
         if pending is None:
             reporter.event("stale_run_unsettled", run_id=run_id,
                            reason=f"its abandonment record in {summary_path} is malformed")
@@ -2881,16 +2882,6 @@ def _fence_names(project_id: str, run_id: str) -> bool:
         fence["run_id"] == run_id for fence in per_run_completion_fences(project_id))
 
 
-def _owed(resolution: dict[str, Any]) -> list[str] | None:
-    """What an abandonment record still owes; None when its ``pending`` is malformed."""
-    pending = resolution.get("pending")
-    if pending is None:
-        return []
-    if not isinstance(pending, list) or not all(isinstance(item, str) for item in pending):
-        return None
-    return list(pending)
-
-
 def _owed_releases(reporter: Reporter) -> list[str]:
     """Abandoned runs on this controller still owing a grant release, in run-id order. A
     malformed abandonment record is reported and passed over; the rest are still found."""
@@ -2901,7 +2892,7 @@ def _owed_releases(reporter: Reporter) -> list[str]:
             resolution = abandonment(read_json(rdir / "summary.json"))
         except (OSError, ValueError):
             continue
-        pending = None if resolution is None else _owed(resolution)
+        pending = None if resolution is None else abandonment_owes(resolution)
         if resolution is not None and pending is None:
             reporter.event("stale_run_unsettled", run_id=rdir.name,
                            reason=f"its abandonment record in {rdir / 'summary.json'} is "

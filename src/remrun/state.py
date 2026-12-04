@@ -1240,6 +1240,17 @@ def abandonment(summary: object) -> dict[str, Any] | None:
     return resolution
 
 
+def abandonment_owes(resolution: dict[str, Any]) -> list[str] | None:
+    """What an abandonment record still owes, its ``pending``; None when that is not a
+    list of names, so nothing may act on the record or remove it."""
+    pending = resolution.get("pending")
+    if pending is None:
+        return []
+    if not isinstance(pending, list) or not all(isinstance(item, str) for item in pending):
+        return None
+    return list(pending)
+
+
 def abandoned_at(summary: object) -> datetime | None:
     """When remrun abandoned the run whose summary this is; ``None`` if it did not."""
     resolution = abandonment(summary)
@@ -1376,8 +1387,11 @@ def prune_state(
         age_days = (now - ts).days if ts else None
         summary = read_json(d / "summary.json")
         resolution = abandonment(summary)
-        if resolution is not None and resolution.get("pending"):
-            continue  # what abandoning still owes is retried from this record
+        owes = None if resolution is None else abandonment_owes(resolution)
+        if resolution is not None and (owes is None or owes):
+            # What abandoning still owes is retried from this record, and a malformed
+            # one (reported by the sweeps) is kept for repair.
+            continue
         failed = run_is_failed(summary)
 
         delete_whole = False
