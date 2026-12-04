@@ -1587,10 +1587,10 @@ def _abandon_note() -> str:
     """Says that nobody needs to settle a fence: remrun settles it once it expires."""
     days = load_retention(load_config()).abandon_unresolved_days
     return (
-        f". Nothing needs deciding: once the run has been unresolved for {days} days, remrun "
-        "abandons it by itself and delivers nothing, unless its job is seen still running; "
-        f"a durable run whose target cannot say waits {2 * days} days. The steps above only "
-        "settle it sooner"
+        f". Nothing needs deciding: once the run has been unresolved for {days} days, or "
+        f"{2 * days} days if it is durable, remrun abandons it by itself and delivers "
+        "nothing, unless its job is seen running. Until then `remrun resume` finalizes a "
+        "durable run and delivers its result, and the steps above settle any run sooner"
     )
 
 
@@ -1601,7 +1601,7 @@ def _report_unknown_completion_hazard(
     wait_for_live_owner: bool = False,
 ) -> dict[str, object] | None:
     """Report and return a hazard that blocks this project, once one that has expired
-    is abandoned (``_abandon_if_expired``).
+    is settled (``_settle_fence``).
 
     With ``wait_for_live_owner``, a hazard owned by a run that still holds this
     project's lock with a running pid is the in-progress run's own fence: the
@@ -2504,11 +2504,16 @@ def _registry_shows_running(
     except (TransportError, OSError, ValueError):
         return False
     jobs = payload.get("jobs") if isinstance(payload, dict) else None
+    # The identity the run registered under, encoded as the registry records it: a
+    # raw name such as ``worker one`` is stored as ``worker_one``. Only these fields
+    # are compared, so the command is a placeholder.
+    mine = JobObservation.for_command(
+        job_id=run_id, project=project_id, target=target, phase="command", command=["-"],
+    ).payload()
+    keys = ("job_id", "project", "target", "source_controller")
     return any(
         isinstance(job, dict) and job.get("state") == "RUNNING"
-        and job.get("job_id") == observed_job_id(run_id)
-        and job.get("project") == observed_project_id(project_id)
-        and job.get("target") == target and job.get("source_controller") == controller_label()
+        and all(job.get(key) == mine[key] for key in keys)
         for job in jobs or ()
     )
 
@@ -2721,9 +2726,8 @@ def _settle_pending(
     later sweep (the prune after a run, ``clean``, ``resume``, ``cancel`` or
     ``resolve-unknown`` of the run, and the pass before talking to the admission
     coordinator) until it is done; without ``network``, only a grant whose ledger is on
-    this device is released. Each attempt is timed, so a bounded sweep tries the least
-    recently tried first. ``end_confirmed`` records an operator's word that the command
-    ended. The run is owned (``_owning_lock``) meanwhile; a busy owner leaves it.
+    this device is released. ``end_confirmed`` records an operator's word that the
+    command ended. The run is owned (``_owning_lock``) meanwhile; a busy owner leaves it.
     """
     config = config or load_config()
     summary_path = run_dir(run_id) / "summary.json"
@@ -2764,8 +2768,6 @@ def _settle_pending(
         if "release_grant" in pending and (
             grant is None or network or _grant_is_local(grant, config)
         ):
-            resolution["release_tried_at"] = utc_now_iso()
-            write_json(summary_path, summary, durable=True)
             if grant is None or _grant_released(run_id, grant) or _release_bound_grant(
                 grant, project_id, target, run_id, reporter, config
             ):
@@ -2779,8 +2781,7 @@ def _settle_pending(
 
 
 def _owed_releases() -> list[str]:
-    """Abandoned runs on this controller still owing a grant release, least recently
-    tried first."""
+    """Abandoned runs on this controller still owing a grant release, in run-id order."""
     runs_root = default_state_root() / "runs"
     owed = []
     for rdir in sorted(runs_root.iterdir()) if runs_root.is_dir() else ():
@@ -2789,30 +2790,74 @@ def _owed_releases() -> list[str]:
         except (OSError, ValueError):
             continue
         if resolution is not None and "release_grant" in (resolution.get("pending") or []):
-            owed.append((str(resolution.get("release_tried_at") or ""), rdir.name))
-    return [run_id for _tried, run_id in sorted(owed)]
+            owed.append(rdir.name)
+    return owed
+
+
+def _in_turn(kind: str, names: list[str], limit: int) -> list[str]:
+    """Up to ``limit`` of ``names``, in sorted order from just after the last one the
+    previous bounded pass of this ``kind`` took, wrapping around.
+
+    The place is saved before any attempt is made, so a name whose attempt is refused
+    (its run's lock is busy) or fails still gives up its turn: each name is reached
+    within ``len(names) / limit`` passes. Any text in the place file is a place in the
+    order; like the rest of the controller's state it is safe to delete.
+    """
+    ordered = sorted(set(names))
+    if len(ordered) <= limit:
+        return ordered
+    place = default_state_root() / "settle-turns" / kind
+    try:
+        after = place.read_text(encoding="utf-8", errors="replace").strip()
+    except FileNotFoundError:
+        after = ""
+    start = next((i for i, name in enumerate(ordered) if name > after), 0)
+    turn = (ordered[start:] + ordered[:start])[:limit]
+    write_text_atomic(place, turn[-1])
+    return turn
 
 
 def _settle_before_admission(reporter: Reporter, config, *, limit: int = 8) -> None:  # noqa: ANN001
     """Before talking to the admission coordinator anyway, settle up to ``limit`` expired
-    fences whose runs hold grants, then retry up to ``limit`` owed grant releases, least
-    recently tried first, so a stale grant cannot outlast the next declared run or
-    `remrun admit`. Never raises: the caller's own admission comes first."""
+    fences whose runs hold grants, then retry up to ``limit`` owed grant releases, so a
+    stale grant cannot outlast the next declared run or `remrun admit`.
+
+    Only fences old enough to settle (``_settles_after``) count toward the limit, and each
+    bounded list is taken in turn (``_in_turn``), so runs whose locks stay busy, or whose
+    attempts keep failing, never keep the rest from theirs. Never raises: the caller's
+    own admission comes first.
+    """
+    now = datetime.now(timezone.utc)
     try:
-        settled = 0
+        days = load_retention(config).abandon_unresolved_days
+        due: dict[str, tuple[dict[str, Any], bool]] = {}
         for fence, per_run in unknown_completion_fences():
-            if settled >= limit:
-                break
-            _summary, grant, problem = _settle_records(
-                str(fence["run_id"]), str(fence["project_id"]), str(fence["target"]))
-            if grant is None or problem is not None:
+            run_id = str(fence["run_id"])
+            age = fence_age(fence, now)
+            if age is None or age < _settles_after(run_id, days)[1]:
                 continue
-            settled += 1
-            _settle_fence(fence, per_run=per_run, reporter=reporter, config=config)
-        for run_id in _owed_releases()[:limit]:
-            _settle_pending(run_id, reporter, config, network=True)
+            _summary, grant, problem = _settle_records(
+                run_id, str(fence["project_id"]), str(fence["target"]))
+            if grant is not None and problem is None:
+                due[run_id] = (fence, per_run)
+        fences = _in_turn("fences", list(due), limit)
+        releases = _in_turn("releases", _owed_releases(), limit)
     except Exception as exc:  # noqa: BLE001
         reporter.event("stale_run_unsettled", reason=f"settling before admission: {exc}")
+        return
+    for run_id in fences:
+        fence, per_run = due[run_id]
+        try:
+            _settle_fence(fence, per_run=per_run, reporter=reporter, config=config, now=now)
+        except Exception as exc:  # noqa: BLE001
+            reporter.event("stale_run_unsettled", run_id=run_id,
+                           reason=f"settling before admission: {exc}")
+    for run_id in releases:
+        try:
+            _settle_pending(run_id, reporter, config, network=True)
+        except Exception as exc:  # noqa: BLE001
+            reporter.event("stale_run_unsettled", run_id=run_id,
+                           reason=f"settling before admission: {exc}")
 
 
 def _settle_expired(
@@ -6482,13 +6527,46 @@ def cmd_resume(args: argparse.Namespace, reporter: Reporter) -> int:
     if _abandoned_run(args.run_id) is not None:
         return _report_abandoned(args.run_id, reporter)
     plan, record, rdir, summary_path, config = _load_resume_plan(args.run_id)
-    # Everything after the plan owns the run, as settling an expired fence does, so
-    # neither acts on a decision the other has overtaken.
+    code = _finalized_exit_code(plan, args.run_id, summary_path)
+    if code is not None:
+        # Nothing is left to write, so no lock is taken: another live run of the
+        # project cannot make this answer fail.
+        reporter.event("durable_already_finalized", run_id=args.run_id, exit_code=code)
+        return code
+    # Everything else owns the run, as settling an expired fence does, so neither acts
+    # on a decision the other has overtaken.
     lock = _run_lock(plan, args.run_id, reporter, adopt_dead_run=True).acquire()
     try:
         return _resume_owned(args, reporter, plan, record, rdir, summary_path, config)
     finally:
         lock.release()
+
+
+def _finalized_exit_code(plan: RunPlan, run_id: str, summary_path: Path) -> int | None:
+    """The saved exit code of a run whose receipt leaves `resume` nothing to write:
+    complete and terminal, its target record cleaned up, no private tree removal
+    outstanding, its grant released, and no fence naming it. Read without any lock;
+    None whenever anything is left, unreadable or malformed."""
+    try:
+        summary = read_json(summary_path)
+        if not (isinstance(summary, dict) and summary.get("completion_state") == "complete"
+                and summary.get("terminal") is True
+                and summary.get("durable_cleanup_complete") is True):
+            return None
+        code, work = summary.get("exit_code"), summary.get("work")
+        if (isinstance(code, bool) or not isinstance(code, int)
+                or (isinstance(work, dict)
+                    and work.get("state") in {"pending_removal", "remove_failed"})
+                or (plan.admission is not None and not _grant_released(run_id, plan.admission))):
+            return None
+        project_id = plan.project.project_id
+        if (read_unknown_completion_hazard(project_id) or {}).get("run_id") == run_id or (
+            read_unknown_completion_hazard(project_id, run_id=run_id) is not None
+        ):
+            return None
+    except (OSError, ValueError, UnknownCompletionHazardError):
+        return None
+    return code
 
 
 def _resume_owned(
@@ -6868,7 +6946,8 @@ def cmd_resolve_unknown(args: argparse.Namespace, reporter: Reporter) -> int:
             return _report_abandoned(args.run_id, reporter, owned=True, end_confirmed=True)
         summary_path, summary, project_id, hazard, per_run = _resolve_lookup(args.run_id)
         existing = summary.get("unknown_resolution")
-        if abandonment(summary) is not None:
+        half_settled = abandonment(summary) is not None
+        if half_settled:
             # Abandoned while its fence stood (a settle that stopped half way): the
             # operator confirms the end, and what abandoning still owes stays recorded.
             existing["end"] = CONFIRMED_END
@@ -6884,7 +6963,11 @@ def cmd_resolve_unknown(args: argparse.Namespace, reporter: Reporter) -> int:
             raise UnknownCompletionHazardError(
                 f"unknown-completion hazard changed while resolving run {args.run_id!r}"
             )
-        _release_confirmed_ended(args.run_id, str(hazard["target"]), reporter)
+        if half_settled:
+            # Its grant is paid as settling pays it: only one the ledger binds to the run.
+            _settle_pending(args.run_id, reporter, network=True, owned=True)
+        else:
+            _release_confirmed_ended(args.run_id, str(hazard["target"]), reporter)
     finally:
         lock.release()
     reporter.event(
@@ -6973,10 +7056,11 @@ def cmd_clean(args: argparse.Namespace, reporter: Reporter) -> int:
         return EXIT_OK if done else EXIT_INFRA
     if args.target is not None or args.forget_target is not None or args.include_unmarked:
         raise ValueError("--target, --forget-target and --include-unmarked apply only with --work")
+    older_than_days = _parse_days(args.older_than)  # refused before anything is settled
     abandoned = _settle_expired(reporter, config, probe=True, dry_run=args.dry_run)
     report = prune_state(
         policy,
-        older_than_days=_parse_days(args.older_than),
+        older_than_days=older_than_days,
         keep=args.keep,
         dry_run=args.dry_run,
     )

@@ -335,6 +335,36 @@ def test_complete_result_logs_and_pullback_finalize_exactly_once(
     assert pullbacks == 1
 
 
+def test_resume_of_a_finalized_run_answers_without_taking_its_lock(
+    durable_env, monkeypatch, capsys
+):
+    """A run whose receipt leaves nothing to write (complete, terminal, its target
+    record removed, no fence) is only read: another live run holding the project's lock
+    cannot make `resume` fail to report its exit code. A receipt that still owes a step
+    takes the lock as before, so it waits its turn."""
+    holder = _install_fake(monkeypatch)
+    assert main(["run", "--durable", "TEST", "--", sys.executable, "-c",
+                 "import sys; sys.exit(7)"]) == 7
+    run_id = _only_run_id(durable_env["state"])
+    summary_path = durable_env["state"] / "runs" / run_id / "summary.json"
+    finalized = summary_path.read_bytes()
+    live = ProjectLock("proj1", "TEST", run_id="another-run").acquire()
+    try:
+        assert main(["resume", run_id]) == 7
+        assert summary_path.read_bytes() == finalized
+        assert "durable_already_finalized" in capsys.readouterr().err
+
+        owing = json.loads(finalized)
+        del owing["durable_cleanup_complete"]  # the target record is still to remove
+        summary_path.write_text(json.dumps(owing), encoding="utf-8")
+        assert main(["resume", run_id]) == EXIT_INTERNAL
+        assert "locked" in capsys.readouterr().err
+    finally:
+        live.release()
+    assert main(["resume", run_id]) == 7
+    assert holder["transport"].cleanup_calls == 2
+
+
 def test_a_labelled_durable_run_resumes_with_its_recorded_reason_and_label(
     durable_env, monkeypatch, capsys
 ):

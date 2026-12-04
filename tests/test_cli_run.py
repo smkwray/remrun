@@ -1122,7 +1122,8 @@ def test_an_unexpired_unknown_completion_still_blocks_and_says_when_it_expires(e
     err = capsys.readouterr().err
     assert "unknown_completion_hazard" in err and "stale_run" not in err
     assert f"remrun resolve-unknown {OLD_RUN} --confirmed-ended" in err
-    assert "once the run has been unresolved for 7 days, remrun abandons it by itself" in err
+    assert ("once the run has been unresolved for 7 days, or 14 days if it is durable, "
+            "remrun abandons it by itself") in err
     assert (fence.read_bytes(), summary_path.read_bytes()) == (fence_bytes, summary_bytes)
 
 
@@ -1483,9 +1484,9 @@ def test_a_stale_grant_is_settled_before_the_next_coordinator_contact(
     assert json.loads(summary_path.read_text())["unknown_resolution"]["pending"] == []
 
 
-def test_owed_releases_are_retried_least_recently_tried_first(env, monkeypatch, capsys):
-    """Each contact retries a bounded batch; releases that keep failing go to the back,
-    so they never starve one that would succeed."""
+def test_owed_releases_that_keep_failing_never_starve_the_rest(env, monkeypatch, capsys):
+    """Each contact retries a bounded batch, taken in turn: releases that keep failing
+    give up their place, so they never starve one that would succeed."""
     released: list[str] = []
     offline = {"now": False, "refuse": set()}
     _fake_coordinator(monkeypatch, released, offline)
@@ -1508,6 +1509,167 @@ def test_owed_releases_are_retried_least_recently_tried_first(env, monkeypatch, 
     assert main(["admit", "list"]) == EXIT_OK
 
     assert released == [f"req-{runs[8]}"]
+
+
+def _granted_run(env: dict, run_id: str, *, days: float, abandoned: bool = False) -> Path:
+    """An untransferred run of proj1 on LOCAL_SIM holding grant ``req-<run_id>``: fenced
+    ``days`` ago, or, with ``abandoned``, already settled and still owing the release."""
+    summary = {
+        "run_id": run_id, "project_id": "proj1", "completion_state": "unknown",
+        "plan": {"project": {"project_id": "proj1"}, "target": {"name": "LOCAL_SIM"},
+                 "admission": {"request_id": f"req-{run_id}", "coordinator": "COORD"}},
+    }
+    if abandoned:
+        summary.update(completion_state="abandoned", terminal=True, unknown_resolution={
+            "action": "abandoned", "resolved_at": _days_ago(1), "end": "controller gone",
+            "pending": ["release_grant"], "project_id": "proj1", "target": "LOCAL_SIM",
+            "mode": "none"})
+    else:
+        write_unknown_completion_hazard("proj1", "LOCAL_SIM", run_id, per_run=True,
+                                        created_at=_days_ago(days))
+    path = env["state"] / "runs" / run_id / "summary.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(summary), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("ahead", ["unexpired-fences", "busy-fences", "busy-releases"])
+def test_the_pass_before_admission_reaches_every_stale_grant_in_turn(
+    env, monkeypatch, capsys, ahead
+):
+    """The pass before each coordinator contact is bounded, so what it cannot act on must
+    not use up its turns: fences too young to settle are not counted, and runs whose
+    locks stay busy give up their place. A stale grant sorted after eight of either is
+    released within two contacts."""
+    released: list[str] = []
+    _fake_coordinator(monkeypatch, released, {"now": False})
+    blockers = [f"20260101T0000{i:02d}Z-LOCAL_SIM-proj1-aaaaaa" for i in range(8)]
+    stale = "20260101T000100Z-LOCAL_SIM-proj1-bbbbbb"
+    held = []
+    for run_id in blockers:
+        if ahead == "unexpired-fences":
+            _granted_run(env, run_id, days=1)
+            continue
+        _granted_run(env, run_id, days=30, abandoned=ahead == "busy-releases")
+        # A live process drives each of these runs.
+        held.append(ProjectLock(state_module.run_lock_key("proj1", "none", run_id),
+                                "LOCAL_SIM", run_id=run_id).acquire())
+    summary_path = _granted_run(env, stale, days=30, abandoned=ahead == "busy-releases")
+    try:
+        assert main(["admit", "list"]) == EXIT_OK
+        assert main(["admit", "list"]) == EXIT_OK
+    finally:
+        for lock in held:
+            lock.release()
+
+    assert released == [f"req-{stale}"]
+    assert json.loads(summary_path.read_text())["unknown_resolution"]["pending"] == []
+
+
+def test_an_interrupted_settle_is_finished_by_the_next_attempt(env, monkeypatch, capsys):
+    """Settling stops part way when its process dies after recording the abandonment but
+    before clearing the fence. The next run the fence would refuse finishes the job on
+    that record, decided once: it clears the fence and releases the grant, bound to the
+    ledger, and runs."""
+    released: list[str] = []
+    _fake_coordinator(monkeypatch, released, {"now": False})
+    summary_path = _owing_grant(env, OLD_RUN, coordinator="COORD")
+    real_clear = cli_module.clear_unknown_completion_hazard
+
+    def dies(*args, **kwargs):  # noqa: ANN002, ANN003
+        raise KeyboardInterrupt  # the process is killed here
+
+    monkeypatch.setattr(cli_module, "clear_unknown_completion_hazard", dies)
+    assert main(["clean"]) == cli_module.EXIT_CANCELLED
+    monkeypatch.setattr(cli_module, "clear_unknown_completion_hazard", real_clear)
+    decided = json.loads(summary_path.read_text())["unknown_resolution"]
+    assert decided["pending"] == ["release_grant"] and released == []
+    assert unknown_completion_hazard_path("proj1").exists()
+
+    assert main(["run", "LOCAL_SIM", "--", "python", "-c", "open('ran.txt','w')"]) == EXIT_OK
+
+    assert (env["proj"] / "ran.txt").exists()
+    assert not unknown_completion_hazard_path("proj1").exists()
+    assert released == [f"req-{OLD_RUN}"]
+    finished = json.loads(summary_path.read_text())["unknown_resolution"]
+    decision = ("action", "reason", "end", "resolved_at", "mode")
+    assert [finished[key] for key in decision] == [decided[key] for key in decision]
+    assert finished["pending"] == []
+
+
+def test_resolve_unknown_of_a_half_settled_run_releases_only_a_grant_bound_to_it(
+    env, monkeypatch, capsys
+):
+    """A settle that stopped after recording the abandonment still owes the release it
+    recorded. `resolve-unknown` pays it as settling does: the coordinator reports this
+    request granted for another project, so it is left alone and reported."""
+    released: list[str] = []
+    _fake_coordinator(monkeypatch, released, {"now": False}, {f"req-{OLD_RUN}": {
+        "state": "granted", "device": "LOCAL_SIM", "root_project": "another-project"}})
+    summary_path = _owing_grant(env, OLD_RUN, coordinator="COORD")
+    real_clear = cli_module.clear_unknown_completion_hazard
+
+    def dies(*args, **kwargs):  # noqa: ANN002, ANN003
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_module, "clear_unknown_completion_hazard", dies)
+    assert main(["clean"]) == cli_module.EXIT_CANCELLED
+    monkeypatch.setattr(cli_module, "clear_unknown_completion_hazard", real_clear)
+    capsys.readouterr()
+
+    assert main(["resolve-unknown", OLD_RUN, "--confirmed-ended"]) == EXIT_OK
+
+    assert released == []
+    assert "stale_run_grant_unbound" in capsys.readouterr().err
+    assert not unknown_completion_hazard_path("proj1").exists()
+    resolution = json.loads(summary_path.read_text())["unknown_resolution"]
+    assert (resolution["end"], resolution["pending"]) == ("confirmed", [])
+
+
+def test_a_bad_older_than_is_refused_before_anything_is_settled(env, capsys):
+    """`clean --older-than` with a value that does not parse changes nothing: no fence
+    is settled on the way to refusing it."""
+    summary_path = _stale_run(env, OLD_RUN, days=30)
+    fence = unknown_completion_hazard_path("proj1")
+    fence_bytes, summary_bytes = fence.read_bytes(), summary_path.read_bytes()
+
+    assert main(["clean", "--older-than", "soon"]) != EXIT_OK
+
+    err = capsys.readouterr().err
+    assert "invalid --older-than value" in err and "stale_run_abandoned" not in err
+    assert (fence.read_bytes(), summary_path.read_bytes()) == (fence_bytes, summary_bytes)
+
+
+def test_a_run_seen_running_under_an_encoded_target_name_is_kept(env, monkeypatch, capsys):
+    """The job registry records names in its own safe encoding: a target configured as
+    `lab/win` registers its jobs as `lab_win`. A row for exactly this run, compared in
+    that encoding, keeps the run however old its fence; missing it would abandon a
+    command that is still running."""
+    devices = env["remrun_root"] / "config" / "devices.toml"
+    devices.write_text(devices.read_text(encoding="utf-8") + (
+        '\n[devices."lab/win"]\nenabled = true\nrole = "simulation"\nkind = "local-sim"\n'
+        'os = "posix"\nobserve_jobs = true\n'
+        f'project_root = "{posix(env["remote_proj"].parent)}"\n'
+        f'state_root = "{posix(env["state"])}"\n'
+    ), encoding="utf-8")
+    write_unknown_completion_hazard("proj1", "lab/win", OLD_RUN, per_run=True,
+                                    created_at=_days_ago(30))
+    rows = [{"job_id": OLD_RUN, "project": "proj1", "target": "lab_win", "state": "RUNNING",
+             "source_controller": cli_module.controller_label(), "phase": "command"}]
+
+    class Registry:
+        def query_observed_jobs(self, **_kwargs):  # noqa: ANN003, ANN201
+            return {"status": "ok", "jobs": list(rows)}
+
+    monkeypatch.setattr(cli_module, "make_transport", lambda device: Registry())
+
+    assert main(["clean"]) == EXIT_OK
+    assert read_unknown_completion_hazard("proj1", run_id=OLD_RUN) is not None
+    assert "lab/win's job registry shows its command running" in capsys.readouterr().err
+
+    rows.clear()
+    assert main(["clean"]) == EXIT_OK
+    assert read_unknown_completion_hazard("proj1", run_id=OLD_RUN) is None
 
 
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):

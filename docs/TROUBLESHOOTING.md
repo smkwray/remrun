@@ -40,7 +40,7 @@ The run stops with exit `5` and a `push_guard` record. The push would exceed `[t
 
 "already locked". Another run of the project is still running on this controller. Wait for it, or pass `--wait-lock SECONDS`. A lock whose process is still alive is correct; do not delete it. A lock left by a killed run is removed automatically when that is safe (see "The project lock" in [USAGE.md](USAGE.md#the-project-lock)).
 
-Exit `4` after a dropped connection. The remote command may still be running. Do not retry a command that changes files. Check the target's processes or outputs, then run `remrun resolve-unknown <run_id> --confirmed-ended`; for a durable run, try `remrun resume <run_id>` first. If nobody does, remrun abandons the run by itself after 7 days (`[logging] abandon_unresolved_after_days`) and the project runs again, unless its job is seen still running; a durable run whose target cannot say waits twice that. See [USAGE.md](USAGE.md#when-completion-is-unknown).
+Exit `4` after a dropped connection. The remote command may still be running. Do not retry a command that changes files. Check the target's processes or outputs, then run `remrun resolve-unknown <run_id> --confirmed-ended`; for a durable run, try `remrun resume <run_id>` first. If nobody does, remrun abandons the run by itself after 7 days (`[logging] abandon_unresolved_after_days`), or 14 for a durable run, and the project runs again, unless its job is seen running. See [USAGE.md](USAGE.md#when-completion-is-unknown).
 
 A script timed out waiting for remrun. The local remrun process and the remote command may both still be running. Confirm the local process has ended before starting another run of the project, or use `--wait-lock`.
 

@@ -185,11 +185,10 @@ reports its result and the lease stays. Copy the outputs you need from the saved
 conflict copy (each `postrun_conflict` event gives its path) or from the retained tree
 (named in the `output_lease_kept` guidance), then release the lease with
 `remrun resolve-unknown RUN_ID --confirmed-ended`. A lease nobody releases is abandoned
-after `[logging] abandon_unresolved_after_days`, like any unresolved run
-([USAGE.md](USAGE.md#when-completion-is-unknown)); its outputs are not delivered, and its
-retained tree is then pruned like any other, counted from the abandonment, which its
-own record keeps. Leased paths are compared ignoring case and
-Unicode normalization.
+after `[logging] abandon_unresolved_after_days`, or twice that for a durable run, like any
+unresolved run ([USAGE.md](USAGE.md#when-completion-is-unknown)); its outputs are not
+delivered, and its retained tree is then pruned like any other. Leased paths are compared
+ignoring case and Unicode normalization.
 
 Requirements and limits: the target needs `git` on its `PATH`, and the project root must
 be the top level of its Git repository. Submodules are refused, and Git LFS content is not

@@ -890,8 +890,8 @@ class ProjectLock:
                 f"unknown-completion hazard for run {hazard['run_id']} is recorded; "
                 "prove that command ended, then `remrun resolve-unknown "
                 f"{hazard['run_id']} --confirmed-ended`, or leave it: remrun abandons it "
-                "by itself once `[logging] abandon_unresolved_after_days` have passed, "
-                "unless it is a durable job still running"
+                "by itself once `[logging] abandon_unresolved_after_days` have passed "
+                "(twice that for a durable run), unless its job is seen running"
             )
         except UnknownCompletionHazardError as exc:
             hazard, hazard_note = {"run_id": None}, str(exc)
