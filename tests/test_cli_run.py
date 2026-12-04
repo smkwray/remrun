@@ -1122,8 +1122,9 @@ def test_an_unexpired_unknown_completion_still_blocks_and_says_when_it_expires(e
     err = capsys.readouterr().err
     assert "unknown_completion_hazard" in err and "stale_run" not in err
     assert f"remrun resolve-unknown {OLD_RUN} --confirmed-ended" in err
-    assert ("once the run has been unresolved for 7 days, or 14 days if it is durable, "
-            "remrun abandons it by itself") in err
+    assert ("once the run has been unresolved for 7 days, or 14 days if it is durable (28 "
+            "while its target's job registry cannot be read), remrun abandons it by "
+            "itself") in err
     assert (fence.read_bytes(), summary_path.read_bytes()) == (fence_bytes, summary_bytes)
 
 

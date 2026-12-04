@@ -1372,24 +1372,26 @@ def _detached_durable_run(durable_env, monkeypatch, *, days: float):
     return transports, run_id, fence, status_reads
 
 
-def test_a_durable_run_settles_at_twice_the_age_without_asking_its_target(
+def test_a_durable_run_settles_at_twice_the_age_once_its_registry_shows_no_job(
     durable_env, monkeypatch, capsys
 ):
-    """A durable run nobody resumed settles at twice the age even though its target still
-    holds the job: settling never reads durable status, delivers nothing and removes
-    nothing on the target. Afterwards resume, cancel and resolve-unknown report the
-    abandonment instead of failing."""
+    """A durable run nobody resumed settles at twice the age once its target's job
+    registry, read in full, shows no such job running: settling never reads durable
+    status, delivers nothing and removes nothing on the target. Afterwards resume,
+    cancel and resolve-unknown report the abandonment instead of failing."""
     state = durable_env["state"]
     transports, run_id, _fence, status_reads = _detached_durable_run(
         durable_env, monkeypatch, days=14)
     fake = transports["TEST"]
+    monkeypatch.setattr(fake, "query_observed_jobs",
+                        lambda **_kwargs: {"status": "ok", "jobs": []})
     pullbacks = _counted_pullbacks(monkeypatch)
     capsys.readouterr()
 
     assert main(["run", "OTHER", "--", *LONG_JOB]) == EXIT_OK
 
     err = capsys.readouterr().err
-    assert "stale_run_abandoned" in err and "is not seen running" in err
+    assert "stale_run_abandoned" in err and "registry shows it not running" in err
     assert _project_fences(state) == []
     assert status_reads == [] and fake.cleanup_calls == 0
     assert pullbacks == [1]  # only the new run's own pullback
@@ -1453,13 +1455,13 @@ def test_a_durable_fence_expires_exactly_at_twice_the_configured_age(
     assert _project_fences(durable_env["state"]) == []
 
 
-def test_the_prune_after_a_run_settles_expired_runs_without_contacting_a_target(
+def test_the_prune_after_a_run_never_contacts_a_target(
     durable_env, monkeypatch, capsys
 ):
-    """The prune after a run needs no other device to settle a run whose target does not
-    observe its jobs: an untransferred run that was not durable settles at the configured
-    age, its controller being provably gone, and a durable one at twice it. Neither the
-    target's durable status nor its registry is read."""
+    """The prune after a run needs no other device to settle a run that is not durable on
+    a target that does not observe its jobs: its controller is provably gone. A durable
+    run needs its target's job registry, so the prune leaves it to `clean` or to a run
+    its fence refuses; neither the target's durable status nor its registry is read."""
     state = durable_env["state"]
     _set_transfer_mode(durable_env, "none")
     durable_env["remote_project"].mkdir()
@@ -1487,12 +1489,9 @@ def test_the_prune_after_a_run_settles_expired_runs_without_contacting_a_target(
     assert main(["run", "OTHER", "--", *LONG_JOB]) == EXIT_OK
 
     assert contacts == []
-    assert _run_fences(state) == set()
-    err = capsys.readouterr().err
-    assert f"stale_run_abandoned run_id={plain}" in err
-    assert f"stale_run_abandoned run_id={durable_run}" in err
+    assert _run_fences(state) == {durable_run}
+    assert f"stale_run_abandoned run_id={plain}" in capsys.readouterr().err
     assert _summary(state, plain)["unknown_resolution"]["end"] == "controller gone"
-    assert _summary(state, durable_run)["unknown_resolution"]["end"] == "assumed after 2x"
     assert fake.cleanup_calls == 0
 
 
@@ -1547,14 +1546,14 @@ def test_cancel_refuses_while_a_settle_holds_the_run_and_stops_nothing(
     fake, run_id, _fence = _expired_untransferred_durable_run(durable_env, monkeypatch, days=30)
     monkeypatch.setattr(cli, "DURABLE_CANCEL_PENDING_SECONDS", 0.0)
     cancelled: list[int] = []
-    real_check = cli._registry_shows_running
+    real_check = cli._registry_answer
 
     def cancel_meanwhile(*args, **kwargs):  # noqa: ANN002, ANN003
         if not cancelled:
             cancelled.append(main(["cancel", run_id]))
         return real_check(*args, **kwargs)
 
-    monkeypatch.setattr(cli, "_registry_shows_running", cancel_meanwhile)
+    monkeypatch.setattr(cli, "_registry_answer", cancel_meanwhile)
     capsys.readouterr()
 
     assert main(["clean"]) == EXIT_OK
@@ -1564,6 +1563,85 @@ def test_cancel_refuses_while_a_settle_holds_the_run_and_stops_nothing(
     assert "cancel_handed_off" not in err and fake.cancel_calls == []
 
 
+def _clock_ahead(monkeypatch, days: float) -> None:  # noqa: ANN001
+    """Make remrun's clock read ``days`` later than now."""
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):  # noqa: ANN001, ANN206
+            return datetime.now(tz) + timedelta(days=days)
+
+    monkeypatch.setattr(cli, "datetime", Later)
+
+
+def _registered_row(durable_env, run_id: str) -> dict:
+    """The RUNNING row a durable launch registers on its target for ``run_id``."""
+    record = json.loads((durable_env["state"] / "runs" / run_id / "durable.json").read_text(
+        encoding="utf-8"))
+    return {"job_id": run_id, "project": "proj1", "target": "TEST", "state": "RUNNING",
+            "source_controller": record["controller"], "phase": "command"}
+
+
+@pytest.mark.parametrize("registry", ["failing for now", "observe_jobs off"])
+def test_a_durable_job_still_running_keeps_its_fence_past_twice_the_age(
+    durable_env, monkeypatch, capsys, registry
+):
+    """A durable run that detached normally, 15 days on, while its target still runs the
+    job. Its launch registered the job whether or not the target observes runs, so the
+    registry is asked either way, and a registry that cannot be read for now proves
+    nothing: the fence stays, and the next ordinary run of the project is still kept
+    out of the checkout the job is working in."""
+    fake, run_id = _detached_run(durable_env, monkeypatch)
+    (fence,) = _project_fences(durable_env["state"])
+    row = _registered_row(durable_env, run_id)
+    if registry == "failing for now":
+        devices = durable_env["state"].parent / "remrun" / "config" / "devices.toml"
+        devices.write_text(devices.read_text(encoding="utf-8").replace(
+            "[devices.TEST]\n", "[devices.TEST]\nobserve_jobs = true\n"), encoding="utf-8")
+
+        def unreadable(**_kwargs):  # noqa: ANN003, ANN202
+            raise TransportError("injected connection loss during observer query")
+
+        monkeypatch.setattr(fake, "query_observed_jobs", unreadable)
+    else:
+        monkeypatch.setattr(fake, "query_observed_jobs",
+                            lambda **_kwargs: {"status": "ok", "jobs": [row]})
+    _clock_ahead(monkeypatch, 15)
+    fence_bytes = fence.read_bytes()
+
+    assert main(["clean"]) == EXIT_OK
+    assert main(["run", "TEST", "--", *LONG_JOB]) == EXIT_INTERNAL
+
+    assert fence.read_bytes() == fence_bytes
+    assert "stale_run_abandoned" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("days", "registry", "end"), [
+    (29, "unreadable", "assumed after 4x, registry unavailable"),
+    (15, "read, no such job", "assumed after 2x"),
+])
+def test_a_durable_run_settles_at_4x_if_its_registry_stays_unreadable(
+    durable_env, monkeypatch, capsys, days, registry, end
+):
+    """A target that never answers must not keep a run fenced forever: past four times
+    the age the run settles, its end recorded as assumed with the registry unavailable.
+    A registry read in full with no row for the job still settles it at twice the age."""
+    fake, run_id = _detached_run(durable_env, monkeypatch)
+    if registry == "unreadable":
+        def unreadable(**_kwargs):  # noqa: ANN003, ANN202
+            raise TransportError("injected: target gone")
+
+        monkeypatch.setattr(fake, "query_observed_jobs", unreadable)
+    else:
+        monkeypatch.setattr(fake, "query_observed_jobs",
+                            lambda **_kwargs: {"status": "ok", "jobs": []})
+    _clock_ahead(monkeypatch, days)
+
+    assert main(["clean"]) == EXIT_OK
+
+    assert _project_fences(durable_env["state"]) == []
+    assert _summary(durable_env["state"], run_id)["unknown_resolution"]["end"] == end
+
+
 def test_settling_owns_the_run_so_a_recovery_cannot_start_meanwhile(
     durable_env, monkeypatch, capsys
 ):
@@ -1571,7 +1649,7 @@ def test_settling_owns_the_run_so_a_recovery_cannot_start_meanwhile(
     it is deciding cannot take the run and finalize it too."""
     fake, run_id, fence = _expired_untransferred_durable_run(durable_env, monkeypatch, days=14)
     resumed: list[bool] = []
-    real_check = cli._registry_shows_running
+    real_check = cli._registry_answer
 
     def resume_starts_meanwhile(*args, **kwargs):  # noqa: ANN002, ANN003
         if not resumed:
@@ -1584,7 +1662,7 @@ def test_settling_owns_the_run_so_a_recovery_cannot_start_meanwhile(
                 resumed.append(True)
         return real_check(*args, **kwargs)
 
-    monkeypatch.setattr(cli, "_registry_shows_running", resume_starts_meanwhile)
+    monkeypatch.setattr(cli, "_registry_answer", resume_starts_meanwhile)
 
     assert main(["clean"]) == EXIT_OK
 
@@ -1632,9 +1710,10 @@ def test_resume_finalizing_a_checkpoint_keeps_a_concurrent_settle_out(
 
 
 def test_a_dry_run_clean_contacts_no_target(durable_env, monkeypatch, capsys):
-    """`clean --dry-run` changes nothing anywhere and reads no durable target: helpers
-    are installed and state roots made by the calls themselves. An expired durable run
-    whose target does not observe its jobs is listed as abandonable."""
+    """`clean --dry-run` changes nothing anywhere and contacts no target: helpers are
+    installed and state roots made by the calls themselves. An expired durable run,
+    which only its target's job registry can let settle, is listed as needing that
+    live check."""
     fake, run_id, fence = _expired_untransferred_durable_run(durable_env, monkeypatch, days=30)
     status_reads: list[str] = []
     monkeypatch.setattr(fake, "durable_status",
@@ -1644,7 +1723,7 @@ def test_a_dry_run_clean_contacts_no_target(durable_env, monkeypatch, capsys):
     assert main(["clean", "--dry-run"]) == EXIT_OK
 
     assert status_reads == []
-    assert f"stale_run_abandonable run_id={run_id}" in capsys.readouterr().err
+    assert f"stale_run_needs_live_check run_id={run_id}" in capsys.readouterr().err
     assert fence.read_bytes() == fence_bytes
 
 

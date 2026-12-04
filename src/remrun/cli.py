@@ -1593,8 +1593,9 @@ def _abandon_note() -> str:
     days = load_retention(load_config()).abandon_unresolved_days
     return (
         f". Nothing needs deciding: once the run has been unresolved for {days} days, or "
-        f"{2 * days} days if it is durable, remrun abandons it by itself and delivers "
-        "nothing, unless its job is seen running. Until then `remrun resume` finalizes a "
+        f"{2 * days} days if it is durable ({4 * days} while its target's job registry cannot "
+        "be read), remrun abandons it by itself and delivers nothing, unless its job is "
+        "seen running. Until then `remrun resume` finalizes a "
         "durable run and delivers its result, and the steps above settle any run sooner"
     )
 
@@ -2524,9 +2525,12 @@ def _grant_released(run_id: str, grant: dict) -> bool:
 
 
 # How a settled run's end was established: its controller is provably gone (a run that
-# is not durable), it was assumed once a durable run stayed unresolved for twice
-# [logging] abandon_unresolved_after_days, or an operator confirmed it afterwards.
+# is not durable); it was assumed once a durable run stayed unresolved for twice
+# [logging] abandon_unresolved_after_days and its target's registry showed it not
+# running, or for four times that while the registry could not be read; or an operator
+# confirmed it afterwards.
 CONTROLLER_GONE, ASSUMED_END, CONFIRMED_END = "controller gone", "assumed after 2x", "confirmed"
+REGISTRY_UNAVAILABLE_END = "assumed after 4x, registry unavailable"
 
 
 def _grant_is_local(grant: dict, config) -> bool:  # noqa: ANN001
@@ -2537,16 +2541,20 @@ def _grant_is_local(grant: dict, config) -> bool:  # noqa: ANN001
     return not coordinator or (here is not None and here.name == coordinator)
 
 
-def _registry_shows_running(
+def _registry_answer(
     run_id: str, project_id: str, target: str, controller: str | None,
     config,  # noqa: ANN001
-    *, ask: bool,
-) -> bool | None:
-    """Whether ``target``'s job registry positively shows the run's command running.
+    *, ask: bool, durable: bool,
+) -> str | None:
+    """What ``target``'s job registry says about the run's command: ``running`` (an
+    exact RUNNING row), ``absent`` (the registry was read in full and has none) or
+    ``unknown`` (it could not be read, or only in part). None when ``ask`` is false and
+    there is a target to ask.
 
-    Only a target that observes its jobs can show that; for any other, and for a
-    registry that cannot be read, the answer is False: nothing shows it running.
-    Without ``ask``, a target that observes its jobs is not contacted: None.
+    A durable run's target is always asked, since launching a durable run registers its
+    job whether or not the target observes runs; a durable run on a target no longer
+    configured is ``unknown``. A run that is not durable registers only on a target that
+    observes its jobs (``observe_jobs``); any other has nothing to say about it.
 
     ``controller`` is the label the job registered under, as its durable record or
     fence saved it at launch, so renaming this controller since cannot hide the job.
@@ -2557,14 +2565,16 @@ def _registry_shows_running(
     fence; it never clears one.
     """
     device = config.devices.get(target)
-    if device is None or not job_observation_enabled(device):
-        return False
+    if not durable and (device is None or not job_observation_enabled(device)):
+        return "absent"
+    if device is None:
+        return "unknown"
     if not ask:
         return None
     try:
         payload = make_transport(device).query_observed_jobs(sample_interval=0.05, timeout=30.0)
     except (TransportError, OSError, ValueError):
-        return False
+        return "unknown"
     jobs = payload.get("jobs") if isinstance(payload, dict) else None
     # The identity the run registered under, encoded as the registry records it: a
     # raw name such as ``worker one`` is stored as ``worker_one``. Only these fields
@@ -2575,11 +2585,13 @@ def _registry_shows_running(
     ).payload()
     keys = ("job_id", "project", "target") + (
         ("source_controller",) if controller is not None else ())
-    return any(
+    if any(
         isinstance(job, dict) and job.get("state") == "RUNNING"
         and all(job.get(key) == mine[key] for key in keys)
-        for job in jobs or ()
-    )
+        for job in (jobs if isinstance(jobs, list) else ())
+    ):
+        return "running"
+    return "absent" if isinstance(jobs, list) and payload.get("status") == "ok" else "unknown"
 
 
 def _release_bound_grant(
@@ -2630,7 +2642,7 @@ def _settled_away(fence: dict[str, Any], **kwargs: Any) -> bool:
 
 def _launch_controller(run_id: str, fence: dict[str, Any], durable: bool) -> str | None:
     """The controller label a run's job registered under: a durable run's saved one,
-    else its fence's; None when neither was saved (``_registry_shows_running``)."""
+    else its fence's; None when neither was saved (``_registry_answer``)."""
     if durable:
         try:
             label = (read_json(_durable_record_path(run_dir(run_id))) or {}).get("controller")
@@ -2644,7 +2656,8 @@ def _launch_controller(run_id: str, fence: dict[str, Any], durable: bool) -> str
 def _settles_after(run_id: str, days: int) -> tuple[bool, timedelta]:
     """``(durable, age)``: how old a run's fence must be before settling may abandon it.
     ``days`` (``[logging] abandon_unresolved_after_days``) for a run that is not durable,
-    twice that for a durable one."""
+    twice that for a durable one, which waits on to four times that while its target's
+    job registry cannot be read (``_settle_fence``)."""
     durable = _durable_record_path(run_dir(run_id)).is_file()
     return durable, timedelta(days=2 * days if durable else days)
 
@@ -2666,20 +2679,23 @@ def _settle_fence(
     reclaim (``owned``: it holds the table guard, and every holder must be provably
     gone), ``clean``, the prune after a run and the pass before talking to the admission
     coordinator. Without ``probe`` (the reclaim and the prune) nothing that needs another
-    device is done: a target that observes its jobs is not asked, and a run whose grant
-    is on another device's ledger is left for a site that may contact it. Returns what
+    device is done: a target is not asked, so a durable run, or one on a target that
+    observes its jobs, is left for a site that may contact it, and so is a run whose
+    grant is on another device's ledger. Returns what
     was settled (with ``dry_run``, what would be), its ``fence_cleared`` included; None
     while the fence stands untouched.
 
     A run that is not durable is driven by its controller, so it settles once its fence
     is ``[logging] abandon_unresolved_after_days`` (1x) old: owning its lock proves that
-    controller gone. A durable run settles at 2x; before then, `remrun resume` finalizes
-    it and delivers its result. Settling never asks a target for durable status. The run
-    is owned first: its lock (``_owning_locks``) and its cancel lock are taken without
+    controller gone. A durable job outlives its controller: its run settles at 2x once
+    its target's job registry, read in full, shows it not running, and at 4x if the
+    registry cannot be read meanwhile; before then, `remrun resume` finalizes it and
+    delivers its result. Settling never asks a target for durable status. The run is
+    owned first: its lock (``_owning_locks``) and its cancel lock are taken without
     waiting, and a holder of either that is running, or not provably gone, keeps
-    everything. The fence is then read again
-    and only that exact record is settled. A ``RUNNING`` row for exactly this run in an
-    observing target's job registry keeps everything, at any age.
+    everything. The fence is then read again and only that exact record is settled. A
+    ``RUNNING`` row for exactly this run in its target's job registry
+    (``_registry_answer``) keeps everything, at any age.
 
     Settling writes the abandonment durably into the run's summary, with the grant
     release it owes, then clears the fence, then releases the grant through
@@ -2747,24 +2763,35 @@ def _settle_fence(
             return None
         # Asked again even when an interrupted settle already recorded its decision: the
         # fence still stands, and a job seen running now keeps it.
-        running = _registry_shows_running(
+        answer = _registry_answer(
             run_id, project_id, target, _launch_controller(run_id, fence, durable),
-            config, ask=probe and not dry_run)
-        if running is None:
+            config, ask=probe and not dry_run, durable=durable)
+        if answer is None:
             if dry_run:
                 reporter.event("stale_run_needs_live_check", **found)
             return None  # left for a site that may contact the target
-        if running:
+        if answer == "running":
             if not newly and not dry_run and _withdraw_abandonment(summary, resolution, run_id):
                 return kept(f"{target}'s job registry shows its command running; the "
                             "abandonment recorded for it is withdrawn")
             return kept(f"{target}'s job registry shows its command running")
+        # A durable job outlives its controller, so a registry that could not be read
+        # proves nothing: such a run waits until four times the age. A run that is not
+        # durable ends with its controller, which owning its lock proved gone.
+        unread = durable and answer == "unknown"
+        if unread and age < timedelta(days=4 * days):
+            return kept(f"{target}'s job registry could not be read; the run settles once it "
+                        f"can be, or once unresolved for {4 * days} days")
         if newly:
             if not probe and grant is not None and not _grant_is_local(grant, config):
                 return None  # its grant goes back through another device's ledger
-            if durable:
-                reason = (f"its durable job stayed unresolved for {2 * days} days and is not "
-                          "seen running")
+            if unread:
+                reason = (f"its durable job stayed unresolved for {4 * days} days and its "
+                          f"target's job registry could not be read")
+                end = REGISTRY_UNAVAILABLE_END
+            elif durable:
+                reason = (f"its durable job stayed unresolved for {2 * days} days and its "
+                          "target's job registry shows it not running")
                 end = ASSUMED_END
             else:
                 reason = "its controller is gone, and a command that is not durable " \
