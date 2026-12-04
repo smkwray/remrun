@@ -1817,6 +1817,33 @@ def test_a_grant_is_never_released_while_its_runs_fence_still_stands(
 
 
 @pytest.mark.parametrize("sweep", ["admit", "clean"])
+def test_a_malformed_fence_never_keeps_another_projects_stale_run_unsettled(
+    env, monkeypatch, capsys, sweep
+):
+    """A fence that does not parse keeps its own project fenced, but another project's
+    expired fence is still settled, so its grant goes back instead of waiting for a
+    repair that may never come. The bad bytes stay and are reported."""
+    released: list[str] = []
+    _fake_coordinator(monkeypatch, released, {"now": False})
+    _owing_grant(env, OLD_RUN, coordinator="COORD")
+    beside = "20260101T000000Z-LOCAL_SIM-proj2-dddddd"
+    write_unknown_completion_hazard("proj2", "LOCAL_SIM", beside, per_run=True,
+                                    created_at=_days_ago(30))
+    bad = unknown_completion_hazard_path("proj2")
+    bad.write_text("{torn", encoding="utf-8")
+
+    code = main(["admit", "list"] if sweep == "admit" else ["clean"])
+
+    assert released == [f"req-{OLD_RUN}"]
+    assert not unknown_completion_hazard_path("proj1").exists()
+    # The bad fence's own project stays fenced, its readable fences included.
+    assert unknown_completion_hazard_path("proj2", run_id=beside).exists()
+    assert bad.read_text(encoding="utf-8") == "{torn"
+    assert str(bad) in capsys.readouterr().err
+    assert code == (EXIT_OK if sweep == "admit" else EXIT_INTERNAL)
+
+
+@pytest.mark.parametrize("sweep", ["admit", "clean"])
 def test_a_malformed_fence_holds_only_its_own_projects_grant_releases(
     env, monkeypatch, capsys, sweep
 ):

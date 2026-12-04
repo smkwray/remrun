@@ -531,41 +531,58 @@ def per_run_completion_fences(
 
 def unknown_completion_fences(
     state_root: Path | None = None,
+    *,
+    errors: list[UnknownCompletionHazardError] | None = None,
 ) -> list[tuple[dict[str, Any], bool]]:
     """Every fence on this controller, validated, with whether it is per-run.
 
-    Bad bytes, or a record stored under another project's or run's name, raise.
+    Bad bytes, or a record stored under another project's or run's name, raise. Given
+    ``errors``, each such failure is collected there instead and every fence in that
+    project's folder is left out, so the project stays fenced (its own reads still fail
+    closed) while the other projects' fences are returned.
     """
     state_root = state_root or default_state_root()
     hazards_root = state_root / "hazards" / "project"
     if not hazards_root.exists():
         return []
-    fences: list[tuple[dict[str, Any], bool]] = []
+    found: list[tuple[str, dict[str, Any], bool]] = []
+    bad_folders: set[str] = set()
     paths = [(path, False) for path in sorted(hazards_root.glob("*/unknown.json"))]
     paths += [(path, True) for path in sorted(hazards_root.glob("*/runs/*.json"))]
     for path, per_run in paths:
+        folder = path.relative_to(hazards_root).parts[0]
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            raise UnknownCompletionHazardError(
-                f"unknown-completion hazard is unreadable at {path}: {type(exc).__name__}"
-            ) from exc
-        if not isinstance(data, dict) or not isinstance(data.get("project_id"), str):
-            raise UnknownCompletionHazardError(
-                f"unknown-completion hazard is malformed at {path}: missing project_id"
-            )
-        record = _validate_unknown_completion_hazard(
-            data, project_id=data["project_id"], path=path
+            found.append((folder, _listed_fence(path, per_run, state_root), per_run))
+        except UnknownCompletionHazardError as exc:
+            if errors is None:
+                raise
+            errors.append(exc)
+            bad_folders.add(folder)
+    return [(record, per_run) for folder, record, per_run in found if folder not in bad_folders]
+
+
+def _listed_fence(path: Path, per_run: bool, state_root: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise UnknownCompletionHazardError(
+            f"unknown-completion hazard is unreadable at {path}: {type(exc).__name__}"
+        ) from exc
+    if not isinstance(data, dict) or not isinstance(data.get("project_id"), str):
+        raise UnknownCompletionHazardError(
+            f"unknown-completion hazard is malformed at {path}: missing project_id"
         )
-        expected = unknown_completion_hazard_path(
-            record["project_id"], state_root, run_id=record["run_id"] if per_run else None
+    record = _validate_unknown_completion_hazard(
+        data, project_id=data["project_id"], path=path
+    )
+    expected = unknown_completion_hazard_path(
+        record["project_id"], state_root, run_id=record["run_id"] if per_run else None
+    )
+    if expected != path:
+        raise UnknownCompletionHazardError(
+            f"unknown-completion hazard is stored under the wrong project or run at {path}"
         )
-        if expected != path:
-            raise UnknownCompletionHazardError(
-                f"unknown-completion hazard is stored under the wrong project or run at {path}"
-            )
-        fences.append((record, per_run))
-    return fences
+    return record
 
 
 def fence_age(record: dict[str, Any], now: datetime) -> timedelta | None:

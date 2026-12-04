@@ -2911,13 +2911,12 @@ def _settle_before_admission(reporter: Reporter, config, *, limit: int = 8) -> N
     try:
         days = load_retention(config).abandon_unresolved_days
         due: dict[str, tuple[dict[str, Any], bool]] = {}
-        try:
-            fences_found = unknown_completion_fences()
-        except UnknownCompletionHazardError as exc:
-            # Its bytes stay, and every check of its project stays closed; owed releases
-            # of other runs (``_fence_names``) are still retried below.
+        # A fence that does not parse keeps its bytes and its project fenced; the other
+        # projects' fences are still settled, and owed releases retried, below.
+        errors: list[UnknownCompletionHazardError] = []
+        fences_found = unknown_completion_fences(errors=errors)
+        for exc in errors:
             reporter.event("stale_run_unsettled", reason=f"settling before admission: {exc}")
-            fences_found = []
         for fence, per_run in fences_found:
             run_id = str(fence["run_id"])
             age = fence_age(fence, now)
@@ -2957,14 +2956,12 @@ def _settle_expired(
 ) -> list[dict[str, object]]:
     """``_settle_fence`` for every fence on this controller, then ``_settle_pending``
     for every abandoned run that still owes a release. Bad fence bytes raise, once the
-    owed releases are retried: those of other projects never wait on them, and those of
-    the bad fence's own project stay held (``_fence_names``)."""
+    other projects' fences are settled and owed releases retried; the bad fence's own
+    project stays fenced, and its releases held (``_fence_names``)."""
     config = config or load_config()
     settled = []
-    try:
-        fences, bad = unknown_completion_fences(), None
-    except UnknownCompletionHazardError as exc:
-        fences, bad = [], exc
+    errors: list[UnknownCompletionHazardError] = []
+    fences = unknown_completion_fences(errors=errors)
     for fence, per_run in fences:
         found = _settle_fence(fence, per_run=per_run, reporter=reporter, config=config,
                               probe=probe, dry_run=dry_run, now=now)
@@ -2972,8 +2969,8 @@ def _settle_expired(
             settled.append(found)
     for run_id in _owed_releases():
         _settle_pending(run_id, reporter, config, network=probe, dry_run=dry_run)
-    if bad is not None:
-        raise bad
+    if errors:
+        raise UnknownCompletionHazardError("; ".join(str(exc) for exc in errors))
     return settled
 
 
