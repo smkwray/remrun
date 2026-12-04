@@ -2391,22 +2391,42 @@ def _release_confirmed_ended(run_id: str, target: str, reporter: Reporter) -> No
                        confirmed_ended=True, target=target)
 
 
-def _owning_lock(
+def _owning_locks(
     project_id: str, mode: str, run_id: str, target: str, reporter: Reporter,
     settling: dict[str, Any] | None = None,
-) -> ProjectLock:
-    """The lock that owns a run while it is settled: the whole project lock for an
-    ordinary run (which may reclaim the dead holders of exactly ``settling``), else the
-    run's own lock, which ``_run_lock`` also takes for ``run``, ``resume`` and ``cancel``.
-    Its holder records that it is ``SETTLING`` the run, which it never finalizes."""
+) -> list[ProjectLock]:
+    """The locks that own a run while it is settled: the whole project lock for an
+    ordinary run (which may reclaim the dead holders of exactly ``settling``), else both
+    of the run's own locks, the commit one and the untransferred one, which ``_run_lock``
+    takes for ``run``, ``resume`` and ``cancel``. Which of those the run took follows from
+    its fence's ``outputs``, which an edited fence can misstate, so both are taken. Each
+    holder records that it is ``SETTLING`` the run, which it never finalizes."""
     if mode == "safe":
-        return ProjectLock(project_id, target, run_id=run_id, report=reporter.event,
-                           settling=settling, purpose=SETTLING)
-    return ProjectLock(run_lock_key(project_id, mode, run_id), target, run_id=run_id,
-                       report=reporter.event, purpose=SETTLING)
+        return [ProjectLock(project_id, target, run_id=run_id, report=reporter.event,
+                            settling=settling, purpose=SETTLING)]
+    return [ProjectLock(run_lock_key(project_id, kind, run_id), target, run_id=run_id,
+                        report=reporter.event, purpose=SETTLING)
+            for kind in ("commit", "none")]
 
 
-# What a lock taken by ``_owning_lock`` records as its purpose.
+def _acquire_all(locks: list[ProjectLock]) -> list[ProjectLock]:
+    """Take every lock, without waiting, or none: a failure releases those taken."""
+    held: list[ProjectLock] = []
+    try:
+        for lock in locks:
+            held.append(lock.acquire())
+    except BaseException:
+        _release_all(held)
+        raise
+    return held
+
+
+def _release_all(held: list[ProjectLock]) -> None:
+    for lock in reversed(held):
+        lock.release()
+
+
+# What a lock taken by ``_owning_locks`` records as its purpose.
 SETTLING = "settle"
 
 
@@ -2644,7 +2664,7 @@ def _settle_fence(
     is ``[logging] abandon_unresolved_after_days`` (1x) old: owning its lock proves that
     controller gone. A durable run settles at 2x; before then, `remrun resume` finalizes
     it and delivers its result. Settling never asks a target for durable status. The run
-    is owned first: its lock (``_owning_lock``) and its cancel lock are taken without
+    is owned first: its lock (``_owning_locks``) and its cancel lock are taken without
     waiting, and a holder of either that is running, or not provably gone, keeps
     everything. The fence is then read again
     and only that exact record is settled. A ``RUNNING`` row for exactly this run in an
@@ -2683,24 +2703,18 @@ def _settle_fence(
         if probe:
             reporter.event("stale_run_kept", **found, reason=reason)
 
-    owner = _owning_lock(project_id, mode, run_id, target, reporter, settling=fence)
+    owners = _owning_locks(project_id, mode, run_id, target, reporter, settling=fence)
     # A `cancel` holds the run's cancel lock from deciding to hand the run off until it
     # owns the run itself; settling takes it too, so neither acts under the other.
     cancel = _cancel_lock(project_id, target, run_id, reporter)
     held: list[ProjectLock] = []
-    if dry_run:
-        if owner.possibly_held() or cancel.possibly_held():
+    if dry_run or owned:
+        if any(lock.possibly_held() for lock in owners) or (dry_run and cancel.possibly_held()):
             return kept("a remrun process on this controller may still hold its lock")
-    else:
+    if not dry_run:
         try:
-            if owned and owner.possibly_held():
-                return kept("a remrun process on this controller may still hold its lock")
-            if not owned:
-                held.append(owner.acquire())
-            held.append(cancel.acquire())
+            held = _acquire_all(([] if owned else owners) + [cancel])
         except LockError as exc:
-            for lock in reversed(held):
-                lock.release()
             return kept(f"its lock is held, or its holder cannot be proved gone: {exc}")
     try:
         fence_run = run_id if per_run else None
@@ -2770,8 +2784,7 @@ def _settle_fence(
             reporter.event("stale_run_abandoned", **found)
         return found
     finally:
-        for lock in reversed(held):
-            lock.release()
+        _release_all(held)
 
 
 def _settle_pending(
@@ -2791,7 +2804,7 @@ def _settle_pending(
     run, ``clean``, ``resume``, ``cancel`` or ``resolve-unknown`` of the run, and the pass
     before talking to the admission coordinator) until it is done; without ``network``,
     only a grant whose ledger is on this device is released. ``end_confirmed`` records an operator's word that the
-    command ended. The run is owned (``_owning_lock``) meanwhile; a busy owner leaves it.
+    command ended. The run is owned (``_owning_locks``) meanwhile; a busy owner leaves it.
     """
     config = config or load_config()
     summary_path = run_dir(run_id) / "summary.json"
@@ -2812,10 +2825,10 @@ def _settle_pending(
     if dry_run:
         reporter.event("stale_run_owes", run_id=run_id, pending=pending)
         return pending
-    lock = None
+    held: list[ProjectLock] = []
     if not owned:
         try:
-            lock = _owning_lock(project_id, mode, run_id, target, reporter).acquire()
+            held = _acquire_all(_owning_locks(project_id, mode, run_id, target, reporter))
         except LockError:
             return pending
     try:
@@ -2855,8 +2868,7 @@ def _settle_pending(
                 write_json(summary_path, summary, durable=True)
         return pending
     finally:
-        if lock is not None:
-            lock.release()
+        _release_all(held)
 
 
 def _fence_names(project_id: str, run_id: str) -> bool:
@@ -7114,8 +7126,8 @@ def cmd_resolve_unknown(args: argparse.Namespace, reporter: Reporter) -> int:
             return _report_abandoned(args.run_id, reporter, end_confirmed=True)
         raise
     mode = ("commit" if "outputs" in hazard else "none") if per_run else "safe"
-    lock = _owning_lock(project_id, mode, args.run_id, str(hazard["target"]), reporter,
-                        settling=hazard).acquire()
+    held = _acquire_all(_owning_locks(project_id, mode, args.run_id, str(hazard["target"]),
+                                      reporter, settling=hazard))
     try:
         if _abandoned_run(args.run_id) is not None:
             return _report_abandoned(args.run_id, reporter, owned=True, end_confirmed=True)
@@ -7144,7 +7156,7 @@ def cmd_resolve_unknown(args: argparse.Namespace, reporter: Reporter) -> int:
         else:
             _release_confirmed_ended(args.run_id, str(hazard["target"]), reporter)
     finally:
-        lock.release()
+        _release_all(held)
     reporter.event(
         "unknown_completion_resolved",
         project_id=project_id,

@@ -1953,6 +1953,30 @@ def test_a_malformed_abandonment_record_never_blocks_other_grant_releases(
     assert "pending is not a list of names" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("step", ["clean", "resolve-unknown"])
+def test_a_commit_fence_stripped_of_its_outputs_never_bypasses_the_runs_lock(
+    env, capsys, step
+):
+    """A commit run holds its commit lock. If its fence loses `outputs` by hand, it reads
+    as an untransferred run's: settling and `resolve-unknown` take both of a run's own
+    locks, so the commit run's live lock still keeps its fence and journal."""
+    _stale_run(env, OLD_RUN, days=30, per_run=True)
+    fence = unknown_completion_hazard_path("proj1", run_id=OLD_RUN)
+    fence_bytes = fence.read_bytes()
+    live = ProjectLock(state_module.run_lock_key("proj1", "commit", OLD_RUN), "LOCAL_SIM",
+                       run_id=OLD_RUN).acquire()
+    try:
+        code = main(["clean"] if step == "clean" else
+                    ["resolve-unknown", OLD_RUN, "--confirmed-ended"])
+    finally:
+        live.release()
+
+    assert fence.read_bytes() == fence_bytes
+    err = capsys.readouterr().err
+    assert "stale_run_abandoned" not in err and "unknown_completion_resolved" not in err
+    assert code == (EXIT_OK if step == "clean" else EXIT_INTERNAL)
+
+
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
     """A fence whose created_at does not parse never expires. It is reported as an error
     of its project, which stays fenced: its other expired fences are not settled either,
