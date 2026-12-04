@@ -1977,30 +1977,49 @@ def test_a_commit_fence_stripped_of_its_outputs_never_bypasses_the_runs_lock(
     assert code == (EXIT_OK if step == "clean" else EXIT_INTERNAL)
 
 
-def test_a_fence_whose_run_id_is_drive_relative_is_kept_and_reported(env, capsys):
-    """On Windows `C:x` joined to the journal folder leaves it. Such a fence is malformed
-    on every platform: it is kept and reported, never settled."""
-    write_unknown_completion_hazard("proj1", "LOCAL_SIM", "C:x", created_at=_days_ago(30))
-    fence = unknown_completion_hazard_path("proj1")
-    fence_bytes = fence.read_bytes()
-
-    assert main(["clean"]) == EXIT_INTERNAL
-
-    assert "is not a single path component" in capsys.readouterr().err
-    assert fence.read_bytes() == fence_bytes
+@pytest.mark.parametrize(("name", "windows", "safe"), [
+    ("C:x", True, False), ("x:stream", True, False), ("nul.txt", True, False),
+    ("run.", True, False), ("a\\b", True, False),
+    ("C:x", False, True), ("lab?win", False, True), ("research|notes", False, True),
+    ("a/b", False, False), ("..", False, False), ("a\x00b", False, False),
+])
+def test_a_run_id_is_read_when_it_is_one_safe_component_on_this_controller(
+    name, windows, safe
+):
+    """An existing run id is read and recovered when it is one safe path component here.
+    On Windows `C:x` names a drive's folder and `x:stream` a stream, so neither is one;
+    on POSIX both are plain names, as are `?` and `|`."""
+    assert state_module.local_component(name, windows=windows) is safe
 
 
 @pytest.mark.parametrize("command", [
-    ["resume", "nul.txt"], ["cancel", "run."], ["resolve-unknown", "CON", "--confirmed-ended"],
+    ["resume", "a/b"], ["cancel", ".."], ["resolve-unknown", "x\x00y", "--confirmed-ended"],
 ])
 def test_recovery_refuses_a_run_id_that_is_not_one_path_component(env, capsys, command):
     """`resume`, `cancel` and `resolve-unknown` take a run ID as the journal names it:
-    one path component on every platform, which a Windows device name or a name ending
-    in a dot is not."""
+    one safe path component on this controller."""
     with pytest.raises(SystemExit) as refused:
         main(command)
     assert refused.value.code == 2
     assert "expected a run ID, not a path" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="these names cannot exist on Windows")
+@pytest.mark.parametrize("step", ["resolve-unknown", "clean"])
+def test_a_run_an_older_remrun_named_with_posix_only_characters_is_still_settled(
+    env, capsys, step
+):
+    """An older remrun put raw target and project names in run ids. On POSIX, `lab?win`
+    or `research|notes` there still make one safe folder name, so such a run can be
+    resolved or settled as before."""
+    run_id = "20260101T000000Z-lab?win-research|notes-aaaaaa"
+    _stale_run(env, run_id, days=30, per_run=True)
+
+    command = (["resolve-unknown", run_id, "--confirmed-ended"] if step == "resolve-unknown"
+               else ["clean"])
+    assert main(command) == EXIT_OK
+
+    assert read_unknown_completion_hazard("proj1", run_id=run_id) is None
 
 
 def test_every_new_run_id_is_one_portable_path_component():

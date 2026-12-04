@@ -72,6 +72,17 @@ _WINDOWS_DEVICES = frozenset(
 )
 
 
+def local_component(name: object, *, windows: bool | None = None) -> bool:
+    """Whether ``name`` is one safe path component on this controller, so that a run id
+    an older remrun made is still read and recovered: no separator, not ``.`` or ``..``,
+    no NUL, and on Windows nothing a path there would take for a drive, a stream or a
+    device (``portable_component``). Every new run id also meets that stricter rule."""
+    if os.name == "nt" if windows is None else windows:
+        return portable_component(name)
+    return (isinstance(name, str) and bool(name) and name not in {".", ".."}
+            and "/" not in name and "\0" not in name)
+
+
 def portable_component(name: object) -> bool:
     """Whether ``name`` is one path component on every platform remrun runs on: no
     separator, drive colon, NUL or other character Windows refuses, not ``.`` or ``..``,
@@ -373,7 +384,7 @@ def _validate_unknown_completion_hazard(
                 f"{field_name} must be a non-empty string"
             )
     run_id_text = data["run_id"]
-    if not portable_component(run_id_text):
+    if not local_component(run_id_text):
         # A run id names the run's folder in the journal; anything else could send
         # settling's reads and writes outside it. An older remrun made such ids from a
         # target name holding a separator, and nested that run's journal under it,

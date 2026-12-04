@@ -108,7 +108,7 @@ from .state import (
     fence_age,
     new_run_id,
     per_run_completion_fences,
-    portable_component,
+    local_component,
     prune_state,
     read_baseline,
     read_json,
@@ -270,9 +270,10 @@ _JOB_LABEL_LIMIT = 64
 
 
 def _recovery_id(value: str) -> str:
-    """A run ID as `resume`, `cancel` and `resolve-unknown` take it: one portable path
-    component (``portable_component``), as every run ID remrun makes is."""
-    if not portable_component(value):
+    """A run ID as `resume`, `cancel` and `resolve-unknown` take it: one safe path
+    component on this controller (``local_component``), as every run ID remrun made
+    here is."""
+    if not local_component(value):
         raise argparse.ArgumentTypeError("expected a run ID, not a path")
     return value
 
