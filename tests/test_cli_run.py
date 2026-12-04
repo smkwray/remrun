@@ -2046,6 +2046,25 @@ def test_prune_never_deletes_a_malformed_abandonment_record(env, monkeypatch, ca
     assert broken.read_bytes() == broken_bytes
 
 
+def test_a_fence_an_older_remrun_wrote_for_a_slashed_target_names_the_file_to_delete(
+    env, capsys
+):
+    """An older remrun put a target's raw name in its run ids, so a run on `lab/win`
+    got an id that is two path components. remrun cannot settle such a fence soundly;
+    every place that refuses it says which file to delete once the command has ended,
+    so nobody has to work that out."""
+    legacy = "20260101T000000Z-lab/win-proj1-abcdef"
+    write_unknown_completion_hazard("proj1", "lab/win", legacy, created_at=_days_ago(30))
+    fence = unknown_completion_hazard_path("proj1")
+    fence_bytes = fence.read_bytes()
+
+    assert main(["clean"]) == EXIT_INTERNAL
+    assert f"delete {fence} to lift the fence" in capsys.readouterr().err
+    assert main(["run", "LOCAL_SIM", "--", "python", "-c", "print(1)"]) == EXIT_INTERNAL
+    assert f"delete {fence} to lift the fence" in capsys.readouterr().err
+    assert fence.read_bytes() == fence_bytes
+
+
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
     """A fence whose created_at does not parse never expires. It is reported as an error
     of its project, which stays fenced: its other expired fences are not settled either,

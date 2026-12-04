@@ -374,11 +374,16 @@ def _validate_unknown_completion_hazard(
             )
     run_id_text = data["run_id"]
     if not portable_component(run_id_text):
-        # A run id names the run's folder in the journal; anything else would send
-        # settling's reads and writes outside it.
+        # A run id names the run's folder in the journal; anything else could send
+        # settling's reads and writes outside it. An older remrun made such ids from a
+        # target name holding a separator, and nested that run's journal under it,
+        # where neither pruning nor the release retries would find it: settling one
+        # could not be sound, so the guidance names the one file to remove instead.
         raise UnknownCompletionHazardError(
             f"unknown-completion hazard is malformed at {path}: run_id {run_id_text!r} "
-            "is not a single path component"
+            "is not a single path component (an older remrun made such ids from a "
+            "target name holding a separator), so remrun can neither settle nor resolve "
+            f"it. Once that command has ended, delete {path} to lift the fence"
         )
     if data["project_id"] != project_id:
         raise UnknownCompletionHazardError(
