@@ -39,9 +39,10 @@ def new_run_id(target: str, project_id: str) -> str:
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     safe_project = _safe_component(project_id)
     # Short random suffix so rapid successive runs in the same second stay unique. A run
-    # id names the run's folder in the journal, so it is one path component even for a
-    # target named like ``lab/win``.
-    return f"{ts}-{_safe_component(target)}-{safe_project}-{secrets.token_hex(3)}"
+    # id names the run's folder in the journal, so it is one portable path component
+    # (``portable_component``) whatever the target and project are called.
+    return (f"{ts}-{_NOT_PORTABLE.sub('-', target)}-{_NOT_PORTABLE.sub('-', safe_project)}"
+            f"-{secrets.token_hex(3)}")
 
 
 def utc_now_iso() -> str:
@@ -60,6 +61,27 @@ def iso_plus_seconds(now_iso: str, seconds: int) -> str:
 
 def _safe_component(value: str) -> str:
     return value.replace("/", "-").replace("\\", "-")
+
+
+# Characters no path component may hold on some platform remrun runs on, and the names
+# Windows reserves for devices.
+_NOT_PORTABLE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WINDOWS_DEVICES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+     *(f"LPT{i}" for i in range(1, 10))}
+)
+
+
+def portable_component(name: object) -> bool:
+    """Whether ``name`` is one path component on every platform remrun runs on: no
+    separator, drive colon, NUL or other character Windows refuses, not ``.`` or ``..``,
+    no trailing dot or space, and not a Windows device name such as ``CON`` or ``nul.x``.
+    A run id names the run's folder in the journal, so it must be one."""
+    return (
+        isinstance(name, str) and bool(name) and name not in {".", ".."}
+        and not _NOT_PORTABLE.search(name) and name[-1] not in ". "
+        and name.split(".", 1)[0].rstrip(" ").upper() not in _WINDOWS_DEVICES
+    )
 
 
 def parse_run_timestamp(run_id: str) -> datetime | None:
@@ -351,9 +373,7 @@ def _validate_unknown_completion_hazard(
                 f"{field_name} must be a non-empty string"
             )
     run_id_text = data["run_id"]
-    if run_id_text in {".", ".."} or "\0" in run_id_text or (
-        _safe_component(run_id_text) != run_id_text
-    ):
+    if not portable_component(run_id_text):
         # A run id names the run's folder in the journal; anything else would send
         # settling's reads and writes outside it.
         raise UnknownCompletionHazardError(

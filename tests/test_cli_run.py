@@ -1977,6 +1977,40 @@ def test_a_commit_fence_stripped_of_its_outputs_never_bypasses_the_runs_lock(
     assert code == (EXIT_OK if step == "clean" else EXIT_INTERNAL)
 
 
+def test_a_fence_whose_run_id_is_drive_relative_is_kept_and_reported(env, capsys):
+    """On Windows `C:x` joined to the journal folder leaves it. Such a fence is malformed
+    on every platform: it is kept and reported, never settled."""
+    write_unknown_completion_hazard("proj1", "LOCAL_SIM", "C:x", created_at=_days_ago(30))
+    fence = unknown_completion_hazard_path("proj1")
+    fence_bytes = fence.read_bytes()
+
+    assert main(["clean"]) == EXIT_INTERNAL
+
+    assert "is not a single path component" in capsys.readouterr().err
+    assert fence.read_bytes() == fence_bytes
+
+
+@pytest.mark.parametrize("command", [
+    ["resume", "nul.txt"], ["cancel", "run."], ["resolve-unknown", "CON", "--confirmed-ended"],
+])
+def test_recovery_refuses_a_run_id_that_is_not_one_path_component(env, capsys, command):
+    """`resume`, `cancel` and `resolve-unknown` take a run ID as the journal names it:
+    one path component on every platform, which a Windows device name or a name ending
+    in a dot is not."""
+    with pytest.raises(SystemExit) as refused:
+        main(command)
+    assert refused.value.code == 2
+    assert "expected a run ID, not a path" in capsys.readouterr().err
+
+
+def test_every_new_run_id_is_one_portable_path_component():
+    """Device and project names may hold characters a path component cannot; the run id
+    made from them must still be one on every platform."""
+    for target, project in (("lab/win", "proj1"), ("lab:win", "a\\b"), ("x|y", 'q"r')):
+        run_id = state_module.new_run_id(target, project)
+        assert state_module.portable_component(run_id), run_id
+
+
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
     """A fence whose created_at does not parse never expires. It is reported as an error
     of its project, which stays fenced: its other expired fences are not settled either,

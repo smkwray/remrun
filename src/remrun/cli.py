@@ -108,6 +108,7 @@ from .state import (
     fence_age,
     new_run_id,
     per_run_completion_fences,
+    portable_component,
     prune_state,
     read_baseline,
     read_json,
@@ -268,7 +269,9 @@ _JOB_LABEL_LIMIT = 64
 
 
 def _recovery_id(value: str) -> str:
-    if not value or value in {".", ".."} or any(c in value for c in "/\\:\x00"):
+    """A run ID as `resume`, `cancel` and `resolve-unknown` take it: one portable path
+    component (``portable_component``), as every run ID remrun makes is."""
+    if not portable_component(value):
         raise argparse.ArgumentTypeError("expected a run ID, not a path")
     return value
 
