@@ -2445,3 +2445,31 @@ def test_distinct_names_on_a_case_sensitive_controller_are_deleted_as_listed(
                        excludes=[], post_remote_manifest=after)
     assert (post.conflicts, post.deleted_local) == ([], ["a.txt"])
     assert not (local / "a.txt").exists()
+
+
+def test_a_file_renamed_into_a_folder_of_its_own_name_keeps_the_local_file(
+    tmp_path: Path, monkeypatch
+):
+    """A case-sensitive target moved `out/keep.txt` to `OUT/KEEP.txt/inside`, outside the
+    output's spelling. The folder `OUT/KEEP.txt` names the same entry as `out/keep.txt`
+    on a controller that ignores case, so the deletion is held and the file kept."""
+    from test_commit_run import _case_sensitive_target_lookups
+
+    local, remote_root, t, _backup = setup(tmp_path)
+    (local / "out").mkdir()
+    (local / "out" / "keep.txt").write_text("kept", encoding="utf-8")
+    remote = Path(remote_root)
+    remote.mkdir(parents=True)
+    pre_local = build_manifest(local, [], hash_below_bytes=1_000_000)
+    pre_remote = dict(pre_local)
+    (remote / "OUT" / "KEEP.txt").mkdir(parents=True)
+    (remote / "OUT" / "KEEP.txt" / "inside").write_text("kept", encoding="utf-8")
+    after = build_manifest(remote, [], hash_below_bytes=1_000_000)
+    monkeypatch.setattr(reconcile_module, "case_insensitive", lambda key: True)
+    _case_sensitive_target_lookups(monkeypatch)
+
+    post = _pull_after(t, local, remote_root, tmp_path, pre_local, pre_remote,
+                       excludes=[], post_remote_manifest=after,
+                       include_paths=["out", "out/"], within=["out", "out/"])
+    assert post.conflicts == ["out/keep.txt"] and post.deleted_local == []
+    assert (local / "out" / "keep.txt").read_text() == "kept"

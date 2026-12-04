@@ -122,8 +122,9 @@ command started from. A local edit, or a file above `hash_small_files_below_mb` 
 was not hashed, is kept and reported as a conflict (exit 2). So is a file the command
 renamed in case or Unicode form only (`keep.txt` to `KEEP.txt`, `out/` to `OUT/`) on
 a controller that ignores case (macOS, Windows): it cannot hold both spellings, and
-deleting the old one would remove the file. The check sees only names the target lists
-after the run, so a rename to an excluded name, or to a folder, is not caught.
+deleting the old one would remove the file. The check sees the files the target lists
+after the run and the folders above them, so a rename to an excluded name is not caught.
+A deletion whose local copy is already gone removes nothing and is never a conflict.
 
 Refusals before the target is chosen (exit 2, nothing written anywhere):
 

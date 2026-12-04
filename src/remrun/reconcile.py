@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 import stat
 from collections import Counter
@@ -1040,10 +1041,14 @@ def postrun_pullback(
     )
     _require_listed_root(transport, remote_root, post_remote, pre_remote_manifest)
     changed, deleted = diff_remote_changes(pre_remote_manifest, post_remote)
-    # Every spelling the remote tree holds, inside the outputs or not.
+    # Every spelling the remote tree holds, inside the outputs or not: each listed file
+    # and each folder above one, so a file renamed into a folder of its own name counts.
     remote_spellings: dict[str, set[str]] = {}
     for rel in post_remote:
-        remote_spellings.setdefault(path_identity(rel), set()).add(rel)
+        parts = rel.split("/")
+        for depth in range(1, len(parts) + 1):
+            name = "/".join(parts[:depth])
+            remote_spellings.setdefault(path_identity(name), set()).add(name)
     if within is not None:
         result.outside = [
             rel for rel in [*changed, *deleted] if not path_within(rel, within)
@@ -1220,10 +1225,12 @@ def postrun_pullback(
         for rel in deleted:
             local_path = local_root / rel
             pre_local_entry = pre_local_manifest.get(rel)
-            if fold_names and remote_spellings.get(path_identity(rel), set()) - {rel}:
+            # A deletion that would remove nothing locally is never held as a conflict.
+            present = os.path.lexists(local_path)
+            if present and fold_names and remote_spellings.get(path_identity(rel), set()) - {rel}:
                 result.conflicts.append(rel)  # renamed in case or form only: keep it
                 continue
-            if launch_equal_deletes and pre_local_entry is not None:
+            if present and launch_equal_deletes and pre_local_entry is not None:
                 seeded = pre_remote_manifest.get(rel)
                 if seeded is None or seeded.sha256 is None or (
                     pre_local_entry.sha256 != seeded.sha256

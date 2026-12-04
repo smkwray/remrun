@@ -929,6 +929,22 @@ def test_a_rename_in_case_only_never_deletes_the_local_file(
 
 
 @pytest.mark.parametrize("output", ["out", "out/"])
+def test_a_deletion_with_nothing_left_to_delete_is_not_a_conflict(commit_env, output):
+    """A local edit the command never saw holds its deletion; but once the local copy is
+    gone as well, the deletion removes nothing, so it is no conflict and the lease goes."""
+    env = commit_env
+    keep = env["project"] / "out" / "keep.txt"
+    keep.write_text("edited output\n", encoding="utf-8")
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", output, "--",
+        *_py(f"import os;os.remove('out/keep.txt');os.remove({str(keep)!r})"),
+    ])
+    assert status == EXIT_OK
+    assert not keep.exists()
+    assert _lease_fences(env) == {}
+
+
+@pytest.mark.parametrize("output", ["out", "out/"])
 def test_a_command_deleting_its_copy_never_deletes_a_local_edit(commit_env, output):
     """An edited tracked output may launch (the pullback owns it), but the command
     starts from HEAD's copy. Its deleting that copy says nothing about the local edit,
