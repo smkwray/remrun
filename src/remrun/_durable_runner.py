@@ -865,10 +865,6 @@ def _supervise(root: Path, run_id: str) -> int:
                     ended_at=time.time(),
                     updated_at=time.time(),
                 )
-                if locals().get("proc") is not None:
-                    # The command was spawned and may outlive this supervisor: its end
-                    # is not known, so the failure must not read as the job's end.
-                    status["ambiguous"] = True
                 _atomic_json(rdir / "status.json", status)
         except Exception:
             pass
@@ -1045,42 +1041,7 @@ def _status(root: Path, run_id: str, token: str, include_logs: bool) -> dict[str
     return status
 
 
-def _absent(path: Path) -> bool:
-    """True only when ``path`` provably does not exist; any other failure raises."""
-    try:
-        os.stat(path)
-    except FileNotFoundError:
-        return True
-    return False
-
-
-def _peek(root: Path, run_id: str, token: str) -> dict[str, Any]:
-    """The run's durable state as it stands, read without creating or changing anything.
-
-    ``present`` is false only when the run's directory provably does not exist (a
-    missing state root included). Otherwise the authenticated status is returned as
-    recorded, with ``supervisor_alive`` for a run not yet ended: whether its supervisor
-    is still running in this boot. ``status`` would record a dead supervisor's run as
-    failed; this leaves that to it. Anything unreadable or inauthentic raises.
-    """
-    if _absent(_run_dir(root, run_id)):
-        return {"schema": SCHEMA, "run_id": run_id, "present": False}
-    _rdir, _spec, status = _load_authenticated(root, run_id, token)
-    alive = None
-    if status.get("state") in {"launching", "pending", "running"}:
-        alive = (status.get("boot_marker") == _boot_marker()
-                 and bool(_pid_alive(status.get("supervisor_pid"))))
-        if not alive:
-            # As in _status: the supervisor may have recorded its end and exited in
-            # between, so read the record again before calling it dead.
-            _rdir, _spec, status = _load_authenticated(root, run_id, token)
-            if status.get("state") not in {"launching", "pending", "running"}:
-                alive = None
-    return {"schema": SCHEMA, "run_id": run_id, "present": True, "status": status,
-            "supervisor_alive": alive}
-
-
-def _cleanup(root: Path, run_id: str, token: str, *, abandoned: bool = False) -> dict[str, Any]:
+def _cleanup(root: Path, run_id: str, token: str) -> dict[str, Any]:
     rdir = _run_dir(root, run_id)
     if not rdir.exists():
         # Recovery may prove that a target reservation never crossed the launch
@@ -1089,12 +1050,7 @@ def _cleanup(root: Path, run_id: str, token: str, *, abandoned: bool = False) ->
         # safely idempotent across controller crashes.
         return {"schema": SCHEMA, "run_id": run_id, "cleaned": False, "absent": True}
     rdir, spec, status = _load_authenticated(root, run_id, token)
-    if status.get("state") not in {"complete", "failed"} and not (
-        # A run its controller abandoned may be removed once this target sees that its
-        # supervisor is gone, without first recording it as failed.
-        abandoned and (status.get("boot_marker") != _boot_marker()
-                       or not _pid_alive(status.get("supervisor_pid")))
-    ):
+    if status.get("state") not in {"complete", "failed"}:
         raise DurableError("cannot clean an unresolved durable run")
     if spec.get("acceptance") is not None:
         status = _reconcile_target_cleanup(rdir, spec, status, token)
@@ -1119,15 +1075,10 @@ def _parser() -> argparse.ArgumentParser:
     status.add_argument("--run-id", required=True)
     status.add_argument("--resume-token", required=True)
     status.add_argument("--include-logs", action="store_true")
-    peek = sub.add_parser("peek")
-    peek.add_argument("--state-root", required=True)
-    peek.add_argument("--run-id", required=True)
-    peek.add_argument("--resume-token", required=True)
     cleanup = sub.add_parser("cleanup")
     cleanup.add_argument("--state-root", required=True)
     cleanup.add_argument("--run-id", required=True)
     cleanup.add_argument("--resume-token", required=True)
-    cleanup.add_argument("--abandoned", action="store_true")
     supervise = sub.add_parser("supervise")
     supervise.add_argument("--state-root", required=True)
     supervise.add_argument("--run-id", required=True)
@@ -1136,18 +1087,14 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    # A read creates nothing, not even the state root.
-    root = (Path(args.state_root).expanduser().resolve() if args.operation == "peek"
-            else _state_root(args.state_root))
+    root = _state_root(args.state_root)
     try:
         if args.operation == "launch":
             payload = _launch(root, sys.stdin.buffer.read(MAX_SPEC_BYTES + 1))
         elif args.operation == "status":
             payload = _status(root, args.run_id, args.resume_token, args.include_logs)
-        elif args.operation == "peek":
-            payload = _peek(root, args.run_id, args.resume_token)
         elif args.operation == "cleanup":
-            payload = _cleanup(root, args.run_id, args.resume_token, abandoned=args.abandoned)
+            payload = _cleanup(root, args.run_id, args.resume_token)
         else:
             return _supervise(root, args.run_id)
         sys.stdout.write(json.dumps(payload, sort_keys=True, separators=(",", ":")))

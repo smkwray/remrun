@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -46,7 +45,6 @@ from .isolated import (
     finalize_commit_outputs,
     forget_work_target,
     lease_conflicts,
-    mark_work_abandoned,
     remove_commit_work,
     retain_commit_work,
     seed_commit_tree,
@@ -2299,15 +2297,11 @@ def _release_admission(
     *,
     confirmed_ended: bool = False,
     target: str,
-    abandoned: bool = False,
 ) -> None:
-    """Release a run's grant unless its command may still run; never raise.
-    ``abandoned`` releases the grant of a run remrun abandoned, whose untransferred
-    target hold may stand on."""
+    """Release a run's grant unless its command may still run; never raise."""
     request_id = admission.get("request_id")
     try:
-        running = None if abandoned else _possibly_running(
-            project_id, run_ids, admission, confirmed_ended=confirmed_ended)
+        running = _possibly_running(project_id, run_ids, admission, confirmed_ended=confirmed_ended)
         if running is not None:
             reporter.event(
                 "admission_held", request_id=request_id, run_id=running,
@@ -2373,21 +2367,16 @@ def _release_after_recovery(
                        target=plan.target.name)
 
 
-def _saved_plan(run_id: str) -> dict | None:
-    """The launch plan a run recorded, from its durable record or else its summary."""
+def _release_confirmed_ended(run_id: str, target: str, reporter: Reporter) -> None:
+    """After `resolve-unknown --confirmed-ended`: release the grant the run recorded."""
     rdir = run_dir(run_id)
     try:
         record = read_json(_durable_record_path(rdir)) or read_json(rdir / "summary.json")
     except (OSError, ValueError):
         record = None
     plan_doc = record.get("plan") if isinstance(record, dict) else None
-    return plan_doc if isinstance(plan_doc, dict) else None
-
-
-def _release_confirmed_ended(run_id: str, target: str, reporter: Reporter) -> None:
-    """Once a run is known to have ended, or is abandoned: release the grant it recorded."""
-    plan_doc = _saved_plan(run_id) or {}
-    admission, project = plan_doc.get("admission"), plan_doc.get("project")
+    admission = plan_doc.get("admission") if isinstance(plan_doc, dict) else None
+    project = plan_doc.get("project") if isinstance(plan_doc, dict) else None
     if not isinstance(admission, dict) or not isinstance(project, dict):
         return
     try:
@@ -2482,10 +2471,10 @@ def _grant_released(run_id: str, grant: dict) -> bool:
         return False
 
 
-# How a settled run's end was established: the target confirmed it (or holds no state
-# for it), its controller is provably gone (a run that is not durable), or the evidence
-# stayed uncertain until twice [logging] abandon_unresolved_after_days.
-CONFIRMED_END, CONTROLLER_GONE, ASSUMED_END = "confirmed", "controller gone", "assumed after 2x"
+# How a settled run's end was established: its controller is provably gone (a run that
+# is not durable), it was assumed once a durable run stayed unresolved for twice
+# [logging] abandon_unresolved_after_days, or an operator confirmed it afterwards.
+CONTROLLER_GONE, ASSUMED_END, CONFIRMED_END = "controller gone", "assumed after 2x", "confirmed"
 
 
 def _grant_is_local(grant: dict, config) -> bool:  # noqa: ANN001
@@ -2522,106 +2511,6 @@ def _registry_shows_running(
         and job.get("target") == target and job.get("source_controller") == controller_label()
         for job in jobs or ()
     )
-
-
-def _peek(transport, run_id: str, token: str) -> dict:  # noqa: ANN001
-    """The target's read-only answer about a run, its envelope checked: ``present``
-    is a boolean and the answer is about exactly this run."""
-    answer = transport.durable_peek(run_id, token)
-    if not (isinstance(answer, dict) and isinstance(answer.get("present"), bool)
-            and answer.get("run_id") == run_id):
-        raise ValueError("the target's answer is malformed or about another run")
-    return answer
-
-
-def _ask_durable_target(run_id: str, target: str, config) -> tuple[str, str]:  # noqa: ANN001
-    """What a durable run's target says about its job, read without changing anything.
-
-    ``ended``: an authenticated status of ``complete``, or ``failed`` without doubt.
-    ``absent``: the target verifiably holds no state for the run. ``running``: an
-    authenticated ``running`` under a live supervisor. ``uncertain``: anything else,
-    from a target that is disabled, no longer configured or unreachable, an answer
-    that is unreadable or about another run, an ambiguous failure, or a vanished
-    supervisor.
-    """
-    device = config.devices.get(target)
-    if device is None or not device.enabled:
-        state = "no longer configured" if device is None else "disabled"
-        return "uncertain", f"its target {target} is {state}"
-    try:
-        record = read_json(_durable_record_path(run_dir(run_id)))
-        if not isinstance(record, dict):
-            raise ValueError("the saved durable record is malformed")
-        answer = _peek(make_transport(device), run_id, _durable_record_token(record))
-        if answer["present"] is False:
-            return "absent", f"{target} holds no durable state for it"
-        status = answer.get("status")
-        if not isinstance(status, dict):
-            raise ValueError("the target's answer has no status")
-        _validate_durable_identity(status, record)
-    except (TransportError, OSError, ValueError, KeyError) as exc:
-        return "uncertain", f"{target} could not be asked about it ({exc})"
-    state = status["state"]
-    if state == "complete" or (state == "failed" and status.get("ambiguous") is not True):
-        return "ended", f"{target} reports the durable job {state}"
-    if state == "failed":
-        return "uncertain", f"{target} reports the durable job failed ambiguously"
-    if answer.get("supervisor_alive") is True:
-        return "running", f"{target} reports the durable job {state}"
-    return "uncertain", f"{target} reports the durable job {state} but its supervisor is gone"
-
-
-def _cleanup_debts(target: str) -> Path:
-    digest = hashlib.sha256(target.encode()).hexdigest()[:16]
-    return default_state_root() / "target-cleanup" / digest
-
-
-def _owe_target_cleanup(target: str, run_id: str, token: str, *, assumed: bool) -> None:
-    """Keep, apart from the journal, the authenticated obligation to remove a settled
-    durable run's record from its target: it counts toward the target's limit of durable
-    runs until it is removed or verified absent, however long that takes."""
-    write_json(_cleanup_debts(target) / f"{hashlib.sha256(run_id.encode()).hexdigest()[:24]}.json",
-               {"version": 1, "target": target, "run_id": run_id, "resume_token": token,
-                "assumed": assumed})
-
-
-def _pay_target_cleanups(target: str, reporter: Reporter, config, *, limit: int = 8) -> None:  # noqa: ANN001
-    """Remove records this controller still owes on ``target``, up to ``limit``.
-
-    Each is gated on the target's read-only answer: one it verifiably no longer holds
-    is done; one that ended is removed. A record whose job may still run stays owed,
-    except that a run settled on the assumption at twice the age may be removed once
-    the target itself sees its supervisor gone. Never raises.
-    """
-    device = config.devices.get(target)
-    folder = _cleanup_debts(target)
-    if device is None or not device.enabled or not folder.is_dir():
-        return
-    try:
-        transport = make_transport(device)
-    except (TransportError, ValueError) as exc:
-        reporter.event("durable_cleanup_deferred", target=target, message=str(exc))
-        return
-    for path in sorted(folder.glob("*.json"))[:limit]:
-        try:
-            debt = read_json(path)
-            run_id, token = debt["run_id"], debt["resume_token"]
-            answer = _peek(transport, run_id, token)
-            if answer["present"]:
-                state = (answer.get("status") or {}).get("state")
-                if state not in {"complete", "failed"} and not (
-                    debt.get("assumed") is True and answer.get("supervisor_alive") is False
-                ):
-                    continue  # its job may still run: the record stays owed
-                transport.durable_cleanup(run_id, token, abandoned=state not in {
-                    "complete", "failed"})
-            path.unlink()
-            reporter.event("durable_record_removed", run_id=run_id, target=target)
-        except (TransportError, OSError, ValueError, KeyError, TypeError) as exc:
-            reporter.event("durable_cleanup_deferred", target=target, path=str(path),
-                           message=str(exc))
-            if isinstance(exc, TransportError) and not isinstance(exc, DurableStateError):
-                return  # the target cannot be reached now; the rest waits too
 
 
 def _release_bound_grant(
@@ -2670,6 +2559,14 @@ def _settled_away(fence: dict[str, Any], **kwargs: Any) -> bool:
     return bool((_settle_fence(fence, **kwargs) or {}).get("fence_cleared"))
 
 
+def _settles_after(run_id: str, days: int) -> tuple[bool, timedelta]:
+    """``(durable, age)``: how old a run's fence must be before settling may abandon it.
+    ``days`` (``[logging] abandon_unresolved_after_days``) for a run that is not durable,
+    twice that for a durable one."""
+    durable = _durable_record_path(run_dir(run_id)).is_file()
+    return durable, timedelta(days=2 * days if durable else days)
+
+
 def _settle_fence(
     fence: dict[str, Any],
     *,
@@ -2685,35 +2582,30 @@ def _settle_fence(
 
     The one step every site takes: a run a fence would refuse, the project lock's
     reclaim (``owned``: it holds the table guard, and every holder must be provably
-    gone), ``clean``, the prune after a run (``probe`` false: nothing that needs another
-    device) and the pass before talking to the admission coordinator. Returns what was
-    settled (with ``dry_run``, what would be), its ``fence_cleared`` included; None
-    while the fence stands untouched. Settling is all or nothing: the fence, any output
-    lease, the grant, the work tree and the target record go together, or all stay.
+    gone), ``clean``, the prune after a run and the pass before talking to the admission
+    coordinator. Without ``probe`` (the reclaim and the prune) nothing that needs another
+    device is done: a target that observes its jobs is not asked, and a run whose grant
+    is on another device's ledger is left for a site that may contact it. Returns what
+    was settled (with ``dry_run``, what would be), its ``fence_cleared`` included; None
+    while the fence stands untouched.
 
-    Once ``[logging] abandon_unresolved_after_days`` (1x) have passed since the fence was
-    written, the run is owned first: its lock (``_owning_lock``) is taken without
-    waiting, and a holder that is running, or not provably gone, keeps everything. The
-    fence is then read again and only that exact record is settled:
+    A run that is not durable is driven by its controller, so it settles once its fence
+    is ``[logging] abandon_unresolved_after_days`` (1x) old: owning its lock proves that
+    controller gone. A durable run settles at 2x; before then, `remrun resume` finalizes
+    it and delivers its result. Settling never asks a target for durable status. The run
+    is owned first: its lock (``_owning_lock``) is taken without waiting, and a holder
+    that is running, or not provably gone, keeps everything. The fence is then read again
+    and only that exact record is settled. A ``RUNNING`` row for exactly this run in an
+    observing target's job registry keeps everything, at any age.
 
-    - A job positively observed running keeps everything, at any age: a ``RUNNING`` row
-      for exactly this run in an observing target's job registry, or an authenticated
-      durable ``running`` under a live supervisor.
-    - Affirmative evidence of the end settles at once: an authenticated durable
-      ``complete``, or ``failed`` without doubt, or the target verifiably holding no
-      state for the run. (`resolve-unknown` is the operator's.)
-    - A run that is not durable is driven by its controller; owning its lock proves that
-      controller gone, so it settles at 1x: old work no longer matters.
-    - A durable run whose status stays uncertain (an error, an ambiguous failure, a
-      disabled or unreachable target, a vanished supervisor) keeps everything until 2x,
-      then settles with its end assumed.
-
-    The decision is written durably into the run's summary first, with the grant release
-    it owes, and the end into its work-tree records; only then is the fence cleared and
-    the debts paid (``_settle_pending``, ``_pay_target_cleanups``). Records that fail
-    ``_settle_records`` leave everything untouched, reported as ``stale_run_unsettled``.
-    Abandoning delivers nothing; outputs stay on the target. A malformed fence never gets
-    here: reading it raises.
+    Settling writes the abandonment durably into the run's summary, with the grant
+    release it owes, then clears the fence, then releases the grant through
+    ``_release_bound_grant`` and records that it did (``_settle_pending``). A retry that
+    finds the summary already abandoned finishes those steps. Nothing else changes:
+    nothing is delivered, and the run's work tree and the target's durable record stay
+    as an unfenced run's do. Records that fail ``_settle_records`` leave everything
+    untouched, reported as ``stale_run_unsettled``. A malformed fence never gets here:
+    reading it raises.
     """
     config = config or load_config()
     days = load_retention(config).abandon_unresolved_days
@@ -2728,13 +2620,11 @@ def _settle_fence(
                            reason=f"its fence's created_at {fence['created_at']!r} does not "
                                   "parse, so its age is unknown; nothing was changed")
         return None
-    if age < timedelta(days=days):
+    durable, settles_after = _settles_after(run_id, days)
+    if age < settles_after:
         return None
     found["age_days"] = round(age / timedelta(days=1), 1)
     mode = "commit" if "outputs" in fence else "none" if per_run else "safe"
-    durable = _durable_record_path(run_dir(run_id)).is_file()
-    if durable and not probe:
-        return None
 
     def kept(reason: str) -> None:
         if probe:
@@ -2763,29 +2653,21 @@ def _settle_fence(
         resolution = abandonment(summary)
         newly = resolution is None
         if newly:
-            cleanup = False
             running = _registry_shows_running(
                 run_id, project_id, target, config, ask=probe and not dry_run)
-            if running is None or (durable and dry_run):
+            if running is None:
                 if dry_run:
                     reporter.event("stale_run_needs_live_check", **found)
                 return None  # left for a site that may contact the target
             if running:
                 return kept(f"{target}'s job registry shows its command running")
+            if not probe and grant is not None and not _grant_is_local(grant, config):
+                return None  # its grant goes back through another device's ledger
             if durable:
-                answer, reason = _ask_durable_target(run_id, target, config)
-                if answer == "running":
-                    return kept(reason)
-                end = CONFIRMED_END
-                if answer == "uncertain":
-                    if age < timedelta(days=2 * days):
-                        return kept(f"{reason}; it settles once unresolved for {2 * days} days")
-                    end = ASSUMED_END
-                cleanup = answer == "ended" or (answer == "uncertain"
-                                                and target in config.devices)
+                reason = (f"its durable job stayed unresolved for {2 * days} days and is not "
+                          "seen running")
+                end = ASSUMED_END
             else:
-                if not probe and grant is not None and not _grant_is_local(grant, config):
-                    return None  # its grant goes back through another device's ledger
                 reason = "its controller is gone, and a command that is not durable " \
                          "does not outlive it"
                 end = CONTROLLER_GONE
@@ -2809,19 +2691,10 @@ def _settle_fence(
             summary.update(completion_state="abandoned", terminal=True,
                            unknown_resolution=resolution)
             write_json(run_dir(run_id) / "summary.json", summary, durable=True)
-            if mode == "commit":
-                mark_work_abandoned(target, run_id, resolution["resolved_at"],
-                                    resolution["end"])
-            if cleanup:
-                record = read_json(_durable_record_path(run_dir(run_id)))
-                _owe_target_cleanup(target, run_id, _durable_record_token(record),
-                                    assumed=resolution["end"] == ASSUMED_END)
         cleared = clear_unknown_completion_hazard(
             project_id, run_id, per_run=per_run, expected=fence
         )
         _settle_pending(run_id, reporter, config, network=probe, owned=True)
-        if probe and durable:
-            _pay_target_cleanups(target, reporter, config)
         found["fence_cleared"] = read_unknown_completion_hazard(
             project_id, run_id=fence_run) != fence
         if newly or cleared:
@@ -2951,8 +2824,7 @@ def _settle_expired(
     now: datetime | None = None,
 ) -> list[dict[str, object]]:
     """``_settle_fence`` for every fence on this controller, then ``_settle_pending``
-    for every abandoned run that still owes a release, and, with ``probe``, the target
-    records still owed. Bad fence bytes raise."""
+    for every abandoned run that still owes a release. Bad fence bytes raise."""
     config = config or load_config()
     settled = []
     for fence, per_run in unknown_completion_fences():
@@ -2962,11 +2834,6 @@ def _settle_expired(
             settled.append(found)
     for run_id in _owed_releases():
         _settle_pending(run_id, reporter, config, network=probe, dry_run=dry_run)
-    debts = default_state_root() / "target-cleanup"
-    if probe and not dry_run and debts.is_dir():
-        for target in sorted({str((read_json(path) or {}).get("target"))
-                              for path in debts.glob("*/*.json")}):
-            _pay_target_cleanups(target, reporter, config)
     return settled
 
 
@@ -6382,14 +6249,6 @@ def _run_durable_locked(
         "plan": plan.as_dict(),
     })
     telemetry_on = telemetry_default and not args.no_telemetry
-    if (_cleanup_debts(plan.target.name)).is_dir():
-        # Records this controller still owes on the target count toward its limit of
-        # durable runs; contacting it anyway, try to remove them first.
-        try:
-            _pay_target_cleanups(plan.target.name, reporter, load_config())
-        except Exception as exc:  # noqa: BLE001 - never at the expense of this launch
-            reporter.event("durable_cleanup_deferred", target=plan.target.name,
-                           message=str(exc))
     reporter.event("durable_launch", run_id=run_id, target=plan.target.name)
     try:
         begin_dispatch()

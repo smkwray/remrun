@@ -2371,21 +2371,8 @@ class BaseTransport:
             f"durable ordinary runs are unsupported by transport {type(self).__name__}"
         )
 
-    def durable_peek(self, run_id: str, resume_token: str) -> dict[str, object]:
-        """The run's durable state, read without changing it on the target:
-        ``{"present": False}``, or ``present`` with its ``status`` and
-        ``supervisor_alive``. Any failure raises ``TransportError``."""
+    def durable_cleanup(self, run_id: str, resume_token: str) -> dict[str, object]:
         del run_id, resume_token
-        raise TransportError(
-            f"durable ordinary runs are unsupported by transport {type(self).__name__}"
-        )
-
-    def durable_cleanup(
-        self, run_id: str, resume_token: str, *, abandoned: bool = False,
-    ) -> dict[str, object]:
-        """Remove the run's target record once it ended; with ``abandoned``, also once
-        the target sees that its supervisor is gone."""
-        del run_id, resume_token, abandoned
         raise TransportError(
             f"durable ordinary runs are unsupported by transport {type(self).__name__}"
         )
@@ -5168,7 +5155,7 @@ class SSHPosixTransport(_SSHCommon):
     def _durable_control(
         self, operation: str, *, run_id: str | None = None,
         resume_token: str | None = None, include_logs: bool = False,
-        input_bytes: bytes | None = None, timeout: float = 60.0, abandoned: bool = False,
+        input_bytes: bytes | None = None, timeout: float = 60.0,
     ) -> dict[str, object]:
         resume_token_arg = _durable_resume_token_arg(operation, resume_token)
         address = self._address_or_resolve()
@@ -5185,8 +5172,6 @@ class SSHPosixTransport(_SSHCommon):
             argv.append(resume_token_arg)
         if include_logs:
             argv.append("--include-logs")
-        if abandoned:
-            argv.append("--abandoned")
         proc = self._remote(address, shlex.join(argv), input_bytes=input_bytes, timeout=timeout)
         if proc.returncode != 0:
             detail = proc.stderr.decode("utf-8", "replace").strip()
@@ -5343,17 +5328,9 @@ class SSHPosixTransport(_SSHCommon):
             include_logs=include_logs, timeout=60.0,
         )
 
-    def durable_peek(self, run_id: str, resume_token: str) -> dict[str, object]:
+    def durable_cleanup(self, run_id: str, resume_token: str) -> dict[str, object]:
         return self._durable_control(
-            "peek", run_id=run_id, resume_token=resume_token, timeout=60.0
-        )
-
-    def durable_cleanup(
-        self, run_id: str, resume_token: str, *, abandoned: bool = False,
-    ) -> dict[str, object]:
-        return self._durable_control(
-            "cleanup", run_id=run_id, resume_token=resume_token, timeout=60.0,
-            abandoned=abandoned,
+            "cleanup", run_id=run_id, resume_token=resume_token, timeout=60.0
         )
 
     def runner_rpc(self, runner_path: str, state_root: str, request_frame: bytes) -> bytes:
@@ -6152,7 +6129,7 @@ class SSHPowerShellTransport(_SSHCommon):
     def _durable_control(
         self, operation: str, *, run_id: str | None = None,
         resume_token: str | None = None, include_logs: bool = False,
-        input_bytes: bytes | None = None, timeout: float = 60.0, abandoned: bool = False,
+        input_bytes: bytes | None = None, timeout: float = 60.0,
     ) -> dict[str, object]:
         resume_token_arg = _durable_resume_token_arg(operation, resume_token)
         address = self._address_or_resolve()
@@ -6169,8 +6146,6 @@ class SSHPowerShellTransport(_SSHCommon):
             argv.append(resume_token_arg)
         if include_logs:
             argv.append("--include-logs")
-        if abandoned:
-            argv.append("--abandoned")
         tokens = " ".join(_ps_squote(token) for token in argv)
         proc = self._ps_remote(
             address,
@@ -6328,17 +6303,9 @@ class SSHPowerShellTransport(_SSHCommon):
             include_logs=include_logs, timeout=60.0,
         )
 
-    def durable_peek(self, run_id: str, resume_token: str) -> dict[str, object]:
+    def durable_cleanup(self, run_id: str, resume_token: str) -> dict[str, object]:
         return self._durable_control(
-            "peek", run_id=run_id, resume_token=resume_token, timeout=60.0
-        )
-
-    def durable_cleanup(
-        self, run_id: str, resume_token: str, *, abandoned: bool = False,
-    ) -> dict[str, object]:
-        return self._durable_control(
-            "cleanup", run_id=run_id, resume_token=resume_token, timeout=60.0,
-            abandoned=abandoned,
+            "cleanup", run_id=run_id, resume_token=resume_token, timeout=60.0
         )
 
     def runner_rpc(self, runner_path: str, state_root: str, request_frame: bytes) -> bytes:

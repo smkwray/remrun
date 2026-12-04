@@ -1085,10 +1085,10 @@ def _dir_size(path: Path) -> int:
 def abandonment(summary: object) -> dict[str, Any] | None:
     """The record of remrun abandoning the run whose summary this is, or ``None``.
 
-    Its ``pending`` lists what abandoning still owes: ``release_grant`` or
-    ``target_cleanup``. Its ``end`` is ``confirmed``, ``unconfirmed`` (a run that is not
-    durable, whose untransferred fence may still hold its target), or ``assumed after
-    2x`` (the evidence stayed uncertain until twice the abandonment age).
+    Its ``pending`` lists what abandoning still owes: ``release_grant``, or nothing. Its
+    ``end`` is ``controller gone`` (a run that is not durable, whose controller is
+    provably gone), ``assumed after 2x`` (a durable run unresolved for twice the
+    abandonment age), or ``confirmed`` once an operator confirmed it.
     """
     if not isinstance(summary, dict) or summary.get("completion_state") != "abandoned":
         return None
