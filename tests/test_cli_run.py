@@ -1716,6 +1716,52 @@ def test_renaming_the_controller_never_hides_a_running_job(env, monkeypatch, cap
     assert "job registry shows its command running" in capsys.readouterr().err
 
 
+def test_a_rename_during_dispatch_never_splits_a_jobs_label_from_its_fence(
+    env, monkeypatch, capsys
+):
+    """The controller is renamed after the run's fence is written but before its job
+    registers. The job registers under the label the fence saved, so settling still
+    finds its RUNNING row and keeps the fence."""
+    import remrun.job_observation as job_observation
+
+    devices = env["remrun_root"] / "config" / "devices.toml"
+    devices.write_text(devices.read_text(encoding="utf-8").replace(
+        "[devices.LOCAL_SIM]\n", "[devices.LOCAL_SIM]\nobserve_jobs = true\n"), encoding="utf-8")
+    real_write = cli_module.write_unknown_completion_hazard
+
+    def renamed_once_fenced(*args, **kwargs):  # noqa: ANN002, ANN003
+        record = real_write(*args, **kwargs)
+        monkeypatch.setattr(job_observation.platform, "node", lambda: "renamed-box")
+        return record
+
+    registered: list[dict] = []
+
+    def lost_after_registering(self, command, cwd, *, observation, **kwargs):  # noqa: ANN001, ANN003
+        registered.append(observation.payload())
+        raise TransportError("injected connection reset")
+
+    monkeypatch.setattr(cli_module, "write_unknown_completion_hazard", renamed_once_fenced)
+    monkeypatch.setattr(LocalSimTransport, "exec_observed", lost_after_registering)
+    assert main(["run", "LOCAL_SIM", "--", "python", "-c", "print('maybe ran')"]) == EXIT_INFRA
+    path = unknown_completion_hazard_path("proj1")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["created_at"] = _days_ago(30)
+    path.write_text(json.dumps(record), encoding="utf-8")
+    (row,) = registered
+
+    class Registry:
+        def query_observed_jobs(self, **_kwargs):  # noqa: ANN003, ANN201
+            return {"status": "ok", "jobs": [{**row, "state": "RUNNING"}]}
+
+    monkeypatch.setattr(cli_module, "make_transport", lambda device: Registry())
+    capsys.readouterr()
+
+    assert main(["clean"]) == EXIT_OK
+
+    assert read_unknown_completion_hazard("proj1") == record
+    assert "job registry shows its command running" in capsys.readouterr().err
+
+
 def test_a_forwarded_admission_request_answers_without_settling_anything(
     env, monkeypatch, capsys
 ):

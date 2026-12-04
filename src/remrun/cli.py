@@ -4324,6 +4324,9 @@ def _run_locked(
                 phase="command",
                 command=dispatch_command,
                 declared_label=getattr(args, "label", None),
+                # The label the fence saved, not a fresh reading: a rename in between
+                # would register the job under a label settling never compares.
+                source_controller=hazard.get("controller"),
             )
             begin_dispatch()
             result = observed_exec(
