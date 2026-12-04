@@ -120,7 +120,9 @@ folder the command makes is not created locally. Under a slash-less output that 
 a folder, remrun only adds files: a local file there that the command deleted, or
 replaced with different bytes, is kept and reported as a conflict (exit 2), with the
 command's copy saved beside the conflict. Write the output as `dir/` to have
-replacements and deletions mirrored.
+replacements and deletions mirrored. A tracked file edited locally under a slash-less
+output refuses the run (`source-dirty`), as it did before such outputs covered folders;
+under `dir/`, the pullback owns the edit.
 Under a `dir/` output, a file the command deletes is deleted locally only when its
 local copy at launch hashed the same as the commit's copy the command started from. A local edit, or a file above `hash_small_files_below_mb` that
 was not hashed, is kept and reported as a conflict (exit 2). So is a file the command

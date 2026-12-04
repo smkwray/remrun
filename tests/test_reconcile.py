@@ -2473,3 +2473,32 @@ def test_a_file_renamed_into_a_folder_of_its_own_name_keeps_the_local_file(
                        include_paths=["out", "out/"], within=["out", "out/"])
     assert post.conflicts == ["out/keep.txt"] and post.deleted_local == []
     assert (local / "out" / "keep.txt").read_text() == "kept"
+
+
+def test_an_output_moved_away_before_the_final_scan_is_not_reported_delivered(
+    tmp_path: Path, monkeypatch
+):
+    """A local rename between an output's install and the run's final look leaves
+    nothing at the output's path: it is not counted as pulled, and the run is
+    unresolved rather than reported delivered."""
+    local, remote_root, t, _backup = setup(tmp_path)
+    (local / "out").mkdir()
+    remote = Path(remote_root)
+    remote.mkdir(parents=True)
+    pre_local = build_manifest(local, [], hash_below_bytes=1_000_000)
+    pre_remote = build_manifest(remote, [], hash_below_bytes=1_000_000)
+    (remote / "out").mkdir()
+    (remote / "out" / "new.txt").write_text("new", encoding="utf-8")
+    after = build_manifest(remote, [], hash_below_bytes=1_000_000)
+    real_scan = reconcile_module._build_local_manifest
+
+    def moved_then_scan(*args, **kwargs):  # noqa: ANN002, ANN003
+        if (local / "out").exists():
+            (local / "out").rename(local / "elsewhere")
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(reconcile_module, "_build_local_manifest", moved_then_scan)
+    post = _pull_after(t, local, remote_root, tmp_path, pre_local, pre_remote,
+                       excludes=[], post_remote_manifest=after,
+                       include_paths=["out", "out/"], within=["out", "out/"])
+    assert post.pulled == [] and post.conflicts == ["out/new.txt"]

@@ -1293,6 +1293,21 @@ def postrun_pullback(
         include_paths=include_paths,
         within=within,
     )
+    # A delivered output must still be at its path when the run is judged: one a local
+    # rename has moved since its install was not delivered there.
+    for paths in (result.pulled, result.skipped_identical):
+        for rel in list(paths):
+            if rel in result.local_manifest_after:
+                continue
+            try:
+                there = _fresh_local_entry(local_root / rel, hash_if_size=None)
+            except TransportError:
+                there = None
+            if there is None:
+                paths.remove(rel)
+                result.conflicts.append(rel)
+                next_local.pop(rel, None)
+                next_remote.pop(rel, None)
     if not result.conflicts:
         # Retire unchanged legacy records without adopting unrelated edits that
         # still belong to the next preflight.

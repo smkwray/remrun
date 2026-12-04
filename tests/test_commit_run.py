@@ -752,13 +752,20 @@ def test_a_file_made_where_the_project_has_a_folder_never_replaces_it(commit_env
     assert (Path(work["tree"]) / "result").read_text() == "file"
 
 
-def test_an_edited_tracked_file_under_a_slash_less_output_is_not_source_dirty(commit_env):
-    """The pullback owns everything under `--output out`, as under `out/`, so a tracked
-    file edited there is not a dirty source that refuses the run."""
+def test_an_edited_tracked_file_under_a_slash_less_output_is_a_dirty_source(commit_env):
+    """`--output out` admits no edit to a tracked file under a folder `out`: the command
+    starts from HEAD, and before slash-less outputs covered folders such an edit was a
+    dirty source too. Written `out/`, the pullback owns the folder and the edit."""
     env = commit_env
     (env["project"] / "out" / "keep.txt").write_text("edited output\n", encoding="utf-8")
     status, _run_id = _launch(env["state"], [
         "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out", "--",
+        *_py(_write("out/r.txt", "r")),
+    ])
+    assert status == EXIT_CONFLICT
+    assert not (env["project"] / "out" / "r.txt").exists()
+    status, _run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
         *_py(_write("out/r.txt", "r")),
     ])
     assert status == EXIT_OK
@@ -928,7 +935,7 @@ def test_a_rename_in_case_only_never_deletes_the_local_file(
     assert _lease_fences(env) == {run_id: [output]}
 
 
-@pytest.mark.parametrize("output", ["out", "out/"])
+@pytest.mark.parametrize("output", ["out/"])  # `out` refuses the edit at launch
 def test_a_deletion_with_nothing_left_to_delete_is_not_a_conflict(commit_env, output):
     """A local edit the command never saw holds its deletion; but once the local copy is
     gone as well, the deletion removes nothing, so it is no conflict and the lease goes."""
@@ -944,7 +951,7 @@ def test_a_deletion_with_nothing_left_to_delete_is_not_a_conflict(commit_env, ou
     assert _lease_fences(env) == {}
 
 
-@pytest.mark.parametrize("output", ["out", "out/"])
+@pytest.mark.parametrize("output", ["out/"])  # `out` refuses the edit at launch
 def test_a_command_deleting_its_copy_never_deletes_a_local_edit(commit_env, output):
     """An edited tracked output may launch (the pullback owns it), but the command
     starts from HEAD's copy. Its deleting that copy says nothing about the local edit,
@@ -2768,6 +2775,8 @@ def test_a_run_launched_with_literal_outputs_resumes_with_them(commit_env, monke
     (env["project"] / "out" / "x.tmp").write_text("tracked scratch", encoding="utf-8")
     _git(env["project"], "add", "out/x.tmp")
     _git(env["project"], "commit", "-qm", "scratch")
+    # Absent locally, yet no dirty source under the literal output `out`.
+    _git(env["project"], "update-index", "--assume-unchanged", "out/x.tmp")
     (env["project"] / "out" / "x.tmp").unlink()
     transports = _detached_commit_transport(monkeypatch)
     status, run_id = _launch(env["state"], [

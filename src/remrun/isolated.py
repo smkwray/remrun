@@ -174,7 +174,9 @@ def commit_source(plan: RunPlan) -> CommitSource:
     commit = _git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}").decode().strip()
     if len(commit) not in {40, 64}:
         raise CommitSourceError("--transfer commit needs a commit at HEAD")
-    declared = (*plan.covered_outputs, *plan.inputs)
+    # As written: a slash-less output covers a tracked folder's files only for the
+    # pullback, never to admit edits that the command did not start from.
+    declared = (*plan.outputs, *plan.inputs)
     dirty = sorted({
         path for path in _status_paths(
             _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=no")
