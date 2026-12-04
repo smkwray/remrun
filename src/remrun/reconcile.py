@@ -10,7 +10,7 @@ from typing import Callable, Iterator
 
 from .config import case_insensitive, casefold_collisions, current_os_key, device_os_key
 from .manifest import (
-    FileEntry, Manifest, ManifestError, build_manifest, path_within, sha256_file,
+    FileEntry, Manifest, ManifestError, build_manifest, path_identity, path_within, sha256_file,
     should_exclude, stat_identity,
 )
 from .transfer_plan import (
@@ -988,6 +988,7 @@ def postrun_pullback(
     unhashed: list[str] | tuple[str, ...] = (),
     report: Callable[..., None] | None = None,
     post_remote_manifest: Manifest | None = None,
+    launch_equal_deletes: bool = False,
 ) -> PullbackResult:
     """Pull command-caused remote changes back to local project paths.
 
@@ -1004,6 +1005,14 @@ def postrun_pullback(
     deletions: the caller found something there the manifests cannot represent (a
     symlink or special file). ``unhashed`` patterns mark remote scratch (see
     ``build_manifest``); give the pre-run remote manifest the same ones.
+
+    A deletion is held as a conflict, the local file kept, while the remote tree still
+    holds a path that differs from it only in case or Unicode form: the command renamed
+    it, and on a controller that ignores case the deletion would remove the renamed
+    file too. With ``launch_equal_deletes`` (a command that started from a copy other
+    than the local tree, such as a commit run's HEAD), a deletion is mirrored only when
+    the launch manifests hash the local and remote copies to the same bytes; otherwise
+    deleting the command's copy says nothing about the local one, which is kept.
 
     Each local re-check and the write it decides happen under the local tree's write
     lock, so a concurrent pullback or preflight of another remrun process that wrote
@@ -1031,6 +1040,10 @@ def postrun_pullback(
     )
     _require_listed_root(transport, remote_root, post_remote, pre_remote_manifest)
     changed, deleted = diff_remote_changes(pre_remote_manifest, post_remote)
+    # Every spelling the remote tree holds, inside the outputs or not.
+    remote_spellings: dict[str, set[str]] = {}
+    for rel in post_remote:
+        remote_spellings.setdefault(path_identity(rel), set()).add(rel)
     if within is not None:
         result.outside = [
             rel for rel in [*changed, *deleted] if not path_within(rel, within)
@@ -1204,6 +1217,16 @@ def postrun_pullback(
         for rel in deleted:
             local_path = local_root / rel
             pre_local_entry = pre_local_manifest.get(rel)
+            if remote_spellings.get(path_identity(rel), set()) - {rel}:
+                result.conflicts.append(rel)  # renamed in case or form only: keep it
+                continue
+            if launch_equal_deletes and pre_local_entry is not None:
+                seeded = pre_remote_manifest.get(rel)
+                if seeded is None or seeded.sha256 is None or (
+                    pre_local_entry.sha256 != seeded.sha256
+                ):
+                    result.conflicts.append(rel)  # the command never saw the local bytes
+                    continue
             if pre_local_entry is not None and pre_local_entry.legacy_metadata:
                 # Compare the old launch record using the evidence it actually held.
                 # Pin the current version for the subsequent backup and unlink.

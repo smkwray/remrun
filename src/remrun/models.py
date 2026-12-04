@@ -209,10 +209,14 @@ class RunPlan:
     # Project-relative files whose target copy must hash-equal the local one before an
     # untransferred (``transfer_mode == "none"``) run dispatches.
     verify: tuple[str, ...] = ()
-    # ``transfer_mode == "commit"``: the declared outputs (``output_scope`` gives the
-    # paths they cover) and the working-tree files copied over the commit.
+    # ``transfer_mode == "commit"``: the declared outputs and the working-tree files
+    # copied over the commit.
     outputs: tuple[str, ...] = ()
     inputs: tuple[str, ...] = ()
+    # The paths the outputs cover (``manifest.output_scope``), saved with a durable run
+    # so that its resume matches what it launched with. None for a run launched before
+    # it was saved: there each output covers only what it literally names.
+    output_scope: tuple[str, ...] | None = None
     # The global excludes alone; a commit run's private tree is manifested with these so
     # outputs under project excludes stay visible. Already part of ``excludes``.
     tree_excludes: list[str] = field(default_factory=list)
@@ -223,6 +227,11 @@ class RunPlan:
     # A recovery plan for a run whose original checkout is missing or was replaced:
     # enough to authenticate the target and finalize, never to write into the project.
     checkout_unavailable: bool = False
+
+    @property
+    def covered_outputs(self) -> tuple[str, ...]:
+        """The paths this run's outputs cover, as output matching takes them."""
+        return self.outputs if self.output_scope is None else self.output_scope
 
     def as_dict(self) -> dict[str, Any]:
         result = {
@@ -256,6 +265,8 @@ class RunPlan:
         if self.transfer_mode == "commit":
             result["outputs"] = list(self.outputs)
             result["inputs"] = list(self.inputs)
+            if self.output_scope is not None:
+                result["output_scope"] = list(self.output_scope)
         if self.workload is not None:
             result["workload"] = self.workload.as_dict()
         if self.bootstrap is not None:

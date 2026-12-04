@@ -890,6 +890,82 @@ def test_local_edit_during_the_run_is_saved_as_a_conflict(commit_env):
     assert _summary(env["state"], run_id)["work"]["state"] == "retained"
 
 
+def _case_sensitive_target_lookups(monkeypatch) -> None:
+    """The LocalSim target shares this filesystem, which may ignore case. Make its
+    absence checks spelling-exact, as a case-sensitive target's are."""
+    real = LocalSimTransport._remote_planned_delete
+
+    def exact(self, root, rel, expected, origin_absent=None):  # noqa: ANN001
+        here = Path(root)
+        for part in rel.split("/"):
+            if not here.is_dir() or part not in os.listdir(here):
+                return "absent"
+            here = here / part
+        return real(self, root, rel, expected, origin_absent)
+
+    monkeypatch.setattr(LocalSimTransport, "_remote_planned_delete", exact)
+
+
+@pytest.mark.parametrize("output", ["out", "out/"])
+@pytest.mark.parametrize("rename", [("out/keep.txt", "out/KEEP.txt"), ("out", "OUT")])
+def test_a_rename_in_case_only_never_deletes_the_local_file(
+    commit_env, monkeypatch, output, rename
+):
+    """On a case-sensitive target, renaming `out/keep.txt` to `out/KEEP.txt` (or `out`
+    to `OUT`) lists the old spelling as deleted. A controller that ignores case cannot
+    take the new spelling beside the old one, so mirroring that deletion would lose the
+    file: it is held as a conflict, and the tree and the lease are kept."""
+    env = commit_env
+    _case_sensitive_target_lookups(monkeypatch)
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", output, "--",
+        *_py(f"import os;os.rename({rename[0]!r},{rename[1]!r})"),
+    ])
+    assert status == EXIT_CONFLICT
+    assert "keep.txt" in os.listdir(env["project"] / "out")
+    assert (env["project"] / "out" / "keep.txt").read_text() == "tracked output\n"
+    assert _summary(env["state"], run_id)["work"]["state"] == "retained"
+    assert _lease_fences(env) == {run_id: [output]}
+
+
+@pytest.mark.parametrize("output", ["out", "out/"])
+def test_a_command_deleting_its_copy_never_deletes_a_local_edit(commit_env, output):
+    """An edited tracked output may launch (the pullback owns it), but the command
+    starts from HEAD's copy. Its deleting that copy says nothing about the local edit,
+    which is kept as a conflict rather than deleted, possibly beyond any backup."""
+    env = commit_env
+    keep = env["project"] / "out" / "keep.txt"
+    keep.write_text("edited output\n", encoding="utf-8")
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", output, "--",
+        *_py("import os;os.remove('out/keep.txt')"),
+    ])
+    assert status == EXIT_CONFLICT
+    assert keep.read_text() == "edited output\n"
+    assert _summary(env["state"], run_id)["work"]["state"] == "retained"
+
+
+def test_a_command_deletion_is_mirrored_only_when_the_launch_bytes_are_proven_equal(
+    commit_env,
+):
+    """An unedited output the command deletes is deleted locally too. Equality must be
+    proven by hash: with hashing off, the launch copies cannot be compared, so the
+    local file is kept and the run reports a conflict."""
+    env = commit_env
+    keep = env["project"] / "out" / "keep.txt"
+    argv = ["run", "LOCAL_SIM", "--transfer", "commit", "--output", "out", "--",
+            *_py("import os;os.remove('out/keep.txt')")]
+    assert _launch(env["state"], argv)[0] == EXIT_OK
+    assert not keep.exists()
+
+    _git(env["project"], "checkout", "--", "out/keep.txt")
+    env["defaults"].write_text(env["defaults"].read_text().replace(
+        "hash_small_files_below_mb = 8", "hash_small_files_below_mb = 0"
+    ))
+    assert _launch(env["state"], argv)[0] == EXIT_CONFLICT
+    assert keep.read_text() == "tracked output\n"
+
+
 def test_a_case_fold_collision_keeps_the_lease_and_the_tree(commit_env, monkeypatch):
     """A case-sensitive target can write `out/A.txt` beside `out/a.txt`; a case-insensitive
     controller can hold only one, so the pullback skips both as a conflict and saves
@@ -2597,6 +2673,85 @@ def test_durable_commit_run_resumes_finalizes_once_and_learns_its_cost(
     (env["project"] / "out" / "r.txt").write_text("edited after", encoding="utf-8")
     assert main(["resume", run_id]) == EXIT_OK  # already finalized: nothing pulled again
     assert (env["project"] / "out" / "r.txt").read_text() == "edited after"
+
+
+def _as_launched_before_output_scopes(env: dict, run_id: str, dropped: tuple = ()) -> None:
+    """Rewrite a durable run's saved state as an older controller left it: no saved
+    output scope, and no launch-manifest entry that only the folder scope added."""
+    def strip(node) -> bool:  # noqa: ANN001
+        if isinstance(node, dict):
+            found = node.pop("output_scope", None) is not None
+            return any([strip(value) for value in node.values()]) or found
+        return isinstance(node, list) and any([strip(value) for value in node])
+
+    for path in env["state"].rglob("*.json"):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if strip(data):
+            path.write_text(json.dumps(data), encoding="utf-8")
+    manifest = env["state"] / "runs" / run_id / "pre_remote_manifest.json"
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    data["files"] = [entry for entry in data["files"] if entry["path"] not in dropped]
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_a_run_launched_with_literal_outputs_resumes_with_them(commit_env, monkeypatch):
+    """A durable run launched before outputs covered folders resumes as it launched:
+    `--output out` names the file `out` only. Read with today's scope, an excluded
+    HEAD file under `out/` that neither launch manifest listed would come back as the
+    command's write and be copied into the project."""
+    env = commit_env
+    env["defaults"].write_text(env["defaults"].read_text().replace(
+        '"__pycache__/**"]', '"__pycache__/**", "*.tmp"]'
+    ))
+    (env["project"] / "out" / "x.tmp").write_text("tracked scratch", encoding="utf-8")
+    _git(env["project"], "add", "out/x.tmp")
+    _git(env["project"], "commit", "-qm", "scratch")
+    (env["project"] / "out" / "x.tmp").unlink()
+    transports = _detached_commit_transport(monkeypatch)
+    status, run_id = _launch(env["state"], [
+        "run", "--durable", "TEST", "--transfer", "commit", "--output", "out", "--",
+        *_py("print(1)"),
+    ])
+    assert status == EXIT_INFRA
+    _as_launched_before_output_scopes(env, run_id, dropped=("out/x.tmp",))
+    transports["TEST"].unreachable = False
+    transports["TEST"].finish(run_id)
+    assert main(["resume", run_id]) == EXIT_OK
+    assert not (env["project"] / "out" / "x.tmp").exists()
+    assert _lease_fences(env) == {}
+
+
+def test_a_literal_file_output_resumes_under_the_checks_it_launched_with(
+    commit_env, monkeypatch
+):
+    """A file output `a/dist` launched beside a `**/dist/**` global exclude before
+    outputs covered folders. Its resume must not refuse it under today's check for
+    what a folder there would hold, or the run never delivers and keeps its lease."""
+    env = commit_env
+    env["defaults"].write_text(env["defaults"].read_text().replace(
+        '"__pycache__/**"]', '"__pycache__/**", "**/dist/**"]'
+    ))
+    import remrun.planner as planner
+
+    transports = _detached_commit_transport(monkeypatch)
+    with monkeypatch.context() as old_controller:
+        # An older controller did not check what a folder at a file output would hold.
+        real = planner.should_exclude
+        old_controller.setattr(
+            planner, "should_exclude",
+            lambda rel, patterns: not rel.endswith("/x") and real(rel, patterns),
+        )
+        status, run_id = _launch(env["state"], [
+            "run", "--durable", "TEST", "--transfer", "commit", "--output", "a/dist", "--",
+            *_py(_write("a/dist", "built")),
+        ])
+    assert status == EXIT_INFRA
+    _as_launched_before_output_scopes(env, run_id)
+    transports["TEST"].unreachable = False
+    transports["TEST"].finish(run_id)
+    assert main(["resume", run_id]) == EXIT_OK
+    assert (env["project"] / "a" / "dist").read_text() == "built"
+    assert _lease_fences(env) == {}
 
 
 def test_durable_resume_retries_a_failed_tree_removal(commit_env, monkeypatch):

@@ -36,7 +36,6 @@ from .manifest import (
     ManifestError,
     build_manifest,
     nonregular_paths,
-    output_scope,
     path_identity,
     path_within,
     sha256_file,
@@ -175,7 +174,7 @@ def commit_source(plan: RunPlan) -> CommitSource:
     commit = _git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}").decode().strip()
     if len(commit) not in {40, 64}:
         raise CommitSourceError("--transfer commit needs a commit at HEAD")
-    declared = (*output_scope(plan.outputs), *plan.inputs)
+    declared = (*plan.covered_outputs, *plan.inputs)
     dirty = sorted({
         path for path in _status_paths(
             _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=no")
@@ -214,7 +213,7 @@ def commit_source(plan: RunPlan) -> CommitSource:
             )
     _refuse_respelled_outputs(plan.outputs, [*tracked, *plan.inputs])
     try:
-        odd = nonregular_paths(root, output_scope(plan.outputs))
+        odd = nonregular_paths(root, plan.covered_outputs)
     except ManifestError as exc:
         raise CommitSourceError(f"--output: {exc}") from exc
     if odd:
@@ -1047,7 +1046,7 @@ def seed_commit_tree(
     # Scratch (the project's transfer excludes) is never hashed, here or after the run,
     # and a directory they cover entirely is not walked: only a path outside them
     # needs content identity to be judged unexpected.
-    outputs = output_scope(plan.outputs)
+    outputs = plan.covered_outputs
     write_manifest(rdir / "pre_remote_manifest.json", transport.manifest(
         work.tree, plan.tree_excludes, plan.hash_below_bytes, include_paths=outputs,
         unhashed=plan.excludes,
@@ -1197,7 +1196,7 @@ def finalize_commit_outputs(
     Outputs return only into the checkout whose directory identity is ``checkout``.
     """
     pre_paths = (rdir / "pre_remote_manifest.json", rdir / "pre_local_manifest.json")
-    outputs = output_scope(plan.outputs)
+    outputs = plan.covered_outputs
     if not all(path.is_file() for path in pre_paths):
         raise TransportError(
             "the commit run's launch manifests are missing; its outputs cannot be attributed"
@@ -1235,6 +1234,7 @@ def finalize_commit_outputs(
             held=unsupported,
             unhashed=plan.excludes,
             report=report,
+            launch_equal_deletes=True,
         )
     except ManifestFormatError as exc:
         # A malformed launch record cannot attribute outputs: nothing is delivered.

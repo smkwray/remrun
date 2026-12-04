@@ -12,7 +12,7 @@ from .config import (
     resolve_excludes,
     scheduler_config,
 )
-from .manifest import path_identity, should_exclude
+from .manifest import output_scope, path_identity, should_exclude
 from .models import RunPlan
 from .project import detect_project, find_project_config
 from .resource_context import select_workload
@@ -91,9 +91,12 @@ def make_run_plan(
     outputs: list[str] | tuple[str, ...] = (),
     inputs: list[str] | tuple[str, ...] = (),
     setup_only: bool = False,
+    literal_outputs: bool = False,
 ) -> RunPlan:
     """Plan one run. ``setup_only`` is `remrun bootstrap`: a commit run with no command,
-    so it declares no outputs."""
+    so it declares no outputs. ``literal_outputs`` rebuilds a durable commit run saved
+    before its output scope was: each output covers only what it names, and only a
+    ``dir/`` output is refused for what a global exclude matches inside it."""
     mode = _transfer_mode(config, transfer_mode)
     verify_paths = tuple(dict.fromkeys(_verify_path(path) for path in verify))
     output_paths = tuple(
@@ -122,7 +125,8 @@ def make_run_plan(
             parts = path.rstrip("/").split("/")
             probes = ["/".join(parts[:depth]) for depth in range(1, len(parts) + 1)]
             inside = path.rstrip("/") + "/x"
-            probes.append(inside)
+            if path.endswith("/") or not literal_outputs:
+                probes.append(inside)
             matched = next((probe for probe in probes if should_exclude(probe, tree_excludes)), None)
             if matched is not None:
                 where = "what is under it" if matched == inside else matched
@@ -164,6 +168,9 @@ def make_run_plan(
         verify=verify_paths,
         outputs=output_paths,
         inputs=input_paths,
+        output_scope=(
+            output_scope(output_paths) if mode == "commit" and not literal_outputs else None
+        ),
         tree_excludes=tree_excludes,
         project_config_path=project_config_path,
         excludes=resolve_excludes(config, project_config),

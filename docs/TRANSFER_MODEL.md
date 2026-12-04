@@ -110,7 +110,19 @@ a folder, or a folder where it made a file, the pullback stops (exit 3) or saves
 conflict (exit 2), leaves the local side as it is, and keeps the tree and the lease.
 An output that a global exclude covers (the pattern matches the path itself, a
 directory above it, or everything in it: `.git/`, `node_modules/`, `results.tmp/`) is
-refused when the run is planned. Paths are compared as prefixes, so `out` and `out/sub` overlap.
+refused when the run is planned. Paths are compared as prefixes, so `out` and `out/sub`
+overlap. A durable run resumes with the outputs it launched with: one launched by a
+remrun from before slash-less outputs covered folders still covers only what each
+output names.
+
+Only regular files return: a folder output brings back the files in it, and an empty
+folder the command makes is not created locally. A file the command deletes is deleted
+locally only when its local copy at launch hashed the same as the commit's copy the
+command started from. A local edit, or a file above `hash_small_files_below_mb` that
+was not hashed, is kept and reported as a conflict (exit 2). So is a file the command
+renamed in case or Unicode form only (`keep.txt` to `KEEP.txt`, `out/` to `OUT/`): a
+controller that ignores case cannot hold both spellings, and deleting the old one
+would remove the file.
 
 Refusals before the target is chosen (exit 2, nothing written anywhere):
 

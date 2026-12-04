@@ -5900,6 +5900,9 @@ def _load_resume_plan(
             command=command, scope_name=saved_plan.get("write_scope"), json_events=False,
             requested_workload=None, allow_default_workload=False, transfer_mode=saved_mode,
             verify=saved_paths["verify"], outputs=saved_paths["outputs"], inputs=saved_paths["inputs"],
+            # What the outputs cover is part of what ran: a run saved without its scope
+            # covers what its outputs literally name.
+            literal_outputs=saved_mode == "commit" and "output_scope" not in saved_plan,
         )
         plan = replace(plan, target_reason=saved_reason, label=saved_label, admission=saved_admission)
         if plan.as_dict() != saved_plan:
