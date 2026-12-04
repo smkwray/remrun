@@ -6975,10 +6975,23 @@ def cmd_cancel(args: argparse.Namespace, reporter: Reporter) -> int:
     try:
         if _abandoned_run(run_id) is not None:  # settled while this cancel started
             return _report_abandoned(run_id, reporter, owned=True)
+        summary = read_json(summary_path)
+        if isinstance(summary, dict) and summary.get("completion_state") in {
+            "complete", "finalization_complete",
+        }:
+            # The process that waited on the run finalized it, or checkpointed its
+            # finalization, before it left: recover from that as `resume` does.
+            return _resume_owned(resume_args, reporter, plan, record, rdir, summary_path,
+                                 config)
         status = transport.durable_status(run_id, token)
         _validate_durable_identity(status, record)
         if status.get("state") not in {"complete", "failed"}:
-            if not _request_durable_stop(**stop, status=status, summary_path=summary_path):
+            # A stop already confirmed (by this cancel before the waiting process left)
+            # keeps its receipt: only the exit is still to come, so it is waited for.
+            confirmed = (read_json(_durable_record_path(rdir)) or {}).get("cancel")
+            if not (isinstance(confirmed, dict) and confirmed.get("owned_job_cancelled") is True
+                    ) and not _request_durable_stop(**stop, status=status,
+                                                    summary_path=summary_path):
                 return EXIT_INFRA
             deadline = time.monotonic() + DURABLE_CANCEL_SETTLE_SECONDS
             while status.get("state") not in {"complete", "failed"}:

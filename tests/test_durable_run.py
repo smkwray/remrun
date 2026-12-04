@@ -2437,6 +2437,84 @@ def test_a_cancel_whose_waiting_controller_leaves_finalizes_the_run_itself(
     assert _run_fences(durable_env["state"]) == set()
 
 
+def test_a_take_over_keeps_the_stop_it_confirmed_and_waits_for_the_exit(
+    durable_env, monkeypatch, capsys
+):
+    """The waiting controller leaves just after `cancel` confirmed the stop, while the
+    target still reports the run running. Taking over, the cancel keeps that confirmed
+    receipt and waits for the exit instead of stopping again: a second request that
+    fails must never overwrite the confirmation and strand the run's output remotely."""
+    fake, run_id = _detached_untransferred_run(durable_env, monkeypatch)
+    waiting = ProjectLock(f"proj1 untransferred run {run_id}", "TEST", run_id=run_id).acquire()
+    real_cancel, real_status = fake.cancel_observed, fake.durable_status
+    before_stop: list[dict] = []
+    stopped: list[int] = []
+
+    def stop_then_waiter_leaves(observation, *, cwd, timeout=30.0):  # noqa: ANN001, ANN202
+        if stopped:
+            raise TransportError("injected connection loss during a second stop")
+        stopped.append(1)
+        result = real_cancel(observation, cwd=cwd, timeout=timeout)
+        waiting.release()
+        return result
+
+    def exit_published_a_moment_later(*args, **kwargs):  # noqa: ANN002, ANN003
+        status = real_status(*args, **kwargs)
+        if not before_stop:
+            before_stop.append(status)
+        elif len(stopped) == 1 and len(before_stop) == 1:
+            before_stop.append(status)
+            return before_stop[0]  # the supervisor has not recorded the exit yet
+        return status
+
+    monkeypatch.setattr(fake, "cancel_observed", stop_then_waiter_leaves)
+    monkeypatch.setattr(fake, "durable_status", exit_published_a_moment_later)
+    capsys.readouterr()
+
+    assert main(["cancel", run_id]) == 137
+
+    assert stopped == [1] and "cancel_takes_over" in capsys.readouterr().err
+    record = json.loads((durable_env["state"] / "runs" / run_id / "durable.json").read_text())
+    assert record["cancel"]["owned_job_cancelled"] is True
+    summary = _summary(durable_env["state"], run_id)
+    assert (summary["completion_state"], summary["exit_code"]) == ("complete", 137)
+    assert _run_fences(durable_env["state"]) == set()
+
+
+def test_a_take_over_reports_the_result_the_leaving_controller_finalized(
+    durable_env, monkeypatch, capsys
+):
+    """The waiting controller finalizes the run, and removes the target's record of it,
+    while `cancel` reads the run's status. The cancel then takes over a run that is
+    already finalized, and reports that result as `resume` would."""
+    fake, run_id = _detached_untransferred_run(durable_env, monkeypatch)
+    assert fake.status is not None
+    fake.status = {**fake.status, "state": "complete", "wrapper_exit_code": 3,
+                   "acknowledged_at": 1000.0, "ended_at": 1001.0}
+    waiting = ProjectLock(f"proj1 untransferred run {run_id}", "TEST", run_id=run_id).acquire()
+    real_status = fake.durable_status
+    finalized: list[int] = []
+
+    def waiter_finalizes_meanwhile(*args, **kwargs):  # noqa: ANN002, ANN003
+        if finalized:
+            raise cli.DurableStateError("the target holds no durable state for this run")
+        status = real_status(*args, **kwargs)
+        if not hasattr(waiter_finalizes_meanwhile, "busy"):
+            waiter_finalizes_meanwhile.busy = True
+            waiting.release()
+            finalized.append(main(["resume", run_id]))
+        return status
+
+    monkeypatch.setattr(fake, "durable_status", waiter_finalizes_meanwhile)
+    capsys.readouterr()
+
+    assert main(["cancel", run_id]) == 3
+
+    assert finalized == [3]
+    assert "durable_already_finalized" in capsys.readouterr().err
+    assert _summary(durable_env["state"], run_id)["completion_state"] == "complete"
+
+
 def test_one_process_at_a_time_waits_on_an_untransferred_run(durable_env, monkeypatch, capsys):
     """With no project lock, the per-run lock is what stops two processes finalizing
     one untransferred run, and what tells cancel a controller is still waiting."""
