@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from ._durable_runner import pid_liveness
-from .manifest import FileEntry, Manifest
+from .manifest import FileEntry, Manifest, path_identity
 
 
 def started(pid: int) -> int | None:
@@ -560,9 +560,9 @@ def per_run_completion_fences(
             ) from exc
         record = _validate_unknown_completion_hazard(
             data, project_id=project_id, path=path, per_run=True)
-        if unknown_completion_hazard_path(
+        if _fs_name(str(unknown_completion_hazard_path(
             project_id, state_root, run_id=record["run_id"]
-        ) != path:
+        ))) != _fs_name(str(path)):
             raise UnknownCompletionHazardError(
                 f"per-run completion fence at {path} names run {record['run_id']!r}, which "
                 "is stored under another name"
@@ -597,12 +597,13 @@ def unknown_completion_fences(
                     f"unknown-completion fences at {folder} cannot be read: "
                     f"{type(exc).__name__}"
                 ) from exc
-            names = set(_listed_names(folder))
-            found = [(_listed_fence(folder / "unknown.json", False, state_root), False)] \
-                if "unknown.json" in names else []
-            if "runs" in names:
+            names = {_fs_name(name): name for name in _listed_names(folder)}
+            project_fence, runs = names.get(_fs_name("unknown.json")), names.get(_fs_name("runs"))
+            found = [(_listed_fence(folder / project_fence, False, state_root), False)] \
+                if project_fence is not None else []
+            if runs is not None:
                 found += [(_listed_fence(path, True, state_root), True)
-                          for path in _listed(folder / "runs", ".json")]
+                          for path in _listed(folder / runs, ".json")]
             if errors is not None:
                 for record, _per_run in found:
                     try:
@@ -636,7 +637,17 @@ def _listed_names(folder: Path) -> list[str]:
 
 
 def _listed(folder: Path, suffix: str = "") -> list[Path]:
-    return [folder / name for name in _listed_names(folder) if name.endswith(suffix)]
+    return [folder / name for name in _listed_names(folder)
+            if _fs_name(name).endswith(_fs_name(suffix))]
+
+
+def _fs_name(name: str) -> str:
+    """``name`` as this platform's native filesystem compares names: case-folded where
+    it ignores case (``config.case_insensitive``), so a listing finds every fence a
+    direct read would, ``x.JSON`` for ``x.json`` included."""
+    from .config import case_insensitive, current_os_key
+
+    return path_identity(name) if case_insensitive(current_os_key()) else name
 
 
 def _listed_fence(path: Path, per_run: bool, state_root: Path) -> dict[str, Any]:
@@ -656,7 +667,7 @@ def _listed_fence(path: Path, per_run: bool, state_root: Path) -> dict[str, Any]
     expected = unknown_completion_hazard_path(
         record["project_id"], state_root, run_id=record["run_id"] if per_run else None
     )
-    if expected != path:
+    if _fs_name(str(expected)) != _fs_name(str(path)):
         raise UnknownCompletionHazardError(
             f"unknown-completion hazard is stored under the wrong project or run at {path}"
         )

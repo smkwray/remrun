@@ -2011,6 +2011,25 @@ def test_every_new_run_id_is_one_portable_path_component():
         assert state_module.portable_component(run_id), run_id
 
 
+def test_a_fence_named_in_other_case_still_pins_its_run(env, capsys):
+    """On a filesystem that ignores case, `X.JSON` is the run's fence for a direct read,
+    so listing must find it too: `clean --keep 0` keeps the journal it pins."""
+    from remrun.config import case_insensitive, current_os_key
+
+    _stale_run(env, OLD_RUN, days=1, per_run=True)
+    fence = unknown_completion_hazard_path("proj1", run_id=OLD_RUN)
+    shouted = fence.with_suffix(".JSON")
+    fence.rename(shouted)
+    if not (case_insensitive(current_os_key()) and fence.exists()):
+        pytest.skip("this platform's filesystem tells names apart by case")
+    assert read_unknown_completion_hazard("proj1", run_id=OLD_RUN) is not None
+
+    assert main(["clean", "--keep", "0"]) == EXIT_OK
+
+    assert (env["state"] / "runs" / OLD_RUN / "summary.json").exists()
+    assert shouted.exists()
+
+
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
     """A fence whose created_at does not parse never expires. It is reported as an error
     of its project, which stays fenced: its other expired fences are not settled either,
