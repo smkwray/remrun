@@ -509,6 +509,52 @@ def test_a_lock_whose_metadata_rename_fails_leaves_nothing_behind(tmp_path: Path
     ProjectLock("proj", "MACBOX", state_root=tmp_path).acquire().release()
 
 
+@pytest.mark.parametrize("killed", ["publishing", "retiring"])
+def test_a_process_killed_while_taking_or_dropping_a_lock_never_leaves_it_ownerless(
+    tmp_path: Path, killed
+):
+    """A lock directory without its owner record can never be proved stale, so it would
+    block the project for good. A process killed while it publishes its lock, or while it
+    removes it, leaves no lock at all, only a leftover under a name nothing reads as a
+    lock, which pruning sweeps once it has been left alone for an hour."""
+    code = """
+import os, shutil, sys
+from pathlib import Path
+import remrun.state as state
+lock = state.ProjectLock(sys.argv[1], "MACBOX", Path(sys.argv[2]))
+def killed(*_args, **_kwargs):
+    os._exit(9)
+if sys.argv[3] == "publishing":
+    real_write = state.write_json
+    state.write_json = lambda path, *a, **k: (
+        killed() if path.name == "info.json" else real_write(path, *a, **k))
+    lock.acquire()
+else:
+    lock.acquire()
+    Path.rmdir = killed
+    shutil.rmtree = killed
+    lock.release()
+"""
+    src = Path(state_module.__file__).resolve().parents[1]
+    result = subprocess.run([sys.executable, "-c", code, "proj", str(tmp_path), killed],
+                            env={**os.environ, "PYTHONPATH": str(src)}, timeout=60)
+    assert result.returncode == 9
+
+    lock = ProjectLock("proj", "MACBOX", state_root=tmp_path)
+    lock.acquire().release()
+
+    leftovers = [path for path in lock.root.iterdir() if path.name != ".guard"]
+    marker = ".lock.staging-" if killed == "publishing" else ".lock.trash-"
+    assert [path.name.split(marker)[0] for path in leftovers] == ["whole"]
+    policy = state_module.RetentionPolicy()
+    state_module.prune_state(policy, state_root=tmp_path)
+    assert all(path.exists() for path in leftovers)  # it may still be in use
+    for path in leftovers:
+        os.utime(path, (time.time() - 7200, time.time() - 7200))
+    state_module.prune_state(policy, state_root=tmp_path)
+    assert not any(path.exists() for path in leftovers)
+
+
 def test_a_lock_survives_its_idle_folder_being_pruned_while_it_is_taken(
     tmp_path: Path, monkeypatch
 ):

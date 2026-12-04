@@ -602,8 +602,12 @@ def run_lock_key(project_id: str, kind: str, run_id: str) -> str:
     return f"{project_id} {'untransferred' if kind == 'none' else kind} run {run_id}"
 
 
-# A run's own lock folder, once empty and left alone this long, is removed by pruning.
+# A run's own lock folder, once empty and left alone this long, is removed by pruning,
+# and so is a lock directory left half staged or half retired by a process that died.
 RUN_LOCK_IDLE_SECONDS = 3600
+
+# Name parts of a lock directory being published or retired; no lock name contains them.
+LOCK_STAGING, LOCK_TRASH = ".staging-", ".trash-"
 
 # Lock-table guards this process holds, by guard path and thread: a holder may take its
 # own guard again (a fence write inside a lock acquisition, say) without deadlocking.
@@ -868,11 +872,15 @@ class ProjectLock:
 
     @staticmethod
     def _remove_lock_dir(path: Path) -> bool:
+        """Retire a lock in one step: rename it to a unique ``.trash-`` name beside it,
+        then remove that. A process killed in between leaves only trash, which pruning
+        sweeps (``_stale_lock_leftovers``), never a lock without its owner record."""
+        trash = path.with_name(f"{path.name}{LOCK_TRASH}{secrets.token_hex(8)}")
         try:
-            (path / "info.json").unlink(missing_ok=True)
-            path.rmdir()
+            os.rename(path, trash)
         except OSError:
             return False
+        shutil.rmtree(trash, ignore_errors=True)
         return True
 
     def _adopt_exact_dead_run(self, conflicts: list[Path]) -> bool:
@@ -948,28 +956,32 @@ class ProjectLock:
                 self._reclaim_or_refuse(conflicts)
 
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                self.path.mkdir()
-            except FileExistsError as exc:
+            if self.path.exists():
                 raise LockError(
                     f"project {self.project_id} already locked at {self.path} "
                     f"({self._describe_holder(self.path)})"
-                ) from exc
+                )
+            # A lock directory without its owner record can never be proved stale, so it
+            # would block every later run. The lock is staged with its record under a
+            # name nothing reads as a lock, then published by one rename under the guard:
+            # a process killed at any point leaves either nothing or a whole lock.
+            staging = self.path.with_name(
+                f"{self.path.name}{LOCK_STAGING}{secrets.token_hex(8)}")
             try:
+                staging.mkdir()
                 write_json(
-                    self.path / "info.json",
+                    staging / "info.json",
                     {"project_id": self.project_id, "target": self.target,
                      "scope": self.scope or "project",
                      "run_id": self.run_id,
                      "pid": os.getpid(), "start": started(os.getpid()),
                      "acquired_at": utc_now_iso()},
                 )
+                os.rename(staging, self.path)
             except BaseException:
-                # A lock directory without its metadata can never be proved stale, so it
-                # would block every later run. This process created it with an exclusive
-                # mkdir and still holds the guard, so everything in it (including a staged
-                # ``info.json.tmp``) is its own: remove the whole directory.
-                shutil.rmtree(self.path, ignore_errors=True)
+                # Until the rename nothing names the staged directory as a lock, so it
+                # and everything in it are this process's own.
+                shutil.rmtree(staging, ignore_errors=True)
                 raise
 
     def acquire(self, wait_seconds: float = 0.0) -> "ProjectLock":
@@ -999,12 +1011,7 @@ class ProjectLock:
                 delay = min(delay * 2, 5.0)
 
     def release(self) -> None:
-        info = self.path / "info.json"
-        try:
-            info.unlink(missing_ok=True)
-            self.path.rmdir()
-        except OSError:
-            pass
+        self._remove_lock_dir(self.path)
 
     def __enter__(self) -> "ProjectLock":
         return self.acquire()
@@ -1124,6 +1131,24 @@ def abandoned_at(summary: object) -> datetime | None:
     return when.replace(tzinfo=timezone.utc)
 
 
+def _stale_lock_leftovers(root: Path, now: datetime) -> list[Path]:
+    """Lock directories a process was staging or retiring when it died, untouched for
+    ``RUN_LOCK_IDLE_SECONDS``. A live process keeps one only for the moment it takes to
+    publish or remove a lock."""
+    leftovers: list[Path] = []
+    tables = root / "locks" / "project"
+    for table in sorted(tables.iterdir()) if tables.is_dir() else ():
+        for folder in (table, table / "scopes"):
+            for marker in (LOCK_STAGING, LOCK_TRASH):
+                for path in sorted(folder.glob(f"*.lock{marker}*")):
+                    try:
+                        if now.timestamp() - path.stat().st_mtime >= RUN_LOCK_IDLE_SECONDS:
+                            leftovers.append(path)
+                    except OSError:
+                        continue
+    return leftovers
+
+
 def _idle_run_lock_folders(
     run_id: str, summary: object, root: Path, now: datetime, *, any_age: bool = False
 ) -> list[Path]:
@@ -1177,7 +1202,9 @@ def prune_state(
 ) -> PruneReport:
     """Prune the run journal under the state root.
 
-    Each run's own lock folders go once empty and idle (``_idle_run_lock_folders``).
+    Each run's own lock folders go once empty and idle (``_idle_run_lock_folders``), and
+    so do lock directories a dead process left half staged or retired
+    (``_stale_lock_leftovers``).
 
     Modes (first that applies wins per run):
     - ``keep=N``: protect the newest N runs, delete the rest entirely.
@@ -1195,6 +1222,10 @@ def prune_state(
     # resolution can record the operator action. A malformed hazard aborts pruning
     # rather than deleting evidence needed to repair it.
     exemptions.update(record["run_id"] for record, _ in unknown_completion_fences(root))
+    for leftover in _stale_lock_leftovers(root, now):
+        if not dry_run:
+            shutil.rmtree(leftover, ignore_errors=True)
+        report.details.append(f"remove {leftover.relative_to(root).as_posix()} (stale lock)")
     runs_root = root / "runs"
 
     run_dirs = sorted([d for d in runs_root.iterdir() if d.is_dir()],

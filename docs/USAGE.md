@@ -149,7 +149,7 @@ remrun keeps its own records outside the project: `~/.local/state/remrun` on mac
 | `max_backup_mb` | 1024 | Remove the oldest backups beyond this total |
 | `abandon_unresolved_after_days` | 7 | Abandon a run whose completion is still unknown ([When completion is unknown](#when-completion-is-unknown)); a positive integer |
 
-A run folder is kept while a fence names its run. An abandoned run's folder is aged from when it was abandoned, so its summary stays for `summary_retention_days` after that. Pruning also removes the lock folders a run took for itself under `locks/project/` once they are empty and have been idle for an hour; a project's own lock folder stays.
+A run folder is kept while a fence names its run. An abandoned run's folder is aged from when it was abandoned, so its summary stays for `summary_retention_days` after that. Pruning also removes the lock folders a run took for itself under `locks/project/` once they are empty and have been idle for an hour, and, after the same hour, whatever a remrun process killed while taking or dropping a lock left there; a project's own lock folder stays.
 
 `remrun clean --older-than DAYS`, `--keep N` and `--dry-run` prune on demand. `remrun clean` first settles every expired fence on this controller and pays what abandoned runs still owe; `--dry-run` lists them as `stale_run_abandonable`, `stale_run_owes`, or, for a run on a target that observes its jobs, `stale_run_needs_live_check`, and contacts no target, and `--json` lists them under `runs_abandoned`.
 
