@@ -2397,12 +2397,31 @@ def _owning_lock(
 ) -> ProjectLock:
     """The lock that owns a run while it is settled: the whole project lock for an
     ordinary run (which may reclaim the dead holders of exactly ``settling``), else the
-    run's own lock, which ``_run_lock`` also takes for ``run``, ``resume`` and ``cancel``."""
+    run's own lock, which ``_run_lock`` also takes for ``run``, ``resume`` and ``cancel``.
+    Its holder records that it is ``SETTLING`` the run, which it never finalizes."""
     if mode == "safe":
         return ProjectLock(project_id, target, run_id=run_id, report=reporter.event,
-                           settling=settling)
+                           settling=settling, purpose=SETTLING)
     return ProjectLock(run_lock_key(project_id, mode, run_id), target, run_id=run_id,
-                       report=reporter.event)
+                       report=reporter.event, purpose=SETTLING)
+
+
+# What a lock taken by ``_owning_lock`` records as its purpose.
+SETTLING = "settle"
+
+
+def _finalizer_holds(plan: RunPlan, run_id: str, reporter: Reporter) -> bool:
+    """Whether a live process that will finalize the run holds its lock: the `run` that
+    launched it, a `resume` or another `cancel`. A process settling it never finalizes
+    it, so `cancel` refuses meanwhile rather than stop the job and leave its fence and
+    outputs behind."""
+    purposes = _run_lock(plan, run_id, reporter).live_holder_purposes(run_id)
+    if SETTLING in purposes:
+        raise LockError(
+            f"run {run_id} is busy: another remrun process is settling it right now, so "
+            f"nothing was stopped; try `remrun cancel {run_id}` again shortly"
+        )
+    return bool(purposes)
 
 
 def _present(path: Path) -> bool:
@@ -6896,7 +6915,7 @@ def cmd_cancel(args: argparse.Namespace, reporter: Reporter) -> int:
     if isinstance(summary, dict) and summary.get("completion_state") in {
         "complete", "finalization_complete",
     }:
-        if plan.admission and run_id in _run_lock(plan, run_id, reporter).live_holder_run_ids():
+        if plan.admission and _finalizer_holds(plan, run_id, reporter):
             reporter.event("cancel_handed_off", run_id=run_id, state="complete")
             return EXIT_OK
         return cmd_resume(resume_args, reporter)
@@ -6914,7 +6933,7 @@ def cmd_cancel(args: argparse.Namespace, reporter: Reporter) -> int:
         "reporter": reporter, "transport": transport, "plan": plan, "record": record,
         "rdir": rdir, "hazard": hazard,
     }
-    if run_id in _run_lock(plan, run_id, reporter).live_holder_run_ids():
+    if _finalizer_holds(plan, run_id, reporter):
         # The original `run` (or a `resume`) is still waiting on this run and owns its
         # summary and finalization; racing it could pull outputs back twice.
         status = transport.durable_status(run_id, token)

@@ -1536,6 +1536,32 @@ def test_renaming_the_controller_never_hides_a_running_durable_job(
     assert "job registry shows its command running" in capsys.readouterr().err
 
 
+def test_cancel_refuses_while_a_settle_holds_the_run_and_stops_nothing(
+    durable_env, monkeypatch, capsys
+):
+    """A process settling a run holds its lock but never finalizes it. A `cancel` that
+    starts meanwhile must not take it for the controller that will finalize the run,
+    stop the job and report a hand-off: that would leave the fence and the outputs
+    behind. It says the run is busy, stops nothing, and can be tried again."""
+    fake, run_id, _fence = _expired_untransferred_durable_run(durable_env, monkeypatch, days=30)
+    cancelled: list[int] = []
+    real_check = cli._registry_shows_running
+
+    def cancel_meanwhile(*args, **kwargs):  # noqa: ANN002, ANN003
+        if not cancelled:
+            cancelled.append(main(["cancel", run_id]))
+        return real_check(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "_registry_shows_running", cancel_meanwhile)
+    capsys.readouterr()
+
+    assert main(["clean"]) == EXIT_OK
+
+    err = capsys.readouterr().err
+    assert cancelled == [EXIT_INTERNAL] and "is busy" in err
+    assert "cancel_handed_off" not in err and fake.cancel_calls == []
+
+
 def test_settling_owns_the_run_so_a_recovery_cannot_start_meanwhile(
     durable_env, monkeypatch, capsys
 ):

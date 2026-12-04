@@ -636,7 +636,8 @@ class ProjectLock:
                  adopt_dead_run: bool = False,
                  report: Callable[..., None] | None = None,
                  abandon_expired: Callable[[dict[str, Any]], object] | None = None,
-                 settling: dict[str, Any] | None = None) -> None:
+                 settling: dict[str, Any] | None = None,
+                 purpose: str | None = None) -> None:
         root = state_root or default_state_root()
         self.state_root = root
         self.root = lock_folder(project_id, root)
@@ -655,6 +656,7 @@ class ProjectLock:
         self.report = report
         self.abandon_expired = abandon_expired
         self.settling = settling
+        self.purpose = purpose
 
     @contextmanager
     def _staged_guard_record(self) -> Iterator[Path]:
@@ -840,6 +842,19 @@ class ProjectLock:
         paths = ([whole] if whole.exists() else []) + self._conflicting_scope_locks()
         return any(self._holder_liveness(self._lock_info(p))[0] is not False for p in paths)
 
+    def live_holder_purposes(self, run_id: str) -> set[str | None]:
+        """The ``purpose`` each live holder of this table's locks recorded for ``run_id``;
+        None for a holder that recorded none."""
+        whole = self.root / "whole.lock"
+        paths = ([whole] if whole.is_dir() else []) + self._conflicting_scope_locks()
+        purposes: set[str | None] = set()
+        for path in paths:
+            info = self._lock_info(path)
+            if info.get("run_id") == run_id and self._holder_liveness(info)[0] is True:
+                purpose = info.get("purpose")
+                purposes.add(purpose if isinstance(purpose, str) else None)
+        return purposes
+
     def live_holder_run_ids(self) -> set[str]:
         """Run ids recorded by this project's locks whose holder pid is running."""
         whole = self.root / "whole.lock"
@@ -973,7 +988,7 @@ class ProjectLock:
                     staging / "info.json",
                     {"project_id": self.project_id, "target": self.target,
                      "scope": self.scope or "project",
-                     "run_id": self.run_id,
+                     "run_id": self.run_id, "purpose": self.purpose,
                      "pid": os.getpid(), "start": started(os.getpid()),
                      "acquired_at": utc_now_iso()},
                 )
