@@ -1153,29 +1153,18 @@ def test_a_fence_expires_exactly_at_the_configured_age(env):
     assert read_unknown_completion_hazard("proj1") is None
 
 
-def test_an_abandoned_untransferred_run_still_holds_only_its_target(env, capsys):
-    """Controller death does not prove an untransferred command ended, and it may still
-    write in its target's checkout. Expired, the run is abandoned (its records and grant
-    are settled), but without proof of its end its fence keeps ordinary runs of the
-    project off that one target, until `resolve-unknown` says the command ended."""
+def test_an_untransferred_run_whose_controller_is_gone_settles_at_once(env, capsys):
+    """A run that is not durable is driven by its controller. Once its fence has
+    expired and its controller is provably gone, nothing more can come of it: the run
+    settles whole, and the ordinary run its fence refused goes ahead."""
     summary_path = _stale_run(env, OLD_RUN, days=8, per_run=True)
 
-    assert main(["run", "LOCAL_SIM", "--", "python", "-c", "open('ran.txt','w')"]) \
-        == EXIT_CONFLICT
-
-    assert not (env["remote_proj"] / "ran.txt").exists()
-    err = capsys.readouterr().err
-    assert "target-busy-untransferred" in err
-    assert f"resolve-unknown {OLD_RUN} --confirmed-ended" in err
-    assert "stale_run_abandoned" in err and "target_hold=true" in err
-    assert read_unknown_completion_hazard("proj1", run_id=OLD_RUN) is not None
-    resolution = json.loads(summary_path.read_text())["unknown_resolution"]
-    assert (resolution["action"], resolution["end"]) == ("abandoned", "unconfirmed")
-
-    assert main(["resolve-unknown", OLD_RUN, "--confirmed-ended"]) == EXIT_OK
-    assert read_unknown_completion_hazard("proj1", run_id=OLD_RUN) is None
-    assert json.loads(summary_path.read_text())["unknown_resolution"]["end"] == "confirmed"
     assert main(["run", "LOCAL_SIM", "--", "python", "-c", "open('ran.txt','w')"]) == EXIT_OK
+
+    assert (env["proj"] / "ran.txt").exists()
+    assert read_unknown_completion_hazard("proj1", run_id=OLD_RUN) is None
+    assert json.loads(summary_path.read_text())["unknown_resolution"]["end"] \
+        == "controller gone"
 
 
 def test_wait_lock_abandons_an_expired_fence_its_dead_holder_left(env, monkeypatch, capsys):
@@ -1285,6 +1274,11 @@ def test_a_grant_release_that_fails_is_retried_by_later_sweeps(env, monkeypatch,
         def __init__(self, config, coordinator) -> None:  # noqa: ANN001
             del config, coordinator
 
+        def status(self, request_id: str) -> dict:
+            if offline["now"]:
+                raise admission_module.AdmissionUnavailable("coordinator offline")
+            return {"state": "granted", "device": "LOCAL_SIM", "root_project": "proj1"}
+
         def release(self, request_id: str) -> dict:
             if offline["now"]:
                 raise admission_module.AdmissionUnavailable("coordinator offline")
@@ -1305,50 +1299,28 @@ def test_a_grant_release_that_fails_is_retried_by_later_sweeps(env, monkeypatch,
     assert json.loads(summary_path.read_text())["unknown_resolution"]["pending"] == []
 
 
-def _age(fence: Path, days: float) -> None:
-    record = json.loads(fence.read_text(encoding="utf-8"))
-    record["created_at"] = _days_ago(days)
-    fence.write_text(json.dumps(record), encoding="utf-8")
-
-
-def test_a_target_hold_lifts_on_its_own_at_twice_the_age(env, capsys):
-    """Nothing about an abandoned run stays forever or needs anyone asked. Its target
-    hold says when it lifts, and lifts then on its own; until that date it can be lifted
-    sooner only by proving the end oneself, never by asking someone."""
-    summary_path = _stale_run(env, OLD_RUN, days=13.9, per_run=True)
-    fence = state_module.unknown_completion_hazard_path("proj1", run_id=OLD_RUN)
-
-    assert main(["run", "LOCAL_SIM", "--", "python", "-c", "open('ran.txt','w')"]) \
-        == EXIT_CONFLICT
-    err = capsys.readouterr().err
-    assert "the hold lifts on its own" in err and not re.search(r"\bask", err.lower())
-
-    _age(fence, 14)
-    assert main(["run", "LOCAL_SIM", "--", "python", "-c", "open('ran.txt','w')"]) == EXIT_OK
-    assert (env["proj"] / "ran.txt").exists()
-    assert not fence.exists()
-    assert json.loads(summary_path.read_text())["unknown_resolution"]["end"] \
-        == "assumed after 2x"
-
-
-def test_auto_placement_skips_a_target_held_for_the_project(two_device_env, capsys):
-    """A target still held by an abandoned untransferred run is left out of `--auto`
-    placement, so an auto run never stops on the hold."""
-    held = "20260101T000000Z-SIM_A-proj1-aaaaaa"
-    write_unknown_completion_hazard("proj1", "SIM_A", held, per_run=True,
+def test_auto_placement_settles_an_expired_fence_instead_of_excluding_its_target(
+    two_device_env, monkeypatch, capsys
+):
+    """`--auto` does not leave out a target whose expired fence could be settled: the
+    fence is settled when that target is tried, so an auto run whose other candidate
+    is unreachable still runs."""
+    gone = "20260101T000000Z-SIM_A-proj1-aaaaaa"
+    write_unknown_completion_hazard("proj1", "SIM_A", gone, per_run=True,
                                     created_at=_days_ago(8))
-    summary = two_device_env["state"] / "runs" / held / "summary.json"
-    summary.parent.mkdir(parents=True)
-    summary.write_text(json.dumps({"run_id": held, "completion_state": "unknown"}))
-    assert main(["clean"]) == EXIT_OK  # abandons it; SIM_A stays held
-    capsys.readouterr()
+    real_probe = LocalSimTransport.probe
+
+    def sim_b_unreachable(self):  # noqa: ANN001, ANN202
+        if self.device.name == "SIM_B":
+            return type(real_probe(self))(False, None, "injected: unreachable")
+        return real_probe(self)
+
+    monkeypatch.setattr(LocalSimTransport, "probe", sim_b_unreachable)
 
     assert main(["run", "--auto", "--", "python", "-c", "open('ran.txt','w')"]) == EXIT_OK
 
-    err = capsys.readouterr().err
-    assert "candidate_skipped name=SIM_A reason=target_held" in err
-    assert "target-busy-untransferred" not in err
-    assert (two_device_env["remote_b"] / "ran.txt").exists()
+    assert (two_device_env["remote_a"] / "ran.txt").exists()
+    assert read_unknown_completion_hazard("proj1", run_id=gone) is None
 
 
 def _owing_grant(env: dict, run_id: str, *, coordinator: str | None,
@@ -1364,8 +1336,11 @@ def _owing_grant(env: dict, run_id: str, *, coordinator: str | None,
     return summary_path
 
 
-def _fake_coordinator(monkeypatch, released: list[str], offline: dict) -> None:
+def _fake_coordinator(monkeypatch, released: list[str], offline: dict,
+                      ledger: dict | None = None) -> None:
     import remrun.admission as admission_module
+
+    ledger = ledger or {}
 
     class Coordinator:
         def __init__(self, config, coordinator) -> None:  # noqa: ANN001
@@ -1382,8 +1357,14 @@ def _fake_coordinator(monkeypatch, released: list[str], offline: dict) -> None:
             del device
             return []
 
-        def release(self, request_id: str) -> dict:
+        def status(self, request_id: str) -> dict:
             if offline["now"]:
+                raise admission_module.AdmissionUnavailable("coordinator offline")
+            return ledger.get(request_id, {"state": "granted", "device": "LOCAL_SIM",
+                                           "root_project": "proj1"})
+
+        def release(self, request_id: str) -> dict:
+            if offline["now"] or request_id in offline.get("refuse", ()):
                 raise admission_module.AdmissionUnavailable("coordinator offline")
             released.append(request_id)
             return {"state": "released"}
@@ -1415,10 +1396,11 @@ def test_the_prune_after_a_run_releases_grants_held_on_this_device(env, monkeypa
     """When the admission coordinator is this very device, releasing a grant needs no
     network, so the prune after any run settles such a run and releases its grant."""
     released: list[str] = []
-    _fake_coordinator(monkeypatch, released, {"now": False})
+    other = "20260101T000000Z-LOCAL_SIM-proj2-aaaaaa"
+    _fake_coordinator(monkeypatch, released, {"now": False}, {f"req-{other}": {
+        "state": "granted", "device": "LOCAL_SIM", "root_project": "proj2"}})
     monkeypatch.setattr(cli_module, "local_device",
                         lambda config: type("Here", (), {"name": "HERE"})())
-    other = "20260101T000000Z-LOCAL_SIM-proj2-aaaaaa"
     summary_path = _owing_grant(env, other, coordinator="HERE", project="proj2")
 
     assert main(["run", "LOCAL_SIM", "--", "python", "-c", "print(1)"]) == EXIT_OK
@@ -1426,6 +1408,117 @@ def test_the_prune_after_a_run_releases_grants_held_on_this_device(env, monkeypa
     assert released == [f"req-{other}"]
     assert not state_module.unknown_completion_hazard_path("proj2").exists()
     assert json.loads(summary_path.read_text())["unknown_resolution"]["pending"] == []
+
+
+def test_a_grant_the_ledger_does_not_bind_to_the_run_is_left_alone(
+    env, monkeypatch, capsys
+):
+    """A grant is released automatically only when the coordinator reports it granted
+    on the fence's target for the fenced run's project; a summary naming another
+    project's request releases nothing, and says so."""
+    released: list[str] = []
+    _fake_coordinator(monkeypatch, released, {"now": False}, {f"req-{OLD_RUN}": {
+        "state": "granted", "device": "LOCAL_SIM", "root_project": "another-project"}})
+    summary_path = _owing_grant(env, OLD_RUN, coordinator=None)
+
+    assert main(["clean"]) == EXIT_OK
+
+    assert released == []
+    assert "stale_run_grant_unbound" in capsys.readouterr().err
+    assert json.loads(summary_path.read_text())["unknown_resolution"]["pending"] == []
+
+
+def test_a_summary_that_is_json_null_is_not_taken_as_missing(env, capsys):
+    summary_path = _stale_run(env, OLD_RUN, days=30)
+    summary_path.write_text("null", encoding="utf-8")
+
+    assert main(["run", "LOCAL_SIM", "--", "python", "-c", "print(1)"]) == EXIT_INTERNAL
+
+    assert "stale_run_unsettled" in capsys.readouterr().err
+    assert summary_path.read_text(encoding="utf-8") == "null"
+    assert unknown_completion_hazard_path("proj1").exists()
+
+
+def test_resolve_unknown_owns_the_run_and_keeps_what_settling_owes(
+    env, monkeypatch, capsys
+):
+    """`resolve-unknown` reads the run again once it owns it: a settle that started in
+    between, recording a grant release it still owes, keeps that debt recorded."""
+    released: list[str] = []
+    offline = {"now": True}
+    _fake_coordinator(monkeypatch, released, offline)
+    summary_path = _owing_grant(env, OLD_RUN, coordinator=None)
+    real_read = cli_module.read_unknown_completion_hazard
+    settled: list[str] = []
+
+    def settle_meanwhile(*args, **kwargs):  # noqa: ANN002, ANN003
+        record = real_read(*args, **kwargs)
+        if not settled:  # resolve-unknown has read the fence; a settle runs now
+            settled.append("started")
+            main(["clean"])
+        return record
+
+    monkeypatch.setattr(cli_module, "read_unknown_completion_hazard", settle_meanwhile)
+
+    assert main(["resolve-unknown", OLD_RUN, "--confirmed-ended"]) == EXIT_OK
+
+    assert settled == ["started"]
+    resolution = json.loads(summary_path.read_text())["unknown_resolution"]
+    assert resolution["pending"] == ["release_grant"]
+
+
+def test_a_stale_grant_is_settled_before_the_next_coordinator_contact(
+    env, monkeypatch, capsys
+):
+    """Before talking to the admission coordinator anyway, expired fences whose runs
+    hold grants are settled first, so a stale grant cannot outlast the next declared
+    run or `remrun admit`, even when nothing else ever touched that fence."""
+    released: list[str] = []
+    _fake_coordinator(monkeypatch, released, {"now": False})
+    summary_path = _owing_grant(env, OLD_RUN, coordinator="COORD")
+
+    assert main(["admit", "list"]) == EXIT_OK
+
+    assert released == [f"req-{OLD_RUN}"]
+    assert json.loads(summary_path.read_text())["unknown_resolution"]["pending"] == []
+
+
+def test_owed_releases_are_retried_least_recently_tried_first(env, monkeypatch, capsys):
+    """Each contact retries a bounded batch; releases that keep failing go to the back,
+    so they never starve one that would succeed."""
+    released: list[str] = []
+    offline = {"now": False, "refuse": set()}
+    _fake_coordinator(monkeypatch, released, offline)
+    runs = [f"20260101T0000{i:02d}Z-LOCAL_SIM-proj1-aaaaaa" for i in range(9)]
+    for run_id in runs:
+        path = env["state"] / "runs" / run_id / "summary.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({
+            "run_id": run_id, "project_id": "proj1", "completion_state": "abandoned",
+            "plan": {"project": {"project_id": "proj1"}, "target": {"name": "LOCAL_SIM"},
+                     "admission": {"request_id": f"req-{run_id}", "coordinator": "COORD"}},
+            "unknown_resolution": {"action": "abandoned", "resolved_at": _days_ago(1),
+                                   "end": "controller gone", "pending": ["release_grant"],
+                                   "project_id": "proj1", "target": "LOCAL_SIM",
+                                   "mode": "safe"},
+        }), encoding="utf-8")
+    offline["refuse"] = {f"req-{run_id}" for run_id in runs[:8]}
+
+    assert main(["admit", "list"]) == EXIT_OK
+    assert main(["admit", "list"]) == EXIT_OK
+
+    assert released == [f"req-{runs[8]}"]
+
+
+def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
+    fence = unknown_completion_hazard_path("proj1")
+    write_unknown_completion_hazard("proj1", "LOCAL_SIM", OLD_RUN, created_at="yesterday")
+
+    assert main(["clean"]) == EXIT_OK
+
+    err = capsys.readouterr().err
+    assert "stale_run_unsettled" in err and "does not parse" in err
+    assert fence.exists()
 
 
 def test_a_malformed_expired_fence_is_never_abandoned(env, capsys):

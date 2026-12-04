@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -1436,15 +1437,47 @@ def test_a_tree_abandoned_on_uncertain_evidence_ages_from_the_abandonment(
     assert main(["clean", "--work"]) == EXIT_OK
     assert len(_work_dirs(env)) == 1
     resolution = _summary(env["state"], run_id)["unknown_resolution"]
-    assert (resolution["end"], resolution["pending"]) == ("assumed after 2x",
-                                                          ["target_cleanup"])
+    assert (resolution["end"], resolution["pending"]) == ("assumed after 2x", [])
+    assert list((env["state"] / "target-cleanup").rglob("*.json"))  # still owed
 
     fake.unreachable = False
     fake.finish(run_id)
     assert main(["clean"]) == EXIT_OK
-    assert _summary(env["state"], run_id)["unknown_resolution"]["pending"] == []
+    assert not list((env["state"] / "target-cleanup").rglob("*.json"))
     assert main(["clean", "--work"]) == EXIT_OK
     assert len(_work_dirs(env)) == 1  # it ages from the abandonment, which is recent
+
+
+def test_a_settled_trees_retention_survives_its_journal_entry(commit_env, monkeypatch):
+    """Settling records the abandonment in the tree's own record, so the journal entry
+    going (retention, `clean --older-than`) never makes a just-settled tree look weeks
+    old and due for removal."""
+    env = commit_env
+
+    def broken_pull(self, remote_root, local_root, rel_paths, **kwargs):  # noqa: ANN001, ANN003
+        raise TransportError("injected pull failure")
+
+    monkeypatch.setattr(LocalSimTransport, "pull_files", broken_pull)
+    status, holder = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+        *_py(_write("out/old.txt", "never delivered")),
+    ])
+    assert status == 3  # EXIT_TRANSFER: the lease and the tree are kept
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    for path in [*(env["state"] / "hazards" / "project").glob("*/runs/*.json"),
+                 *(env["state"] / "commit-work").glob("*/*.json")]:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record["created_at"] = "2026-01-01T00:00:00Z"
+        if "pid" in record:
+            record["pid"] = gone.pid
+        path.write_text(json.dumps(record), encoding="utf-8")
+
+    assert main(["clean"]) == EXIT_OK  # settles it: its controller is gone
+    shutil.rmtree(env["state"] / "runs" / holder)  # its journal entry goes
+    assert main(["clean", "--work"]) == EXIT_OK
+
+    assert len(_work_dirs(env)) == 1
 
 
 def test_retained_trees_are_pruned_after_the_failed_log_retention(commit_env):

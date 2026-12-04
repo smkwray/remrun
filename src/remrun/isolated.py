@@ -50,7 +50,6 @@ from .state import (
     RetentionPolicy,
     UnknownCompletionHazardError,
     _safe_component,
-    abandoned_at,
     conflict_dir,
     default_state_root,
     per_run_completion_fences,
@@ -481,10 +480,10 @@ def _verdict(
     names can share one registry folder. A failed removal may be retried at once; a
     retained tree, or one orphaned by a crash before its run finished, only after
     ``[logging] failed_log_retention_days`` (``retention`` until then), counted for an
-    abandoned run from its abandonment. An ``active`` tree whose controller may still be
-    seeding it stays (``seeding``), and so does one whose run holds its completion fence,
-    and with it any output lease (``fenced``), and one whose run's summary does not parse
-    (``summary-unreadable``). The
+    abandoned run from its abandonment, which settling records in the tree's own record
+    (``mark_work_abandoned``) before it lifts the fence. An ``active`` tree whose
+    controller may still be seeding it stays (``seeding``), and so does one whose run
+    holds its completion fence, and with it any output lease (``fenced``). The
     fence is read after the controller is proven gone, since a controller publishes its
     fence before it exits. A fence that does not parse raises.
     """
@@ -506,20 +505,31 @@ def _verdict(
     # Any project's run on this target may own the record; its fence is checked.
     if read_unknown_completion_hazard(record["project_id"], run_id=record["run_id"]):
         return record, "fenced"
-    try:
-        summary = read_json(run_dir(record["run_id"]) / "summary.json")
-    except (OSError, ValueError):
-        return record, "summary-unreadable"
     if record.get("state") != "remove_failed":
         try:
-            created = datetime.strptime(
-                str(record.get("created_at")), "%Y-%m-%dT%H:%M:%SZ"
+            created = max(
+                datetime.strptime(str(record.get(key)), "%Y-%m-%dT%H:%M:%SZ")
+                for key in ("created_at", "abandoned_at") if key in record
             ).replace(tzinfo=timezone.utc)
         except ValueError:
             return None, None
-        if max(created, abandoned_at(summary) or created) > cutoff:
+        if created > cutoff:
             return record, "retention"
     return record, None
+
+
+def mark_work_abandoned(target: str, run_id: str, abandoned_at: str, end: str) -> None:
+    """Record in each of the run's tree records on ``target`` that its run was
+    abandoned, and when: the tree then ages from that, whatever becomes of the journal."""
+    directory = _registry_dir(target)
+    for path in sorted(directory.glob("*.json")) if directory.is_dir() else ():
+        try:
+            record = read_json(path)
+        except (OSError, ValueError):
+            continue  # `clean --work` reports a record that does not parse
+        if isinstance(record, dict) and record.get("run_id") == run_id:
+            record.update(abandoned_at=abandoned_at, end=end)
+            write_json(path, record)
 
 
 def _cutoff(policy: RetentionPolicy, now: datetime | None = None) -> datetime:

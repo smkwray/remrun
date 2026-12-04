@@ -185,8 +185,8 @@ backup_retention_days = 3       # delete backup/conflict snapshots older than th
 max_backup_mb = 1024            # HARD size budget for conflicts/: prune oldest over this (0 = off)
 # A run whose completion is unknown keeps its fence until `remrun resume` or
 # `remrun resolve-unknown` settles it. After this many days (a positive integer) remrun
-# abandons it by itself and delivers nothing, unless the target of a durable run still
-# reports the job running; a durable run whose target cannot be asked waits twice as long.
+# abandons it by itself and delivers nothing, unless its job is seen still running; a
+# durable run whose target cannot confirm the job's end waits twice as long.
 abandon_unresolved_after_days = 7
 
 [output]
