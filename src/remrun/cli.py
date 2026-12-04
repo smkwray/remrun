@@ -2852,9 +2852,14 @@ def _settle_before_admission(reporter: Reporter, config, *, limit: int = 8) -> N
 
     Only fences old enough to settle (``_settles_after``) count toward the limit, and each
     bounded list is taken in turn (``_in_turn``), so runs whose locks stay busy, or whose
-    attempts keep failing, never keep the rest from theirs. Never raises: the caller's
-    own admission comes first.
+    attempts keep failing, never keep the rest from theirs. A request another controller
+    forwarded to this coordinator does none of it: its answer must not wait on this
+    device's own cleanup. Never raises: the caller's own admission comes first.
     """
+    from .admission import FORWARDED_ENV
+
+    if FORWARDED_ENV in os.environ:
+        return
     now = datetime.now(timezone.utc)
     try:
         days = load_retention(config).abandon_unresolved_days

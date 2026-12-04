@@ -1716,6 +1716,28 @@ def test_renaming_the_controller_never_hides_a_running_job(env, monkeypatch, cap
     assert "job registry shows its command running" in capsys.readouterr().err
 
 
+def test_a_forwarded_admission_request_answers_without_settling_anything(
+    env, monkeypatch, capsys
+):
+    """A request another controller forwarded to this coordinator must answer within its
+    deadline, so it skips this device's own pre-admission cleanup: no fence is settled,
+    no target registry read and no grant released on its way to the ledger."""
+    from remrun.admission import FORWARDED_ENV
+
+    released: list[str] = []
+    _fake_coordinator(monkeypatch, released, {"now": False})
+    summary_path = _owing_grant(env, OLD_RUN, coordinator="COORD")
+    fence = unknown_completion_hazard_path("proj1")
+    before = (fence.read_bytes(), summary_path.read_bytes())
+    monkeypatch.setenv(FORWARDED_ENV, "LOCAL_SIM")
+
+    assert main(["admit", "list"]) == EXIT_OK
+
+    assert released == []
+    assert (fence.read_bytes(), summary_path.read_bytes()) == before
+    assert "stale_run" not in capsys.readouterr().err
+
+
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
     fence = unknown_completion_hazard_path("proj1")
     write_unknown_completion_hazard("proj1", "LOCAL_SIM", OLD_RUN, created_at="yesterday")
