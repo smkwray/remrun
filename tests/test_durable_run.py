@@ -2515,6 +2515,60 @@ def test_a_take_over_reports_the_result_the_leaving_controller_finalized(
     assert _summary(durable_env["state"], run_id)["completion_state"] == "complete"
 
 
+@pytest.mark.parametrize("paused_before", ["_cancel_lock", "_run_lock"])
+def test_a_cancel_whose_run_is_resolved_meanwhile_does_nothing(
+    durable_env, monkeypatch, capsys, paused_before
+):
+    """`cancel` reads the run's fence, then pauses, and the run is resolved meanwhile.
+    Under each lock it takes, the cancel checks that exact fence again: finding it gone,
+    it stops nothing and pulls nothing back over the project's files."""
+    fake, run_id = _detached_run(durable_env, monkeypatch)
+    pullbacks = _count_pullbacks(monkeypatch)
+    real = getattr(cli, paused_before)
+    resolved: list[int] = []
+
+    def resolved_meanwhile(*args, **kwargs):  # noqa: ANN002, ANN003
+        if not resolved:
+            resolved.append(-1)
+            resolved[0] = main(["resolve-unknown", run_id, "--confirmed-ended"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(cli, paused_before, resolved_meanwhile)
+    capsys.readouterr()
+
+    assert main(["cancel", run_id]) == EXIT_OK
+
+    assert resolved == [EXIT_OK]
+    assert "cancel_overtaken" in capsys.readouterr().err
+    assert fake.cancel_calls == [] and pullbacks == [0]
+
+
+def test_a_cancel_whose_run_is_settled_and_pruned_meanwhile_recreates_nothing(
+    durable_env, monkeypatch, capsys
+):
+    """`clean --keep 0` settles the expired run and prunes its journal before the cancel
+    takes its lock. The cancel then stops nothing and writes nothing back."""
+    fake, run_id = _detached_run(durable_env, monkeypatch)
+    (fence,) = _project_fences(durable_env["state"])
+    _age_fence(fence, 30)
+    real = cli._cancel_lock
+    cleaned: list[int] = []
+
+    def cleaned_meanwhile(*args, **kwargs):  # noqa: ANN002, ANN003
+        if not cleaned:  # settling takes the cancel lock too: only the first call cleans
+            cleaned.append(-1)
+            cleaned[0] = main(["clean", "--keep", "0"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "_cancel_lock", cleaned_meanwhile)
+
+    assert main(["cancel", run_id]) == EXIT_OK
+
+    assert cleaned == [EXIT_OK]
+    assert fake.cancel_calls == []
+    assert not (durable_env["state"] / "runs" / run_id).exists()
+
+
 def test_one_process_at_a_time_waits_on_an_untransferred_run(durable_env, monkeypatch, capsys):
     """With no project lock, the per-run lock is what stops two processes finalizing
     one untransferred run, and what tells cancel a controller is still waiting."""

@@ -6996,14 +6996,28 @@ def cmd_cancel(args: argparse.Namespace, reporter: Reporter) -> int:
             guidance=_unknown_completion_guidance(hazard, per_run=plan.transfer_mode != "safe"),
         )
         return EXIT_INFRA
+    overtaken = False
     try:
-        code = _cancel_for_finalizer(run_id, plan, reporter, transport, token, record, hazard,
-                                     stop)
-        if code is not None:
-            return code
-        lock = _run_lock(plan, run_id, reporter, adopt_dead_run=True).acquire()
+        # The fence read above may be stale: everything below acts only while that exact
+        # record still stands, checked again under each lock.
+        overtaken = not _fence_stands(plan, run_id, hazard)
+        if not overtaken:
+            code = _cancel_for_finalizer(run_id, plan, reporter, transport, token, record,
+                                         hazard, stop)
+            if code is not None:
+                return code
+            lock = _run_lock(plan, run_id, reporter, adopt_dead_run=True).acquire()
     finally:
         cancel_lock.release()
+    if overtaken:
+        if _abandoned_run(run_id) is not None:
+            return _report_abandoned(run_id, reporter)
+        summary = read_json(summary_path)
+        if isinstance(summary, dict) and summary.get("completion_state") in {
+            "complete", "finalization_complete",
+        }:
+            return cmd_resume(resume_args, reporter)  # finalized by the process that waited
+        return _cancel_overtaken(run_id, reporter)
     try:
         if _abandoned_run(run_id) is not None:  # settled while this cancel started
             return _report_abandoned(run_id, reporter, owned=True)
@@ -7015,6 +7029,8 @@ def cmd_cancel(args: argparse.Namespace, reporter: Reporter) -> int:
             # finalization, before it left: recover from that as `resume` does.
             return _resume_owned(resume_args, reporter, plan, record, rdir, summary_path,
                                  config)
+        if not _fence_stands(plan, run_id, hazard):
+            return _cancel_overtaken(run_id, reporter)
         status = transport.durable_status(run_id, token)
         _validate_durable_identity(status, record)
         if status.get("state") not in {"complete", "failed"}:
@@ -7057,6 +7073,24 @@ def cmd_cancel(args: argparse.Namespace, reporter: Reporter) -> int:
         return code
     finally:
         lock.release()
+
+
+def _fence_stands(plan: RunPlan, run_id: str, hazard: dict[str, object]) -> bool:
+    """Whether the exact fence record a command read for ``run_id`` still stands."""
+    return read_unknown_completion_hazard(
+        plan.project.project_id, run_id=run_id if plan.transfer_mode != "safe" else None
+    ) == hazard
+
+
+def _cancel_overtaken(run_id: str, reporter: Reporter) -> int:
+    """A cancel whose run another process resolved or settled meanwhile does nothing:
+    it stops nothing, delivers nothing and writes nothing."""
+    reporter.event(
+        "cancel_overtaken", run_id=run_id,
+        note="another remrun process resolved or settled this run while the cancel "
+             "waited; nothing was stopped or delivered",
+    )
+    return EXIT_OK
 
 
 def _cancel_for_finalizer(
