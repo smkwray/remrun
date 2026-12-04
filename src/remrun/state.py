@@ -38,8 +38,10 @@ def default_state_root() -> Path:
 def new_run_id(target: str, project_id: str) -> str:
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     safe_project = _safe_component(project_id)
-    # Short random suffix so rapid successive runs in the same second stay unique.
-    return f"{ts}-{target}-{safe_project}-{secrets.token_hex(3)}"
+    # Short random suffix so rapid successive runs in the same second stay unique. A run
+    # id names the run's folder in the journal, so it is one path component even for a
+    # target named like ``lab/win``.
+    return f"{ts}-{_safe_component(target)}-{safe_project}-{secrets.token_hex(3)}"
 
 
 def utc_now_iso() -> str:
@@ -348,6 +350,16 @@ def _validate_unknown_completion_hazard(
                 f"unknown-completion hazard is malformed at {path}: "
                 f"{field_name} must be a non-empty string"
             )
+    run_id_text = data["run_id"]
+    if run_id_text in {".", ".."} or "\0" in run_id_text or (
+        _safe_component(run_id_text) != run_id_text
+    ):
+        # A run id names the run's folder in the journal; anything else would send
+        # settling's reads and writes outside it.
+        raise UnknownCompletionHazardError(
+            f"unknown-completion hazard is malformed at {path}: run_id {run_id_text!r} "
+            "is not a single path component"
+        )
     if data["project_id"] != project_id:
         raise UnknownCompletionHazardError(
             f"unknown-completion hazard project mismatch at {path}: "

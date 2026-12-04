@@ -1903,6 +1903,31 @@ def test_a_project_wide_fence_claiming_outputs_never_bypasses_the_project_lock(
     assert code == EXIT_INTERNAL  # reported, and pruning refused while it stands
 
 
+def test_a_fence_whose_run_id_is_a_path_never_reaches_outside_the_journal(env, capsys):
+    """A fence's run id names the run's folder in the journal. One that is a path is
+    malformed: settling must neither write an abandonment outside the state folder nor
+    clear the fence; the fence is kept and reported."""
+    escaped = "../../outside-run"
+    write_unknown_completion_hazard("proj1", "LOCAL_SIM", escaped, created_at=_days_ago(30))
+    fence = unknown_completion_hazard_path("proj1")
+    fence_bytes = fence.read_bytes()
+    outside = env["state"] / "runs" / escaped
+
+    code = main(["clean"])
+
+    assert not outside.exists()
+    assert fence.read_bytes() == fence_bytes
+    assert "is not a single path component" in capsys.readouterr().err
+    assert code == EXIT_INTERNAL
+
+
+def test_a_run_id_is_one_path_component_whatever_its_target_is_called():
+    """Device names such as `lab/win` are allowed, so a run id must not carry them raw:
+    its journal folder and fence would otherwise nest or be refused."""
+    run_id = state_module.new_run_id("lab/win", "proj1")
+    assert "/" not in run_id and "\\" not in run_id and "-lab-win-proj1-" in run_id
+
+
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
     fence = unknown_completion_hazard_path("proj1")
     write_unknown_completion_hazard("proj1", "LOCAL_SIM", OLD_RUN, created_at="yesterday")
