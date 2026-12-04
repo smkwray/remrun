@@ -2750,11 +2750,11 @@ def _settle_pending(
 ) -> list[str]:
     """Pay what abandoning a run still owes in its summary; return what remains.
 
-    That is ``release_grant``, through ``_release_bound_grant`` and retried by every
-    later sweep (the prune after a run, ``clean``, ``resume``, ``cancel`` or
-    ``resolve-unknown`` of the run, and the pass before talking to the admission
-    coordinator) until it is done; without ``network``, only a grant whose ledger is on
-    this device is released. ``end_confirmed`` records an operator's word that the
+    That is ``release_grant``, through ``_release_bound_grant``, paid only once no fence
+    names the run (``_fence_names``), and retried by every later sweep (the prune after a
+    run, ``clean``, ``resume``, ``cancel`` or ``resolve-unknown`` of the run, and the pass
+    before talking to the admission coordinator) until it is done; without ``network``,
+    only a grant whose ledger is on this device is released. ``end_confirmed`` records an operator's word that the
     command ended. The run is owned (``_owning_lock``) meanwhile; a busy owner leaves it.
     """
     config = config or load_config()
@@ -2796,6 +2796,17 @@ def _settle_pending(
         if "release_grant" in pending and (
             grant is None or network or _grant_is_local(grant, config)
         ):
+            try:
+                fenced = _fence_names(project_id, run_id)
+            except UnknownCompletionHazardError as exc:
+                reporter.event("stale_run_unsettled", run_id=run_id,
+                               reason=f"its grant release waits on a fence that does not "
+                                      f"parse: {exc}")
+                return pending
+            if fenced:
+                # A settle stopped before clearing the fence: settling it again, under
+                # its lock, clears the fence first and pays this afterwards.
+                return pending
             if grant is None or _grant_released(run_id, grant) or _release_bound_grant(
                 grant, project_id, target, run_id, reporter, config
             ):
@@ -2806,6 +2817,13 @@ def _settle_pending(
     finally:
         if lock is not None:
             lock.release()
+
+
+def _fence_names(project_id: str, run_id: str) -> bool:
+    """Whether a fence of ``project_id`` still names ``run_id``. Any of the project's
+    fences that does not parse raises, so nothing of that project is released then."""
+    return (read_unknown_completion_hazard(project_id) or {}).get("run_id") == run_id or any(
+        fence["run_id"] == run_id for fence in per_run_completion_fences(project_id))
 
 
 def _owed_releases() -> list[str]:

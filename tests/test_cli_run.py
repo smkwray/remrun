@@ -1738,6 +1738,38 @@ def test_a_forwarded_admission_request_answers_without_settling_anything(
     assert "stale_run" not in capsys.readouterr().err
 
 
+def test_a_grant_is_never_released_while_its_runs_fence_still_stands(
+    env, monkeypatch, capsys
+):
+    """A settle that stopped after recording the abandonment leaves the run's fence
+    standing with its grant release owed. While eight busy fences take the bounded
+    fence turns, the separate release turn must not pay that grant: the fence still says
+    the command may run. Settling the fence, under its lock, pays it afterwards."""
+    released: list[str] = []
+    _fake_coordinator(monkeypatch, released, {"now": False})
+    blockers = [f"20260101T0000{i:02d}Z-LOCAL_SIM-proj1-aaaaaa" for i in range(8)]
+    held = []
+    for run_id in blockers:
+        _granted_run(env, run_id, days=30)
+        held.append(ProjectLock(state_module.run_lock_key("proj1", "none", run_id),
+                                "LOCAL_SIM", run_id=run_id).acquire())
+    stopped = "20260101T000100Z-LOCAL_SIM-proj1-bbbbbb"
+    _granted_run(env, stopped, days=30, abandoned=True)
+    write_unknown_completion_hazard("proj1", "LOCAL_SIM", stopped, per_run=True,
+                                    created_at=_days_ago(30))
+    try:
+        assert main(["admit", "list"]) == EXIT_OK
+        assert released == []
+        assert read_unknown_completion_hazard("proj1", run_id=stopped) is not None
+    finally:
+        for lock in held:
+            lock.release()
+
+    assert main(["clean"]) == EXIT_OK
+    assert f"req-{stopped}" in released
+    assert read_unknown_completion_hazard("proj1", run_id=stopped) is None
+
+
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
     fence = unknown_completion_hazard_path("proj1")
     write_unknown_completion_hazard("proj1", "LOCAL_SIM", OLD_RUN, created_at="yesterday")
