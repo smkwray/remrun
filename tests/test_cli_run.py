@@ -1928,6 +1928,31 @@ def test_a_run_id_is_one_path_component_whatever_its_target_is_called():
     assert "/" not in run_id and "\\" not in run_id and "-lab-win-proj1-" in run_id
 
 
+@pytest.mark.parametrize("sweep", ["admit", "clean"])
+def test_a_malformed_abandonment_record_never_blocks_other_grant_releases(
+    env, monkeypatch, capsys, sweep
+):
+    """An abandonment record whose `pending` is not a list is reported and left as it
+    is; the sweep goes on and still pays the grant release another run owes."""
+    released: list[str] = []
+    _fake_coordinator(monkeypatch, released, {"now": False})
+    broken = _granted_run(env, "20260101T000000Z-LOCAL_SIM-proj1-aaaaaa", days=30,
+                          abandoned=True)
+    record = json.loads(broken.read_text(encoding="utf-8"))
+    record["unknown_resolution"]["pending"] = True
+    broken.write_text(json.dumps(record), encoding="utf-8")
+    broken_bytes = broken.read_bytes()
+    owed = "20260101T000100Z-LOCAL_SIM-proj1-bbbbbb"
+    _granted_run(env, owed, days=30, abandoned=True)
+
+    code = main(["admit", "list"] if sweep == "admit" else ["clean"])
+
+    assert code == EXIT_OK
+    assert released == [f"req-{owed}"]
+    assert broken.read_bytes() == broken_bytes
+    assert "pending is not a list of names" in capsys.readouterr().err
+
+
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
     """A fence whose created_at does not parse never expires. It is reported as an error
     of its project, which stays fenced: its other expired fences are not settled either,
