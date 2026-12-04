@@ -2502,3 +2502,38 @@ def test_an_output_moved_away_before_the_final_scan_is_not_reported_delivered(
                        excludes=[], post_remote_manifest=after,
                        include_paths=["out", "out/"], within=["out", "out/"])
     assert post.pulled == [] and post.conflicts == ["out/new.txt"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="directory symlinks need privileges on Windows")
+def test_an_output_whose_folder_became_a_link_is_not_reported_delivered(
+    tmp_path: Path, monkeypatch
+):
+    """A folder moved away and replaced by a link to another folder holding a file of
+    the same name: the output path reaches that file only through the link, so the
+    output was not delivered there."""
+    local, remote_root, t, _backup = setup(tmp_path)
+    (local / "out").mkdir()
+    remote = Path(remote_root)
+    remote.mkdir(parents=True)
+    pre_local = build_manifest(local, [], hash_below_bytes=1_000_000)
+    pre_remote = build_manifest(remote, [], hash_below_bytes=1_000_000)
+    (remote / "out").mkdir()
+    (remote / "out" / "new.txt").write_text("new", encoding="utf-8")
+    after = build_manifest(remote, [], hash_below_bytes=1_000_000)
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    (unrelated / "new.txt").write_text("other", encoding="utf-8")
+    real_scan = reconcile_module._build_local_manifest
+
+    def scan_then_swap(*args, **kwargs):  # noqa: ANN002, ANN003
+        found = real_scan(*args, **kwargs)
+        if (local / "out" / "new.txt").is_file() and not (local / "out").is_symlink():
+            (local / "out").rename(local / "elsewhere")
+            (local / "out").symlink_to(unrelated, target_is_directory=True)
+        return found
+
+    monkeypatch.setattr(reconcile_module, "_build_local_manifest", scan_then_swap)
+    post = _pull_after(t, local, remote_root, tmp_path, pre_local, pre_remote,
+                       excludes=[], post_remote_manifest=after,
+                       include_paths=["out", "out/"], within=["out", "out/"])
+    assert post.pulled == [] and post.conflicts == ["out/new.txt"]

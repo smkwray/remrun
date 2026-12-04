@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 import stat
 from collections import Counter
@@ -29,8 +30,8 @@ from .transfer_plan import (
 )
 from .state import NO_FILE_IDENTITY, LockError, directory_identity, local_write_lock
 from .transport import (
-    BaseTransport, PullDestination, TransferIncomplete, TransportError, make_local_parents,
-    transfer_batches,
+    BaseTransport, PullDestination, TransferIncomplete, TransportError, _checkout_helper,
+    make_local_parents, transfer_batches,
 )
 
 # How long a phase waits while another live remrun process writes into the same local
@@ -215,6 +216,24 @@ class PullbackIncomplete(TransportError):
     def __init__(self, message: str, partial: PullbackResult) -> None:
         super().__init__(message)
         self.partial = partial
+
+
+def _regular_file_at(root: Path, rel: str) -> bool:
+    """Whether a regular file is at ``rel`` under ``root``, reached without following a
+    link or junction at any component."""
+    paths = _checkout_helper("remote.transfer_paths")
+    try:
+        d = paths.parent(str(root), paths.safe(rel), False)
+    except (OSError, ValueError):
+        return False
+    try:
+        leaf, leaf_dir = paths.at(d, rel.rsplit("/", 1)[-1])
+        info = os.stat(leaf, dir_fd=leaf_dir, follow_symlinks=False)
+        return stat.S_ISREG(info.st_mode)
+    except (OSError, ValueError):
+        return False
+    finally:
+        paths.close(d)
 
 
 def _fresh_local_entry(path: Path, *, hash_if_size: int | None) -> FileEntry | None:
@@ -1294,16 +1313,12 @@ def postrun_pullback(
         within=within,
     )
     # A delivered output must still be at its path when the run is judged: one a local
-    # rename has moved since its install was not delivered there.
+    # rename has moved since its install was not delivered there. Each is looked at
+    # directly after the scan, through its own parents and never through a link. A move
+    # made after this look is the local user's, as for any delivered file.
     for paths in (result.pulled, result.skipped_identical):
         for rel in list(paths):
-            if rel in result.local_manifest_after:
-                continue
-            try:
-                there = _fresh_local_entry(local_root / rel, hash_if_size=None)
-            except TransportError:
-                there = None
-            if there is None:
+            if not _regular_file_at(local_root, rel):
                 paths.remove(rel)
                 result.conflicts.append(rel)
                 next_local.pop(rel, None)
