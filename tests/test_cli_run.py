@@ -1929,14 +1929,43 @@ def test_a_run_id_is_one_path_component_whatever_its_target_is_called():
 
 
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
+    """A fence whose created_at does not parse never expires. It is reported as an error
+    of its project, which stays fenced: its other expired fences are not settled either,
+    and `clean` fails rather than prune past it."""
     fence = unknown_completion_hazard_path("proj1")
     write_unknown_completion_hazard("proj1", "LOCAL_SIM", OLD_RUN, created_at="yesterday")
+    _stale_run(env, OTHER_OLD_RUN, days=30, per_run=True)
 
-    assert main(["clean"]) == EXIT_OK
+    assert main(["clean"]) == EXIT_INTERNAL
 
     err = capsys.readouterr().err
-    assert "stale_run_unsettled" in err and "does not parse" in err
+    assert "does not parse" in err and "stale_run_abandoned" not in err
     assert fence.exists()
+    assert unknown_completion_hazard_path("proj1", run_id=OTHER_OLD_RUN).exists()
+
+
+def test_a_fence_folder_that_cannot_be_read_keeps_its_project_fenced(env, capsys):
+    """A project whose per-run fences cannot be listed may hide a fence that pins a
+    run's journal. Nothing of that project is settled, its readable project-wide fence
+    included, and `clean --keep 0` refuses to prune rather than delete what the hidden
+    fence protects."""
+    _stale_run(env, OLD_RUN, days=30)
+    hidden = _stale_run(env, OTHER_OLD_RUN, days=30, per_run=True)
+    fence = unknown_completion_hazard_path("proj1")
+    fence_bytes = fence.read_bytes()
+    runs = unknown_completion_hazard_path("proj1", run_id=OTHER_OLD_RUN).parent
+    runs.chmod(0)
+    try:
+        if os.access(runs, os.R_OK):
+            pytest.skip("this account can read a folder with no permissions")
+        code = main(["clean", "--keep", "0"])
+    finally:
+        runs.chmod(0o755)
+
+    assert code == EXIT_INTERNAL
+    assert str(runs) in capsys.readouterr().err
+    assert fence.read_bytes() == fence_bytes
+    assert hidden.exists()
 
 
 def test_a_malformed_expired_fence_is_never_abandoned(env, capsys):

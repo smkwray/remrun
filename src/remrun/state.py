@@ -412,10 +412,12 @@ def read_unknown_completion_hazard(
     record raises instead of being treated as safe; its bytes are left untouched.
     """
     path = unknown_completion_hazard_path(project_id, state_root, run_id=run_id)
-    if not path.exists():
-        return None
     try:
+        # Only a fence that provably is not there is absent: a folder that cannot be
+        # read hides nothing.
         data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise UnknownCompletionHazardError(
             f"unknown-completion hazard is unreadable at {path}: {type(exc).__name__}"
@@ -525,12 +527,11 @@ def _fence_guard(project_id: str, state_root: Path | None):  # noqa: ANN202
 def per_run_completion_fences(
     project_id: str, state_root: Path | None = None
 ) -> list[dict[str, Any]]:
-    """Every per-run completion fence of a project, validated; bad bytes raise."""
+    """Every per-run completion fence of a project, validated; bad bytes, or a folder
+    that cannot be listed, raise."""
     project_dir = unknown_completion_hazard_path(project_id, state_root).parent / "runs"
-    if not project_dir.exists():
-        return []
     fences: list[dict[str, Any]] = []
-    for path in sorted(project_dir.glob("*.json")):
+    for path in _listed(project_dir, ".json"):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -557,29 +558,65 @@ def unknown_completion_fences(
 ) -> list[tuple[dict[str, Any], bool]]:
     """Every fence on this controller, validated, with whether it is per-run.
 
-    Bad bytes, or a record stored under another project's or run's name, raise. Given
-    ``errors``, each such failure is collected there instead and every fence in that
-    project's folder is left out, so the project stays fenced (its own reads still fail
-    closed) while the other projects' fences are returned.
+    Each project's folder is listed explicitly. A folder that cannot be listed, bad
+    bytes, or a record stored under another project's or run's name raise. Given
+    ``errors``, each such failure, and a fence whose ``created_at`` does not parse (its
+    age, and so its expiry, is unknown), is collected there instead, and that project's
+    fences are all left out: the project stays fenced (its own reads still fail closed)
+    while the other projects' fences are returned.
     """
     state_root = state_root or default_state_root()
-    hazards_root = state_root / "hazards" / "project"
-    if not hazards_root.exists():
-        return []
-    found: list[tuple[str, dict[str, Any], bool]] = []
-    bad_folders: set[str] = set()
-    paths = [(path, False) for path in sorted(hazards_root.glob("*/unknown.json"))]
-    paths += [(path, True) for path in sorted(hazards_root.glob("*/runs/*.json"))]
-    for path, per_run in paths:
-        folder = path.relative_to(hazards_root).parts[0]
+    fences: list[tuple[dict[str, Any], bool]] = []
+    for folder in _listed(state_root / "hazards" / "project"):
         try:
-            found.append((folder, _listed_fence(path, per_run, state_root), per_run))
+            try:
+                if not stat.S_ISDIR(folder.stat().st_mode):
+                    continue  # not a project's folder (a file a desktop left, say)
+            except OSError as exc:
+                raise UnknownCompletionHazardError(
+                    f"unknown-completion fences at {folder} cannot be read: "
+                    f"{type(exc).__name__}"
+                ) from exc
+            names = set(_listed_names(folder))
+            found = [(_listed_fence(folder / "unknown.json", False, state_root), False)] \
+                if "unknown.json" in names else []
+            if "runs" in names:
+                found += [(_listed_fence(path, True, state_root), True)
+                          for path in _listed(folder / "runs", ".json")]
+            if errors is not None:
+                for record, _per_run in found:
+                    try:
+                        datetime.strptime(record["created_at"], "%Y-%m-%dT%H:%M:%SZ")
+                    except ValueError as exc:
+                        raise UnknownCompletionHazardError(
+                            f"unknown-completion hazard for run {record['run_id']} in {folder} "
+                            f"has a created_at {record['created_at']!r} that does not parse, "
+                            "so it never expires"
+                        ) from exc
         except UnknownCompletionHazardError as exc:
             if errors is None:
                 raise
             errors.append(exc)
-            bad_folders.add(folder)
-    return [(record, per_run) for folder, record, per_run in found if folder not in bad_folders]
+            continue
+        fences += found
+    return fences
+
+
+def _listed_names(folder: Path) -> list[str]:
+    """The names in ``folder``, sorted; none when it does not exist. A folder that
+    exists but cannot be listed raises, rather than hiding what it holds."""
+    try:
+        return sorted(os.listdir(folder))
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise UnknownCompletionHazardError(
+            f"unknown-completion fences at {folder} cannot be listed: {type(exc).__name__}"
+        ) from exc
+
+
+def _listed(folder: Path, suffix: str = "") -> list[Path]:
+    return [folder / name for name in _listed_names(folder) if name.endswith(suffix)]
 
 
 def _listed_fence(path: Path, per_run: bool, state_root: Path) -> dict[str, Any]:
