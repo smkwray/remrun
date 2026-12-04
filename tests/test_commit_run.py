@@ -998,6 +998,36 @@ def test_a_slash_less_output_never_mirrors_a_deletion_inside_its_folder(commit_e
     assert _summary(env["state"], run_id)["work"]["state"] == "retained"
 
 
+def test_a_slash_less_output_never_replaces_a_local_file_inside_its_folder(commit_env):
+    """Writing a file that already exists locally under a folder a slash-less output
+    became once changed nothing locally (an unexpected write). It still replaces
+    nothing: the local file is kept and the command's copy saved as a conflict, while a
+    new file is delivered."""
+    env = commit_env
+    local = env["project"] / "out" / "local.txt"
+    local.write_text("mine\n", encoding="utf-8")
+    status, run_id = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out", "--",
+        *_py("open('out/local.txt','w').write('theirs\\n');open('out/new.txt','w').write('new')"),
+    ])
+    assert status == EXIT_CONFLICT
+    assert local.read_text() == "mine\n"
+    assert (env["project"] / "out" / "new.txt").read_text() == "new"
+    assert _summary(env["state"], run_id)["work"]["state"] == "retained"
+
+
+def test_a_slash_less_output_returning_a_local_files_own_bytes_is_no_conflict(commit_env):
+    env = commit_env
+    local = env["project"] / "out" / "local.txt"
+    local.write_text("mine\n", encoding="utf-8")
+    status, _ = _launch(env["state"], [
+        "run", "LOCAL_SIM", "--transfer", "commit", "--output", "out", "--",
+        *_py("open('out/local.txt','w').write('mine\\n')"),
+    ])
+    assert status == EXIT_OK
+    assert local.read_text() == "mine\n"
+
+
 def test_a_case_fold_collision_keeps_the_lease_and_the_tree(commit_env, monkeypatch):
     """A case-sensitive target can write `out/A.txt` beside `out/a.txt`; a case-insensitive
     controller can hold only one, so the pullback skips both as a conflict and saves

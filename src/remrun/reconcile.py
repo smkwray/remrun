@@ -989,7 +989,7 @@ def postrun_pullback(
     report: Callable[..., None] | None = None,
     post_remote_manifest: Manifest | None = None,
     launch_equal_deletes: bool = False,
-    keep_deleted_under: list[str] | tuple[str, ...] = (),
+    implicit_folders: list[str] | tuple[str, ...] = (),
 ) -> PullbackResult:
     """Pull command-caused remote changes back to local project paths.
 
@@ -1014,8 +1014,9 @@ def postrun_pullback(
     than the local tree, such as a commit run's HEAD), a deletion is mirrored only when
     the launch manifests hash the local and remote copies to the same bytes; otherwise
     deleting the command's copy says nothing about the local one, which is kept.
-    Deletions at or under ``keep_deleted_under`` (``dir/`` prefixes) are never
-    mirrored. A held deletion is a conflict only while a local copy is there to keep;
+    At or under ``implicit_folders`` (``dir/`` prefixes: folders that slash-less outputs
+    became) the pullback only adds files: a deletion is never mirrored, and an incoming
+    file that would replace a different local one is saved as a conflict. A held deletion is a conflict only while a local copy is there to keep;
     its absence is proved without ever unlinking, and one already gone is no conflict.
 
     Each local re-check and the write it decides happen under the local tree's write
@@ -1166,6 +1167,12 @@ def postrun_pullback(
                         next_local[rel] = replace(confirmed, path=rel)
                         next_remote[rel] = post_remote[rel]
                         continue
+                if planned is not None and path_within(rel, implicit_folders):
+                    # A different local file under a folder a slash-less output became:
+                    # writing there once changed nothing locally, so it is kept and the
+                    # output saved beside it.
+                    saves[rel] = remote_entry
+                    continue
                 if _changed_since(pre_local_manifest.get(rel), planned):
                     # Local edited during the run and differs from the remote output ->
                     # preserve both.
@@ -1232,7 +1239,7 @@ def postrun_pullback(
             keep = (
                 # Under a folder a slash-less output became: its deletions are never
                 # mirrored, as when such an output covered only a file.
-                path_within(rel, keep_deleted_under)
+                path_within(rel, implicit_folders)
                 # Renamed in case or form only on a controller that cannot hold both.
                 or (fold_names and bool(remote_spellings.get(path_identity(rel), set()) - {rel}))
                 # The command never saw the local bytes.

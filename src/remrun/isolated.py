@@ -1235,7 +1235,7 @@ def finalize_commit_outputs(
             unhashed=plan.excludes,
             report=report,
             launch_equal_deletes=True,
-            keep_deleted_under=(
+            implicit_folders=(
                 [] if plan.output_scope is None
                 else [f"{out}/" for out in plan.outputs if not out.endswith("/")]
             ),
