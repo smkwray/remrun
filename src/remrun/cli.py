@@ -2464,10 +2464,16 @@ def _settle_records(
 
     The summary (None only when the file is missing) and the durable record must parse
     as documents of this run, and anything they say about its project, target, plan or
-    admission grant must match the fence. ``problem`` says what does not; settling then
-    changes nothing.
+    admission grant must match the fence. The run's journal folder must be where the
+    journal keeps it, not reached through a link. ``problem`` says what does not;
+    settling then changes nothing.
     """
     rdir = run_dir(run_id)
+    # The state root itself may be a link; the journal folder and ``runs`` may not, or
+    # settling would read and write wherever the link leads.
+    where = rdir.resolve()
+    if where != default_state_root().resolve() / "runs" / rdir.name:
+        return None, None, f"its journal folder {rdir} is a link, or lies under one, to {where}"
     docs: list[tuple[str, dict]] = []
     summary = None
     for name, path in (("summary", rdir / "summary.json"),

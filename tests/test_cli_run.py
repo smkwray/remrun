@@ -2106,6 +2106,25 @@ def test_a_retried_settle_asks_the_registry_again_and_withdraws_if_the_job_runs(
     assert json.loads(summary_path.read_text(encoding="utf-8")) == original
 
 
+def test_settling_never_writes_through_a_linked_journal_folder(env, tmp_path, capsys):
+    """A run's journal folder replaced by a link would let settling write its summary
+    wherever the link leads. The run is left unsettled and reported, its fence kept."""
+    _stale_run(env, OLD_RUN, days=30, per_run=True, summary=False)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (env["state"] / "runs").mkdir(parents=True, exist_ok=True)
+    (env["state"] / "runs" / OLD_RUN).symlink_to(elsewhere, target_is_directory=True)
+    fence = unknown_completion_hazard_path("proj1", run_id=OLD_RUN)
+    fence_bytes = fence.read_bytes()
+
+    assert main(["clean"]) == EXIT_OK
+
+    assert list(elsewhere.iterdir()) == []
+    assert fence.read_bytes() == fence_bytes
+    err = capsys.readouterr().err
+    assert "stale_run_unsettled" in err and "is a link" in err
+
+
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
     """A fence whose created_at does not parse never expires. It is reported as an error
     of its project, which stays fenced: its other expired fences are not settled either,
