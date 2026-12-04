@@ -1754,7 +1754,8 @@ def _publish_completion_fence(
     """
     project_id = plan.project.project_id
     if plan.transfer_mode == "safe":
-        return write_unknown_completion_hazard(project_id, plan.target.name, run_id)
+        return write_unknown_completion_hazard(
+            project_id, plan.target.name, run_id, controller=controller_label())
     table = ProjectLock(project_id, plan.target.name)
     if plan.transfer_mode == "commit":
         # A commit run never touches the target's checkout, so an ordinary run working
@@ -1766,7 +1767,7 @@ def _publish_completion_fence(
             if not leased and read_unknown_completion_hazard(project_id) is None:
                 return write_unknown_completion_hazard(
                     project_id, plan.target.name, run_id, per_run=True,
-                    outputs=plan.outputs,
+                    outputs=plan.outputs, controller=controller_label(),
                 )
         if leased:
             _refuse_candidate(
@@ -1783,7 +1784,8 @@ def _publish_completion_fence(
         busy = table.busy_on_target()
         if not busy and read_unknown_completion_hazard(project_id) is None:
             return write_unknown_completion_hazard(
-                project_id, plan.target.name, run_id, per_run=True
+                project_id, plan.target.name, run_id, per_run=True,
+                controller=controller_label(),
             )
     if busy:
         _refuse_candidate(
@@ -2486,13 +2488,23 @@ def _grant_is_local(grant: dict, config) -> bool:  # noqa: ANN001
 
 
 def _registry_shows_running(
-    run_id: str, project_id: str, target: str, config, *, ask: bool,  # noqa: ANN001
+    run_id: str, project_id: str, target: str, controller: str | None,
+    config,  # noqa: ANN001
+    *, ask: bool,
 ) -> bool | None:
     """Whether ``target``'s job registry positively shows the run's command running.
 
     Only a target that observes its jobs can show that; for any other, and for a
     registry that cannot be read, the answer is False: nothing shows it running.
     Without ``ask``, a target that observes its jobs is not contacted: None.
+
+    ``controller`` is the label the job registered under, as its durable record or
+    fence saved it at launch, so renaming this controller since cannot hide the job.
+    A fence written before remrun saved that label gives None, and a row naming the
+    run from any controller then counts. That is the conservative choice: a run id
+    carries its start time, target, project and a random suffix, so such a row is
+    this run's job registered under an earlier label, and counting it only keeps a
+    fence; it never clears one.
     """
     device = config.devices.get(target)
     if device is None or not job_observation_enabled(device):
@@ -2509,8 +2521,10 @@ def _registry_shows_running(
     # are compared, so the command is a placeholder.
     mine = JobObservation.for_command(
         job_id=run_id, project=project_id, target=target, phase="command", command=["-"],
+        source_controller=controller,
     ).payload()
-    keys = ("job_id", "project", "target", "source_controller")
+    keys = ("job_id", "project", "target") + (
+        ("source_controller",) if controller is not None else ())
     return any(
         isinstance(job, dict) and job.get("state") == "RUNNING"
         and all(job.get(key) == mine[key] for key in keys)
@@ -2562,6 +2576,19 @@ def _release_bound_grant(
 def _settled_away(fence: dict[str, Any], **kwargs: Any) -> bool:
     """Whether settling took ``fence`` away: it no longer refuses anything."""
     return bool((_settle_fence(fence, **kwargs) or {}).get("fence_cleared"))
+
+
+def _launch_controller(run_id: str, fence: dict[str, Any], durable: bool) -> str | None:
+    """The controller label a run's job registered under: a durable run's saved one,
+    else its fence's; None when neither was saved (``_registry_shows_running``)."""
+    if durable:
+        try:
+            label = (read_json(_durable_record_path(run_dir(run_id))) or {}).get("controller")
+        except (OSError, ValueError):
+            label = None
+    else:
+        label = fence.get("controller")
+    return label if isinstance(label, str) and label else None
 
 
 def _settles_after(run_id: str, days: int) -> tuple[bool, timedelta]:
@@ -2659,7 +2686,8 @@ def _settle_fence(
         newly = resolution is None
         if newly:
             running = _registry_shows_running(
-                run_id, project_id, target, config, ask=probe and not dry_run)
+                run_id, project_id, target, _launch_controller(run_id, fence, durable),
+                config, ask=probe and not dry_run)
             if running is None:
                 if dry_run:
                     reporter.event("stale_run_needs_live_check", **found)

@@ -1672,6 +1672,50 @@ def test_a_run_seen_running_under_an_encoded_target_name_is_kept(env, monkeypatc
     assert read_unknown_completion_hazard("proj1", run_id=OLD_RUN) is None
 
 
+@pytest.mark.parametrize("fence", ["saved-label", "written-before-labels"])
+def test_renaming_the_controller_never_hides_a_running_job(env, monkeypatch, capsys, fence):
+    """A target's job registry keeps the controller label a job registered under. The
+    fence keeps that label too, so renaming this controller afterwards cannot make the
+    run's RUNNING row look like another controller's and get a live command abandoned.
+    A fence written before remrun kept the label matches a row for this exact run from
+    any controller."""
+    import remrun.job_observation as job_observation
+
+    def disconnect_after_start(*_args, **_kwargs):
+        raise TransportError("injected connection reset")
+
+    monkeypatch.setattr(LocalSimTransport, "exec", disconnect_after_start)
+    assert main(["run", "LOCAL_SIM", "--", "python", "-c", "print('maybe ran')"]) == EXIT_INFRA
+    path = unknown_completion_hazard_path("proj1")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if fence == "written-before-labels":
+        record.pop("controller", None)
+    else:
+        assert record["controller"] == cli_module.controller_label()
+    record["created_at"] = _days_ago(30)
+    path.write_text(json.dumps(record), encoding="utf-8")
+    devices = env["remrun_root"] / "config" / "devices.toml"
+    devices.write_text(devices.read_text(encoding="utf-8").replace(
+        "[devices.LOCAL_SIM]\n", "[devices.LOCAL_SIM]\nobserve_jobs = true\n"), encoding="utf-8")
+    row = {"job_id": record["run_id"], "project": "proj1", "target": "LOCAL_SIM",
+           "state": "RUNNING", "source_controller": cli_module.controller_label(),
+           "phase": "command"}
+
+    class Registry:
+        def query_observed_jobs(self, **_kwargs):  # noqa: ANN003, ANN201
+            return {"status": "ok", "jobs": [row]}
+
+    monkeypatch.setattr(cli_module, "make_transport", lambda device: Registry())
+    monkeypatch.setattr(job_observation.platform, "node", lambda: "renamed-box")
+    assert cli_module.controller_label() != row["source_controller"]
+    capsys.readouterr()
+
+    assert main(["clean"]) == EXIT_OK
+
+    assert read_unknown_completion_hazard("proj1") == record
+    assert "job registry shows its command running" in capsys.readouterr().err
+
+
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
     fence = unknown_completion_hazard_path("proj1")
     write_unknown_completion_hazard("proj1", "LOCAL_SIM", OLD_RUN, created_at="yesterday")

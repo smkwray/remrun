@@ -1508,6 +1508,34 @@ def _expired_untransferred_durable_run(durable_env, monkeypatch, *, days: float)
     return transports["TEST"], run_id, fence
 
 
+def test_renaming_the_controller_never_hides_a_running_durable_job(
+    durable_env, monkeypatch, capsys
+):
+    """A durable job registers under the controller label its durable record saves.
+    Settling compares the registry's row with that saved label, so a controller renamed
+    since still sees its job running and keeps the fence."""
+    import remrun.job_observation as job_observation
+
+    fake, run_id, fence = _expired_untransferred_durable_run(durable_env, monkeypatch, days=30)
+    saved = json.loads((durable_env["state"] / "runs" / run_id / "durable.json").read_text(
+        encoding="utf-8"))["controller"]
+    devices = durable_env["state"].parent / "remrun" / "config" / "devices.toml"
+    devices.write_text(devices.read_text(encoding="utf-8").replace(
+        "[devices.TEST]\n", "[devices.TEST]\nobserve_jobs = true\n"), encoding="utf-8")
+    row = {"job_id": run_id, "project": "proj1", "target": "TEST", "state": "RUNNING",
+           "source_controller": saved, "phase": "command"}
+    monkeypatch.setattr(fake, "query_observed_jobs",
+                        lambda **_kwargs: {"status": "ok", "jobs": [row]})
+    monkeypatch.setattr(job_observation.platform, "node", lambda: "renamed-box")
+    assert cli.controller_label() != saved
+    fence_bytes = fence.read_bytes()
+
+    assert main(["clean"]) == EXIT_OK
+
+    assert fence.read_bytes() == fence_bytes
+    assert "job registry shows its command running" in capsys.readouterr().err
+
+
 def test_settling_owns_the_run_so_a_recovery_cannot_start_meanwhile(
     durable_env, monkeypatch, capsys
 ):

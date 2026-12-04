@@ -361,6 +361,13 @@ def _validate_unknown_completion_hazard(
         raise UnknownCompletionHazardError(
             f"per-run completion fence at {path} names run {data['run_id']!r}, not {run_id!r}"
         )
+    if "controller" in data and (
+        not isinstance(data["controller"], str) or not data["controller"]
+    ):
+        raise UnknownCompletionHazardError(
+            f"unknown-completion hazard is malformed at {path}: "
+            "controller must be a non-empty string"
+        )
     outputs = data.get("outputs", [])
     if not isinstance(outputs, list) or not all(
         isinstance(item, str) and item for item in outputs
@@ -407,6 +414,7 @@ def write_unknown_completion_hazard(
     created_at: str | None = None,
     per_run: bool = False,
     outputs: list[str] | tuple[str, ...] | None = None,
+    controller: str | None = None,
 ) -> dict[str, Any]:
     """Atomically record unknown command completion for a project.
 
@@ -414,6 +422,8 @@ def write_unknown_completion_hazard(
     hazard, or malformed existing bytes, fails closed and is never overwritten.
     ``per_run`` writes the run's own fence, which does not block other runs.
     ``outputs`` (per-run only) makes the fence a commit run's lease on those paths.
+    ``controller`` is the label the run's job registers under in its target's job
+    registry, kept so that a later rename cannot hide the job.
     """
     for field_name, value in (
         ("project_id", project_id),
@@ -422,6 +432,8 @@ def write_unknown_completion_hazard(
     ):
         if not isinstance(value, str) or not value:
             raise ValueError(f"{field_name} must be a non-empty string")
+    if controller is not None and (not isinstance(controller, str) or not controller):
+        raise ValueError("controller must be a non-empty string")
     if created_at is not None and (not isinstance(created_at, str) or not created_at):
         raise ValueError("created_at must be a non-empty string")
 
@@ -448,6 +460,8 @@ def write_unknown_completion_hazard(
         }
         if outputs is not None:
             record["outputs"] = list(outputs)
+        if controller is not None:
+            record["controller"] = controller
         write_json(
             unknown_completion_hazard_path(project_id, state_root, run_id=fence_run), record
         )
