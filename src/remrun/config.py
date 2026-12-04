@@ -77,10 +77,11 @@ def find_remrun_root(start: Path | None = None) -> Path:
 
 
 def load_toml(path: Path) -> dict[str, Any]:
-    if not path.exists():
+    try:
+        with path.open("rb") as f:
+            return tomllib.load(f)
+    except FileNotFoundError:
         return {}
-    with path.open("rb") as f:
-        return tomllib.load(f)
 
 
 def load_config(remrun_root: Path | None = None) -> RemrunConfig:

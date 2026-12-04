@@ -424,7 +424,9 @@ command completed or never started. When a live waiter owns finalization, it rel
 the grant after the handoff.
 An unreadable run record or a run still in preflight keeps its grant.
 
-Nothing releases a grant on a timer. If a release itself fails, the run reports
+Apart from that abandonment, which applies the age rule in
+[USAGE.md](USAGE.md#when-completion-is-unknown) and checks the ledger first, nothing
+releases a grant on a timer. If a release itself fails, the run reports
 `admission_release_failed`; release the grant with `remrun admit release ID` once the run
 is known to have ended.
 

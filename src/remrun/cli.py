@@ -1592,10 +1592,10 @@ def _abandon_note() -> str:
     """Says that nobody needs to settle a fence: remrun settles it once it expires."""
     days = load_retention(load_config()).abandon_unresolved_days
     return (
-        f". Nothing needs deciding: once the run has been unresolved for {days} days, or "
-        f"{2 * days} days if it is durable ({4 * days} while its target's job registry cannot "
-        "be read), remrun abandons it by itself and delivers nothing, unless its job is "
-        "seen running. Until then `remrun resume` finalizes a "
+        f". Nothing needs deciding: once {days} days have passed since the run's fence was "
+        f"written, or {2 * days} days if it is durable ({4 * days} while its target's job "
+        "registry cannot be read), remrun abandons it by itself and delivers nothing, unless "
+        "its job is seen running. Until then `remrun resume` finalizes a "
         "durable run and delivers its result, and the steps above settle any run sooner"
     )
 
@@ -2658,7 +2658,7 @@ def _settles_after(run_id: str, days: int) -> tuple[bool, timedelta]:
     ``days`` (``[logging] abandon_unresolved_after_days``) for a run that is not durable,
     twice that for a durable one, which waits on to four times that while its target's
     job registry cannot be read (``_settle_fence``)."""
-    durable = _durable_record_path(run_dir(run_id)).is_file()
+    durable = _present(_durable_record_path(run_dir(run_id)))
     return durable, timedelta(days=2 * days if durable else days)
 
 
@@ -2794,8 +2794,8 @@ def _settle_fence(
                           "target's job registry shows it not running")
                 end = ASSUMED_END
             else:
-                reason = "its controller is gone, and a command that is not durable " \
-                         "does not outlive it"
+                reason = "its controller is gone and nothing shows its command running; " \
+                         "by policy a command that is not durable is assumed to have ended"
                 end = CONTROLLER_GONE
             pending = ["release_grant"] if grant is not None and not _grant_released(
                 run_id, grant) else []

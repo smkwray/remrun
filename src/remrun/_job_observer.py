@@ -225,7 +225,9 @@ def _writer(root: Path) -> sqlite3.Connection:
 
 def _readonly(root: Path) -> sqlite3.Connection | None:
     db = _db_path(root)
-    if not db.exists():
+    try:
+        db.stat()
+    except FileNotFoundError:
         return None
     uri = "file:" + quote(str(db), safe="/:\\") + "?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=2.0)
