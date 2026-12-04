@@ -555,6 +555,32 @@ else:
     assert not any(path.exists() for path in leftovers)
 
 
+def test_pruning_never_removes_a_lock_a_live_process_is_still_publishing(
+    tmp_path: Path, monkeypatch
+):
+    """A publisher pauses for over an hour after staging its lock with its owner record,
+    still holding the table's guard. A prune meanwhile leaves the staged lock alone, so
+    the publisher's rename still succeeds and the lock is taken."""
+    real_rename = os.rename
+    pruned: list[list[str]] = []
+
+    def paused_publish(source, target):  # noqa: ANN001, ANN202
+        if ".lock.staging-" in str(source):
+            hour_ago = time.time() - 7200
+            os.utime(source, (hour_ago, hour_ago))
+            pruned.append(state_module.prune_state(
+                state_module.RetentionPolicy(), state_root=tmp_path).details)
+        return real_rename(source, target)
+
+    monkeypatch.setattr(state_module.os, "rename", paused_publish)
+    lock = ProjectLock("proj", "MACBOX", state_root=tmp_path).acquire()
+
+    assert pruned == [[]]
+    assert lock.path.is_dir() and json.loads((lock.path / "info.json").read_text())[
+        "pid"] == os.getpid()
+    lock.release()
+
+
 def test_a_lock_survives_its_idle_folder_being_pruned_while_it_is_taken(
     tmp_path: Path, monkeypatch
 ):

@@ -1165,19 +1165,35 @@ def abandoned_at(summary: object) -> datetime | None:
 
 def _stale_lock_leftovers(root: Path, now: datetime) -> list[Path]:
     """Lock directories a process was staging or retiring when it died, untouched for
-    ``RUN_LOCK_IDLE_SECONDS``. A live process keeps one only for the moment it takes to
-    publish or remove a lock."""
+    ``RUN_LOCK_IDLE_SECONDS``.
+
+    A publisher holds its table's guard until its staged lock is renamed into place, so
+    nothing in a table whose guard has a holder not provably gone is touched; nor is a
+    leftover whose recorded owner (pid and start time) is not provably gone, however
+    long it has paused.
+    """
     leftovers: list[Path] = []
     tables = root / "locks" / "project"
     for table in sorted(tables.iterdir()) if tables.is_dir() else ():
+        guard = table / ".guard"
+        if guard.exists() or guard.is_symlink():
+            record = ({"metadata_state": "missing"} if guard.is_dir()
+                      else ProjectLock._read_info(guard))
+            if ProjectLock._holder_liveness(record)[0] is not False:
+                continue
         for folder in (table, table / "scopes"):
             for marker in (LOCK_STAGING, LOCK_TRASH):
                 for path in sorted(folder.glob(f"*.lock{marker}*")):
+                    owner = path / "info.json"
                     try:
-                        if now.timestamp() - path.stat().st_mtime >= RUN_LOCK_IDLE_SECONDS:
-                            leftovers.append(path)
+                        if now.timestamp() - path.stat().st_mtime < RUN_LOCK_IDLE_SECONDS or (
+                            owner.exists() and ProjectLock._holder_liveness(
+                                ProjectLock._read_info(owner))[0] is not False
+                        ):
+                            continue
                     except OSError:
                         continue
+                    leftovers.append(path)
     return leftovers
 
 
