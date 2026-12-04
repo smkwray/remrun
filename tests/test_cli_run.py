@@ -2144,6 +2144,29 @@ def test_settling_never_writes_through_a_linked_journal_folder(env, tmp_path, ca
     assert "stale_run_unsettled" in err and "is a link" in err
 
 
+def test_a_listed_fence_that_is_not_the_file_its_run_reads_is_reported(
+    env, monkeypatch, capsys
+):
+    """Listing matches fence names the way the platform's usual filesystem folds them,
+    but a volume can tell apart names that fold alike (a case-sensitive one under macOS
+    or Windows). A listed fence that a direct read of its run would not find is not
+    taken for that run's fence: it is reported as malformed and its project stays
+    fenced, instead of a cleanup that exits 0 while the file blocks for good. A fold
+    that equates `_` and `-`, which this volume does not, stands in for such a volume."""
+    _stale_run(env, OLD_RUN, days=30, per_run=True)
+    fence = unknown_completion_hazard_path("proj1", run_id=OLD_RUN)
+    misnamed = fence.with_name(fence.name.replace("LOCAL_SIM", "LOCAL-SIM"))
+    fence.rename(misnamed)
+    monkeypatch.setattr(state_module, "_fs_name",
+                        lambda name: name.replace("_", "-").casefold())
+    assert read_unknown_completion_hazard("proj1", run_id=OLD_RUN) is None
+
+    assert main(["clean"]) == EXIT_INTERNAL
+
+    assert str(misnamed) in capsys.readouterr().err
+    assert misnamed.exists()
+
+
 def test_a_fence_whose_age_cannot_be_read_is_reported(env, capsys):
     """A fence whose created_at does not parse never expires. It is reported as an error
     of its project, which stays fenced: its other expired fences are not settled either,

@@ -576,9 +576,9 @@ def per_run_completion_fences(
             ) from exc
         record = _validate_unknown_completion_hazard(
             data, project_id=project_id, path=path, per_run=True)
-        if _fs_name(str(unknown_completion_hazard_path(
+        if not _same_file(path, unknown_completion_hazard_path(
             project_id, state_root, run_id=record["run_id"]
-        ))) != _fs_name(str(path)):
+        )):
             raise UnknownCompletionHazardError(
                 f"per-run completion fence at {path} names run {record['run_id']!r}, which "
                 "is stored under another name"
@@ -657,6 +657,18 @@ def _listed(folder: Path, suffix: str = "") -> list[Path]:
             if _fs_name(name).endswith(_fs_name(suffix))]
 
 
+def _same_file(listed: Path, canonical: Path) -> bool:
+    """Whether a fence found by listing is the very file a direct read of its run looks
+    up. A name that only folds to the canonical one (``_fs_name``) may still be another
+    file, on a volume that tells case apart where the platform's usual one does not."""
+    if listed == canonical:
+        return True
+    try:
+        return os.path.samefile(listed, canonical)
+    except OSError:
+        return False
+
+
 def _fs_name(name: str) -> str:
     """``name`` as this platform's native filesystem compares names: case-folded where
     it ignores case (``config.case_insensitive``), so a listing finds every fence a
@@ -683,7 +695,7 @@ def _listed_fence(path: Path, per_run: bool, state_root: Path) -> dict[str, Any]
     expected = unknown_completion_hazard_path(
         record["project_id"], state_root, run_id=record["run_id"] if per_run else None
     )
-    if _fs_name(str(expected)) != _fs_name(str(path)):
+    if not _same_file(path, expected):
         raise UnknownCompletionHazardError(
             f"unknown-completion hazard is stored under the wrong project or run at {path}"
         )
