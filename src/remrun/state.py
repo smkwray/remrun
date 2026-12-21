@@ -831,7 +831,7 @@ class ProjectLock:
                 if self._reclaim_dead_guard():
                     continue
                 if time.time() >= deadline:
-                    why = self._holder_liveness(self._guard_info())[1]
+                    why = self.holder_liveness(self._guard_info())[1]
                     raise LockError(
                         f"project {self.project_id} lock table is busy at {self.guard} ({why})"
                     )
@@ -843,7 +843,7 @@ class ProjectLock:
         return self._read_info(self.guard)
 
     def _guard_holder_gone(self, info: dict[str, object]) -> bool:
-        return self._holder_liveness(info)[0] is False
+        return self.holder_liveness(info)[0] is False
 
     def _reclaim_dead_guard(self) -> bool:
         """Remove one dead guard or reclaim marker. Retry admission after either.
@@ -950,7 +950,7 @@ class ProjectLock:
         return sorted(p for p in scopes_dir.glob("*.lock") if p.is_dir())
 
     @staticmethod
-    def _holder_liveness(info: dict[str, object]) -> tuple[bool | None, str]:
+    def holder_liveness(info: dict[str, object]) -> tuple[bool | None, str]:
         """(running?, why) for a lock or guard record; ``None`` when death cannot be
         proven. A running pid whose start time differs from the recorded one belongs to
         another process now, so the holder has exited."""
@@ -975,7 +975,7 @@ class ProjectLock:
         """Whether any of this table's locks has a holder not provably gone."""
         whole = self.root / "whole.lock"
         paths = ([whole] if whole.exists() else []) + self._conflicting_scope_locks()
-        return any(self._holder_liveness(self._lock_info(p))[0] is not False for p in paths)
+        return any(self.holder_liveness(self._lock_info(p))[0] is not False for p in paths)
 
     def live_holder_purposes(self, run_id: str) -> set[str | None]:
         """The ``purpose`` each live holder of this table's locks recorded for ``run_id``;
@@ -985,7 +985,7 @@ class ProjectLock:
         purposes: set[str | None] = set()
         for path in paths:
             info = self._lock_info(path)
-            if info.get("run_id") == run_id and self._holder_liveness(info)[0] is True:
+            if info.get("run_id") == run_id and self.holder_liveness(info)[0] is True:
                 purpose = info.get("purpose")
                 purposes.add(purpose if isinstance(purpose, str) else None)
         return purposes
@@ -997,7 +997,7 @@ class ProjectLock:
         run_ids: set[str] = set()
         for path in paths:
             info = self._lock_info(path)
-            if isinstance(info.get("run_id"), str) and self._holder_liveness(info)[0] is True:
+            if isinstance(info.get("run_id"), str) and self.holder_liveness(info)[0] is True:
                 run_ids.add(str(info["run_id"]))
         return run_ids
 
@@ -1013,7 +1013,7 @@ class ProjectLock:
         busy: list[str] = []
         for path in paths:
             info = self._lock_info(path)
-            alive, why = self._holder_liveness(info)
+            alive, why = self.holder_liveness(info)
             target = info.get("target")
             if alive is False or (isinstance(target, str) and target != self.target):
                 continue
@@ -1043,7 +1043,7 @@ class ProjectLock:
             or info.get("project_id") != self.project_id
             or info.get("target") != self.target
             or info.get("scope") != (self.scope or "project")
-            or self._holder_liveness(info)[0] is not False
+            or self.holder_liveness(info)[0] is not False
         ):
             return False
         return self._remove_lock_dir(self.path)
@@ -1071,7 +1071,7 @@ class ProjectLock:
         live_run_ids: set[str] = set()
         for path in conflicts:
             info = self._lock_info(path)
-            alive, why = self._holder_liveness(info)
+            alive, why = self.holder_liveness(info)
             if alive is False and hazard_note is None and self._remove_lock_dir(path):
                 if self.report is not None:
                     self.report(
@@ -1307,7 +1307,7 @@ def _stale_lock_leftovers(root: Path, now: datetime) -> list[Path]:
         if guard.exists() or guard.is_symlink():
             record = ({"metadata_state": "missing"} if guard.is_dir()
                       else ProjectLock._read_info(guard))
-            if ProjectLock._holder_liveness(record)[0] is not False:
+            if ProjectLock.holder_liveness(record)[0] is not False:
                 continue
         for folder in (table, table / "scopes"):
             for marker in (LOCK_STAGING, LOCK_TRASH):
@@ -1315,7 +1315,7 @@ def _stale_lock_leftovers(root: Path, now: datetime) -> list[Path]:
                     owner = path / "info.json"
                     try:
                         if now.timestamp() - path.stat().st_mtime < RUN_LOCK_IDLE_SECONDS or (
-                            owner.exists() and ProjectLock._holder_liveness(
+                            owner.exists() and ProjectLock.holder_liveness(
                                 ProjectLock._read_info(owner))[0] is not False
                         ):
                             continue

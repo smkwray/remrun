@@ -1042,3 +1042,126 @@ def test_resumed_older_checkpoint_keeps_fence_for_inconclusive_guard(
     # The fence it kept is what lets the operator's confirmation give the grant back.
     assert main(["resolve-unknown", run_id, "--confirmed-ended"]) == EXIT_OK
     assert admitted["ledger"].status(request_id)["state"] == "released"
+
+
+# --- a grant whose holder died ------------------------------------------------------
+
+def _holder_dies(state: Path) -> None:
+    """Rewrite every holder record as if its process had since exited."""
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    for path in (state / "admission" / "holders").glob("*.json"):
+        record = json.loads(path.read_text())
+        path.write_text(json.dumps({**record, "pid": child.pid, "start": None}))
+
+
+def _age_fences(state: Path, minutes: int) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    then = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+    for path in (state / "hazards").rglob("*.json"):
+        record = json.loads(path.read_text())
+        if "created_at" in record:
+            path.write_text(json.dumps(
+                {**record, "created_at": then.strftime("%Y-%m-%dT%H:%M:%SZ")}))
+
+
+class _Registry(_LostMidCommand):
+    """A target that also answers what its job registry shows."""
+
+    answer: dict = {}
+
+    def query_observed_jobs(self, **_kwargs):  # noqa: ANN003
+        if not self.answer:
+            raise TransportError("registry unreadable")
+        return self.answer
+
+
+def _lost_run(env: dict, monkeypatch) -> tuple[str, str]:  # noqa: ANN001
+    """A declared run whose connection dropped mid-command, its controller since gone."""
+    devices = _config_path(env, "devices.toml")
+    devices.write_text(devices.read_text(encoding="utf-8").replace(
+        "[devices.TEST]\n", "[devices.TEST]\nobserve_jobs = true\n"), encoding="utf-8")
+    monkeypatch.setattr(cli, "make_transport", _Registry)
+    assert main(["run", "TEST", "--cpu", "4", "--", sys.executable, "-c", WRITE_RAN]) \
+        == EXIT_INFRA
+    run_id = _only_run_id(env["state"])
+    _holder_dies(env["state"])
+    _age_fences(env["state"], minutes=10)
+    return run_id, _run_admission(env, run_id)["request_id"]
+
+
+def test_a_dead_holders_grant_returns_once_the_registry_shows_its_job_gone(
+    admitted, monkeypatch, capsys,
+):
+    # A killed controller left its device looking full for days, although nothing ran
+    # there. The next admission call must see that; the fence still protects the files.
+    run_id, request_id = _lost_run(admitted, monkeypatch)
+    monkeypatch.setattr(_Registry, "answer", {"status": "ok", "jobs": []})
+    assert main(["admit", "list"]) == EXIT_OK
+    assert admitted["ledger"].status(request_id)["state"] == "released"
+    assert cli.read_unknown_completion_hazard("proj1")["run_id"] == run_id
+    # Settling it later owes nothing more, and must not fail on the ended grant.
+    capsys.readouterr()
+    assert main(["resolve-unknown", run_id, "--confirmed-ended"]) == EXIT_OK
+    assert "admission_release_failed" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("why", ["running", "unreadable", "partial", "just launched", "alive"])
+def test_a_grant_stays_while_its_command_may_be_running(admitted, monkeypatch, why):
+    run_id, request_id = _lost_run(admitted, monkeypatch)
+    gone = {"status": "ok", "jobs": []}
+    job = {"job_id": run_id, "project": "proj1", "target": "TEST", "state": "RUNNING",
+           "source_controller": cli.controller_label()}
+    answer = {"running": {"status": "ok", "jobs": [job]}, "unreadable": {},
+              "partial": {"status": "partial", "jobs": []}}.get(why, gone)
+    monkeypatch.setattr(_Registry, "answer", answer)
+    if why == "just launched":  # it may not have registered yet
+        _age_fences(admitted["state"], minutes=0)
+    if why == "alive":
+        for path in (admitted["state"] / "admission" / "holders").glob("*.json"):
+            path.write_text(json.dumps({**json.loads(path.read_text()), "pid": os.getpid()}))
+    assert main(["admit", "list"]) == EXIT_OK
+    assert admitted["ledger"].status(request_id)["state"] == "granted"
+
+
+def test_a_process_killed_while_queued_leaves_no_grant_behind(admitted, monkeypatch):
+    # Another request's poll grants the head of the queue, so a run killed while it waited
+    # could be granted afterwards, with no run, fence or process to ever give it back.
+    _hold(admitted["ledger"])
+    client = AdmissionClient(load_config(), None)
+    queued = AdmissionRequest(request_id="run-dead-0", device="TEST", root_project="proj1",
+                              owner_thread="t1", cpu_cores=4)
+    client.hold(queued)
+    assert client.acquire(queued)["state"] == "waiting"
+    admitted["ledger"].release("holder-TEST")
+    _holder_dies(admitted["state"])
+    admitted["ledger"].promote("TEST", DeviceFacts("TEST", time.time(), 8, 16384, 8, 16384))
+    assert admitted["ledger"].status("run-dead-0")["state"] == "granted"
+
+    assert main(["admit", "list"]) == EXIT_OK
+    assert admitted["ledger"].status("run-dead-0")["state"] == "released"
+    assert not list((admitted["state"] / "admission" / "holders").glob("*.json"))
+
+
+def test_a_finished_run_leaves_no_holder_record(admitted, monkeypatch):
+    _install_fake(monkeypatch)
+    assert main(["run", "TEST", "--cpu", "4", "--", sys.executable, "-c", WRITE_RAN]) == EXIT_OK
+    assert not list((admitted["state"] / "admission" / "holders").glob("*.json"))
+
+
+def test_the_ledger_ends_a_grant_older_than_any_run_may_stay_unresolved(tmp_path):
+    # The last resort, for a grant whose holder's records are gone: two such grants once
+    # held cores on two devices for a month.
+    now = [1_000_000.0]
+    with AdmissionLedger(tmp_path, settle_seconds=60, wait_ttl_seconds=300,
+                         grant_max_seconds=1000, clock=lambda: now[0]) as ledger:
+        ledger.acquire(
+            AdmissionRequest(request_id="lost", device="TEST", root_project="p",
+                             owner_thread="t", cpu_cores=8),
+            DeviceFacts("TEST", now[0], 8, 16384, 8, 16384))
+        now[0] += 999
+        assert ledger.status("lost")["state"] == "granted"
+        now[0] += 2
+        ended = ledger.status("lost")
+    assert (ended["state"], ended["end_reason"]) == ("released", "holder_lost")

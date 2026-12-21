@@ -2544,7 +2544,7 @@ def _grant_is_local(grant: dict, config) -> bool:  # noqa: ANN001
 def _registry_answer(
     run_id: str, project_id: str, target: str, controller: str | None,
     config,  # noqa: ANN001
-    *, ask: bool, durable: bool,
+    *, ask: bool, durable: bool, payloads: dict[str, object] | None = None,
 ) -> str | None:
     """What ``target``'s job registry says about the run's command: ``running`` (an
     exact RUNNING row), ``absent`` (the registry was read in full and has none) or
@@ -2563,6 +2563,8 @@ def _registry_answer(
     carries its start time, target, project and a random suffix, so such a row is
     this run's job registered under an earlier label, and counting it only keeps a
     fence; it never clears one.
+
+    ``payloads`` keeps each target's answer for a caller asking about several runs.
     """
     device = config.devices.get(target)
     if not durable and (device is None or not job_observation_enabled(device)):
@@ -2571,10 +2573,15 @@ def _registry_answer(
         return "unknown"
     if not ask:
         return None
-    try:
-        payload = make_transport(device).query_observed_jobs(sample_interval=0.05, timeout=30.0)
-    except (TransportError, OSError, ValueError):
-        return "unknown"
+    payload = (payloads or {}).get(target)
+    if payload is None:
+        try:
+            payload = make_transport(device).query_observed_jobs(
+                sample_interval=0.05, timeout=30.0)
+        except (TransportError, OSError, ValueError):
+            payload = {}
+        if payloads is not None:
+            payloads[target] = payload
     jobs = payload.get("jobs") if isinstance(payload, dict) else None
     # The identity the run registered under, encoded as the registry records it: a
     # raw name such as ``worker one`` is stored as ``worker_one``. Only these fields
@@ -2991,9 +2998,74 @@ def _in_turn(kind: str, names: list[str], limit: int) -> list[str]:
     return turn
 
 
+# How long a launched command may take to appear in its target's job registry.
+_REGISTRATION_GRACE = timedelta(minutes=2)
+
+
+def _end_orphaned_grants(reporter: Reporter, config) -> None:  # noqa: ANN001
+    """End every admission request whose process on this controller died holding it and
+    whose command, if it launched one, is not running (``_held_command_ended``).
+
+    A killed controller never releases its grant, and its run's fence may stand for
+    days; meanwhile the device refused work it had room for. The two are not the same
+    promise. A fence protects files, so it waits for proof. A grant only keeps a place on
+    the device, whose live probe counts a command that is still there anyway, so the
+    target's job registry is enough. The fence is not touched.
+    """
+    from .admission import AdmissionClient, AdmissionConflict, holders
+
+    payloads: dict[str, object] = {}
+    for holder in holders(reporter.event):
+        request, run_id = holder.request, holder.run_id
+        if holder.alive is not False:
+            continue
+        try:
+            if run_id is not None and not _held_command_ended(holder, config, payloads):
+                continue
+            client = AdmissionClient(config, holder.coordinator)
+            try:
+                client.withdraw(request)
+            except AdmissionConflict:
+                client.forget(request.request_id)  # the id was never this process's
+                continue
+            if run_id is not None and run_dir(run_id).is_dir():
+                write_json(run_dir(run_id) / "admission-released.json", holder.grant)
+        except Exception as exc:  # noqa: BLE001 - retried by the next call
+            reporter.event("admission_release_failed", request_id=request.request_id,
+                           message=str(exc))
+            continue
+        reporter.event("admission_released", request_id=request.request_id, run_id=run_id,
+                       reason="the process holding it is gone and nothing it started is running")
+
+
+def _held_command_ended(holder, config, payloads: dict[str, object]) -> bool:  # noqa: ANN001
+    """Whether a dead process's run is not running its command: its records prove it, or
+    its target's job registry, read in full, shows no such job."""
+    request, run_id = holder.request, holder.run_id
+    project_id, target = request.root_project, request.device
+    if _possibly_running(project_id, [run_id], holder.grant) is None:
+        return True
+    fence = read_unknown_completion_hazard(project_id, run_id=run_id)
+    if fence is None:
+        fence = read_unknown_completion_hazard(project_id)
+    if fence is None or fence.get("run_id") != run_id:
+        return False
+    age = fence_age(fence, datetime.now(timezone.utc))
+    durable = _present(_durable_record_path(run_dir(run_id)))
+    device = config.devices.get(target)
+    if (age is None or age < _REGISTRATION_GRACE
+            or not durable and (device is None or not job_observation_enabled(device))):
+        return False
+    return _registry_answer(
+        run_id, project_id, target, _launch_controller(run_id, fence, durable), config,
+        ask=True, durable=durable, payloads=payloads,
+    ) == "absent"
+
+
 def _settle_before_admission(reporter: Reporter, config, *, limit: int = 8) -> None:  # noqa: ANN001
-    """Before talking to the admission coordinator anyway, settle up to ``limit`` expired
-    fences whose runs hold grants, then retry up to ``limit`` owed grant releases, so a
+    """Before talking to the admission coordinator anyway, end the grants of processes that
+    died holding them (``_end_orphaned_grants``), settle up to ``limit`` expired fences
+    whose runs hold grants, then retry up to ``limit`` owed grant releases, so a
     stale grant cannot outlast the next declared run or `remrun admit`.
 
     Only fences old enough to settle (``_settles_after``) count toward the limit, and each
@@ -3006,6 +3078,7 @@ def _settle_before_admission(reporter: Reporter, config, *, limit: int = 8) -> N
 
     if FORWARDED_ENV in os.environ:
         return
+    _end_orphaned_grants(reporter, config)
     now = datetime.now(timezone.utc)
     try:
         days = load_retention(config).abandon_unresolved_days
@@ -3264,7 +3337,7 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
         # the candidate order, and is then bound to the device that granted it.
         from .admission import (
             AdmissionClient, AdmissionError, AdmissionRequest, AdmissionTimeout,
-            AdmissionUnavailable, admit_first,
+            AdmissionUnavailable, admit_first, bind_holder,
         )
 
         settings = admission_settings(config)
@@ -3289,7 +3362,7 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
 
         try:
             document = admit_first(
-                client, requests, wait_seconds=wait, on_grant=hold_grant,
+                client, requests, wait_seconds=wait, on_grant=hold_grant, hold=True,
                 report=lambda doc: reporter.event("admission_waiting", **_admission_place(doc)),
                 unresolved=partial(_report_unresolved, reporter, client),
             )
@@ -3329,6 +3402,8 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
         remaining = len(selection) - attempt - 1
 
         run_id = new_run_id(plan.target.name, plan.project.project_id)
+        if plan.admission is not None:
+            bind_holder(plan.admission["request_id"], run_id)
         attempted_run_ids.add(run_id)
         rdir = run_dir(run_id)
         summary_path = rdir / "summary.json"

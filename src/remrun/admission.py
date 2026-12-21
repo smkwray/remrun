@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import RemrunConfig, admission_settings
+from .config import RemrunConfig, admission_settings, load_retention
 from .job_observation import local_device
 from .models import Device
 from .remote.runner import RESOURCE_KEY_RE, filesystem_probe
@@ -49,7 +49,7 @@ from .resource_envelope import (
     parse_device_resource_policy,
 )
 from .resource_probe import ResourceSnapshot, probe_target_resources, unavailable_snapshot
-from .state import default_state_root
+from .state import ProjectLock, default_state_root, read_json, started, write_json
 from .transport import BaseTransport, TransportError, _atomic_write_local, make_transport
 
 SCHEMA_VERSION = 1
@@ -263,6 +263,7 @@ class AdmissionLedger:
         *,
         settle_seconds: float,
         wait_ttl_seconds: float,
+        grant_max_seconds: float | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         # Every symlink on the way, the database file's own included, is resolved before
@@ -272,6 +273,7 @@ class AdmissionLedger:
         ))
         self.settle_seconds = settle_seconds
         self.wait_ttl_seconds = wait_ttl_seconds
+        self.grant_max_seconds = grant_max_seconds
         self._clock = clock
         self._db = _connect(self.path)
 
@@ -365,12 +367,19 @@ class AdmissionLedger:
         try:
             now = self._clock()
             # A waiting request holds nothing, so dropping a silent one frees no resource
-            # and loses only intent. A grant never expires: only release ends it.
+            # and loses only intent. A grant is ended by whoever holds it; one older than
+            # any run may stay unresolved has lost its holder, and nothing else ends it.
             self._db.execute(
                 "UPDATE requests SET state='cancelled', end_reason='heartbeat_expired', "
                 "ended_at=? WHERE state='waiting' AND heartbeat_at < ?",
                 (now, now - self.wait_ttl_seconds),
             )
+            if self.grant_max_seconds is not None:
+                self._db.execute(
+                    "UPDATE requests SET state='released', end_reason='holder_lost', "
+                    "ended_at=? WHERE state='granted' AND granted_at < ?",
+                    (now, now - self.grant_max_seconds),
+                )
             yield now
             self._db.execute("COMMIT")
         except BaseException:
@@ -606,9 +615,29 @@ class AdmissionClient:
     def withdraw(self, request: AdmissionRequest) -> dict[str, Any]:
         """End this caller's own request, even one whose acquire has not landed yet."""
         if self._remote is not None:
-            return self._call("withdraw", _request_argv(request), request.request_id)
-        with self._ledger() as ledger:
-            return ledger.withdraw(request)
+            document = self._call("withdraw", _request_argv(request), request.request_id)
+        else:
+            with self._ledger() as ledger:
+                document = ledger.withdraw(request)
+        self.forget(request.request_id)
+        return document
+
+    def hold(self, request: AdmissionRequest) -> None:
+        """Record that this process holds ``request``, before asking for it, so a sweep on
+        this controller can end it should the process die without doing so itself.
+
+        Not for a grant meant to outlive the process that asked (`remrun admit acquire`).
+        """
+        pid = os.getpid()
+        write_json(_holder_path(request.request_id), {
+            "coordinator": self.coordinator, "request": asdict(request),
+            "pid": pid, "start": started(pid), "run_id": None,
+        })
+
+    @staticmethod
+    def forget(request_id: str) -> None:
+        """Drop this controller's record of holding a request that has been ended."""
+        _holder_path(request_id).unlink(missing_ok=True)
 
     def save_withdrawal(self, request: AdmissionRequest) -> Path:
         # Bind the original authority and every digest field, including when the
@@ -663,7 +692,9 @@ class AdmissionClient:
 
     def release(self, request_id: str) -> dict[str, Any]:
         """End a grant. The queue is promoted by the next waiter's poll, not here."""
-        return self._by_id("release", request_id)
+        document = self._by_id("release", request_id)
+        self.forget(request_id)
+        return document
 
     def cancel(self, request_id: str) -> dict[str, Any]:
         return self._by_id("cancel", request_id)
@@ -686,6 +717,9 @@ class AdmissionClient:
             default_state_root(),
             settle_seconds=self._settings["settle_seconds"],
             wait_ttl_seconds=self._settings["wait_ttl_seconds"],
+            # Four times the age is when even a durable run on an unreadable target is
+            # abandoned, so no run's grant is still owned past it.
+            grant_max_seconds=4 * 86400 * load_retention(self.config).abandon_unresolved_days,
         )
 
     def _call(self, action: str, argv: list[str], request_id: str | None = None) -> dict[str, Any]:
@@ -737,6 +771,56 @@ class AdmissionClient:
         )
 
 
+@dataclass(frozen=True)
+class Holder:
+    """A request some process on this controller asked for and has not ended yet."""
+
+    request: AdmissionRequest
+    coordinator: str | None
+    run_id: str | None
+    alive: bool | None  # None when the process's death cannot be proven
+
+    @property
+    def grant(self) -> dict[str, str | None]:
+        """The grant as its run records it under ``plan.admission``."""
+        return {"request_id": self.request.request_id, "coordinator": self.coordinator}
+
+
+def _holder_path(request_id: str) -> Path:
+    name = hashlib.sha256(request_id.encode("utf-8")).hexdigest()
+    return default_state_root() / "admission" / "holders" / f"{name}.json"
+
+
+def bind_holder(request_id: str, run_id: str) -> None:
+    """Name the run a held request now belongs to, before that run can launch anything."""
+    path = _holder_path(request_id)
+    record = read_json(path)
+    if isinstance(record, dict):  # absent only when its grant has already been ended
+        write_json(path, {**record, "run_id": run_id})
+
+
+def holders(report: Callable[..., None]) -> list[Holder]:
+    """Every held request recorded on this controller. An unreadable record is reported
+    and left as it is: its grant then ends with its run, or by the ledger's age limit."""
+    found = []
+    for path in sorted((default_state_root() / "admission" / "holders").glob("*.json")):
+        try:
+            record = read_json(path)
+            if record is None:
+                continue  # ended meanwhile
+            request = AdmissionRequest(**{**record["request"],
+                                          "keys": tuple(record["request"]["keys"])})
+            coordinator, run_id = record["coordinator"], record["run_id"]
+            if not all(value is None or isinstance(value, str) for value in (coordinator, run_id)):
+                raise ValueError("coordinator and run_id must be names or null")
+            alive = ProjectLock.holder_liveness(record)[0]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            report("admission_unresolved", path=str(path), message=f"unreadable holder: {exc}")
+            continue
+        found.append(Holder(request, coordinator, run_id, alive))
+    return found
+
+
 # What each `remrun admit` action may answer with: anything else is not that action's result.
 _ANSWER_STATES = {
     "acquire": {"waiting", "granted", "released", "cancelled"},
@@ -780,6 +864,7 @@ def admit_first(
     unresolved: Callable[[list[str], dict[str, str]], None],
     keep_waiting: bool = False,
     on_grant: Callable[[AdmissionRequest], None] | None = None,
+    hold: bool = False,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Acquire each request in order and keep the first granted at once; if none is,
@@ -803,6 +888,8 @@ def admit_first(
     try:
         documents: list[dict[str, Any]] = []
         for request in requests:
+            if hold:
+                client.hold(request)
             made.append(request)
             try:
                 documents.append(client.acquire(request))
