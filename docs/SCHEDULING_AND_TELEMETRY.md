@@ -403,7 +403,8 @@ controller and process), and `--logical-thread` names the work stream when it di
   bound to that device and does not fail over. A device in an [owner
   presence](#owner-presence) window is a candidate only when no other is reachable. A
   `--transfer commit` run, which works in a private tree, may also run on this controller,
-  always as the last choice.
+  ranked like any other device. Its `resource_policy` reserve is what keeps it usable; set
+  `automatic_placement = false` on its own entry to keep such runs off it.
 - **`remrun observe`**: the command takes this machine's own turn, then runs here. Local work
   and work sent here are counted together. An `observe` that gets no turn exits like a run and
   starts nothing.
@@ -463,8 +464,9 @@ is known to have ended.
 
 When a run of at least 30 seconds used far more or fewer cores than it declared, or much less
 memory, or an undeclared one averaged more than one and a half cores, it ends with a `resource_use` event giving the average,
-the memory peak, and the flags to use next time. An average hides short peaks, so treat it as a
-starting point.
+the memory peak, and the flags to use next time. A run that declares at least twice the
+cores its command's highest average so far calls for is told so when it starts, which also
+covers devices that report no CPU use. An average hides short peaks, so treat it as a starting point.
 
 ## Benchmark mode
 

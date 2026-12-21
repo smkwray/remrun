@@ -65,7 +65,7 @@ from .project import (
 from .profile import (
     LOCAL_DEVICE, TripEstimates, WorkloadObservation, command_key, device_profile, estimate_trips, load_job_costs,
     load_profiles, merge_job_costs, predict_job, profile_project_id,
-    recommend_offload, target_rss_mb, update_profile, update_workload_profile,
+    recommend_offload, target_rss_mb, update_profile, update_workload_profile, usual_cores,
 )
 from .protocol import (
     build_capabilities_document, build_error_document, format_capabilities_human,
@@ -3397,6 +3397,15 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
             predicted_dur_s=prediction.get("dur_s"),
             explicit_memory_limit_mib=memory_limit_mib,
         )
+    declared_cpu = getattr(args, "cpu", None)
+    usual = usual_cores(load_profiles(default_state_root()), profile_id, profile_key)
+    if declared_cpu and usual is not None:
+        cores, where = usual
+        need = max(1, math.ceil(cores * 1.25))
+        if declared_cpu >= 2 * need:
+            # Cores held and not used leave the device idle while other runs wait.
+            reporter.event("resource_use", average_cores=round(cores, 1), measured_on=where,
+                           declared_cpu=declared_cpu, suggest=f"--cpu {need}")
     placement_prediction = prediction
     if memory_limit_mib is not None and prediction is not None:
         placement_prediction = {"dur_s": prediction.get("dur_s")}

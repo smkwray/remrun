@@ -251,9 +251,10 @@ def test_a_device_for_declared_runs_only_is_offered_to_no_other_run():
         "SHARED", "WINBOX"]
 
 
-def test_this_controller_is_only_ever_the_last_resort_for_a_private_tree(monkeypatch):
-    # Its owner is using it, so it is worth having but never worth preferring. Any other
-    # transfer mode shares the project tree with the run, so it stays out.
+def test_this_controller_takes_private_tree_runs_like_any_other_device(monkeypatch):
+    # Kept back as a last resort it sat idle while others queued; its reserve, which
+    # admission enforces, is what keeps it usable. Any other transfer mode shares the
+    # project tree with the run, so there it stays out.
     monkeypatch.setattr("remrun.scheduler.socket.gethostname", lambda: "macbox.local")
     devices = {"MACBOX": _dev("MACBOX"), "WINBOX": _dev("WINBOX")}
 
@@ -262,11 +263,15 @@ def test_this_controller_is_only_ever_the_last_resort_for_a_private_tree(monkeyp
 
     assert _named(order()) == _named(order(declared=True)) == ["WINBOX"]
     assert _named(order(private_tree=True)) == ["WINBOX"]
-    here_last = order(declared=True, private_tree=True)
-    assert _named(here_last) == ["WINBOX", "MACBOX"]
-    # Not even when it is the fastest.
-    assert _named(rank_by_speed(here_last, {"MACBOX": 1.0, "WINBOX": 900.0})) == [
+    both = order(declared=True, private_tree=True)
+    assert _named(both) == ["MACBOX", "WINBOX"]
+    devices["MACBOX"] = _dev("MACBOX", automatic_placement=False)
+    assert _named(order(declared=True, private_tree=True)) == ["WINBOX"]  # the opt-out
+    devices["MACBOX"] = _dev("MACBOX")
+    assert _named(rank_by_speed(both, {"MACBOX": 900.0, "WINBOX": 100.0})) == [
         "WINBOX", "MACBOX"]
+    assert _named(rank_by_speed(both, {"MACBOX": 100.0, "WINBOX": 900.0})) == [
+        "MACBOX", "WINBOX"]
 
 
 def test_measured_devices_rank_by_time_and_unmeasured_ones_keep_their_place():

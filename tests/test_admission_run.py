@@ -310,6 +310,27 @@ def test_a_run_that_gets_no_turn_learns_what_each_device_could_have_granted(
     assert 'room={"TEST": "--cpu 0 --ram-gib 16", "OTHER": "--cpu 3 --ram-gib 16"}' in timeout
 
 
+@pytest.mark.parametrize(("declared", "warned"), [("8", True), ("7", False), (None, False)])
+def test_a_launch_says_when_its_command_never_needed_that_many_cores(
+    admitted, monkeypatch, capsys, declared, warned,
+):
+    # Two jobs once held 15 of a device's 16 cores and used 2 while four runs waited. That
+    # device reports no CPU use, so only what other devices measured could tell them.
+    from remrun.profile import update_profile
+
+    monkeypatch.setattr(cli, "command_key", lambda _command: "python")
+    for device, percent in (("ELSEWHERE", 310.0), ("OTHER", 110.0)):
+        update_profile(admitted["state"], "proj1", "python", device, avg_cpu_pct=percent,
+                       exec_s=60.0, now="2026-01-01T00:00:00Z")
+    _install_fake(monkeypatch)
+    flags = ["--cpu", declared] if declared else []
+    assert main(["run", "TEST", *flags, "--", sys.executable, "-c", "pass"]) == EXIT_OK
+    said = [line for line in capsys.readouterr().err.splitlines() if "resource_use" in line]
+    assert bool(said) is warned
+    if warned:
+        assert 'measured_on=ELSEWHERE' in said[0] and 'suggest="--cpu 4"' in said[0]
+
+
 def test_auto_moves_to_whichever_device_frees_first(admitted, monkeypatch):
     from test_durable_run import _ranked_fakes
 

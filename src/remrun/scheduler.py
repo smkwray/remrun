@@ -104,8 +104,8 @@ def order_devices(
     Reachability and load are evaluated later by the caller, walking this order.
 
     A ``declared`` run also reaches devices whose ``automatic_placement`` is
-    ``"declared"``. When it works in a ``private_tree`` too, this controller joins as the
-    last candidate: admission keeps its reserve free, and no project tree is shared.
+    ``"declared"``. When it works in a ``private_tree`` too, this controller is a candidate
+    like any other: admission keeps its reserve free, and no project tree is shared.
     """
     if target and target != "auto":
         device = devices.get(target)
@@ -156,10 +156,9 @@ def order_devices(
     # so a hostname match alone cannot establish that reconcile would operate on one tree.
     # An explicit target returned above remains allowed because naming it is deliberate.
     # A private tree has no such overlap: the run never touches the shared project tree.
-    here = [device for device in result if is_self(device) and device.kind != "local-sim"]
-    result = [device for device in result if not is_self(device)]
-    if declared and private_tree:
-        result += here
+    here_too = declared and private_tree
+    result = [device for device in result
+              if not is_self(device) or here_too and device.kind != "local-sim"]
 
     if not result:
         raise SchedulingError("No safe auto-routing candidates configured")
@@ -170,14 +169,11 @@ def rank_by_speed(devices: list[Device], estimates: dict[str, float]) -> list[De
     """``devices`` with the estimated ones sorted fastest first among the places they hold.
 
     A device with no estimate keeps its own place, so the configured order decides when it
-    is first tried and one measured device never hides the rest. This controller, wherever
-    it is listed, stays last.
+    is first tried and one measured device never hides the rest.
     """
-    others = [device for device in devices if not is_self(device)]
-    fastest = iter(sorted((device for device in others if device.name in estimates),
+    fastest = iter(sorted((device for device in devices if device.name in estimates),
                           key=lambda device: estimates[device.name]))
-    ranked = [next(fastest) if device.name in estimates else device for device in others]
-    return ranked + [device for device in devices if is_self(device)]
+    return [next(fastest) if device.name in estimates else device for device in devices]
 
 
 def choose_device(

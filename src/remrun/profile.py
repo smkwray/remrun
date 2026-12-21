@@ -519,6 +519,14 @@ def target_rss_mb(prediction: dict | None, device: str) -> float | None:
     return prediction.get("rss_by_device", {}).get(device, prediction.get("rss_mb"))
 
 
+def usual_cores(profiles: dict, project_id: str, key: str) -> tuple[float, str] | None:
+    """The most cores this command has averaged on any device, and that device."""
+    rows = _devmap(profiles, project_id, key)
+    seen = [(float(row["cpu_pct"]) / 100, name) for name, row in rows.items()
+            if row.get("cpu_pct") is not None]
+    return max(seen, default=None)
+
+
 @dataclass(frozen=True)
 class TripEstimates:
     """How long a job should take per device. Until the command has been ``measured``
