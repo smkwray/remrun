@@ -1219,3 +1219,95 @@ def test_the_ledger_ends_a_grant_older_than_any_run_may_stay_unresolved(tmp_path
         now[0] += 2
         ended = ledger.status("lost")
     assert (ended["state"], ended["end_reason"]) == ("released", "holder_lost")
+
+
+# --- work started on this machine ----------------------------------------------------
+
+@pytest.fixture()
+def at_home(admitted, monkeypatch):
+    """This controller is the configured device TEST."""
+    for module in (cli, admission):
+        monkeypatch.setattr(module, "local_device", lambda config: config.devices["TEST"])
+    return admitted
+
+
+def test_declared_local_work_waits_its_turn_and_gives_it_back(at_home, monkeypatch, capsys):
+    # Work started here by several agents used to pile onto the machine in use, while
+    # admission, which only `run` asked, believed it idle.
+    _hold(at_home["ledger"])
+    ran = at_home["project"] / "ran.txt"
+
+    def poll(_seconds: float) -> None:
+        assert not ran.exists()
+        at_home["ledger"].release("holder-TEST")
+
+    monkeypatch.setattr(admission, "_sleep", poll)
+    during = (f"{WRITE_RAN}; import sqlite3, sys; "
+              "db = sqlite3.connect(sys.argv[1]); "
+              "print(db.execute('select device, root_project, cpu_cores, label from requests "
+              "where state=?', ('granted',)).fetchall())")
+    code = main(["observe", "--cpu", "3", "--label", "local tests", "--admission-wait", "60",
+                 "--", sys.executable, "-c", during, str(at_home["ledger"].path)])
+    assert code == EXIT_OK and ran.exists()
+    assert "admission_waiting" in capsys.readouterr().err
+    assert at_home["ledger"].list_requests() == []
+    assert not list((at_home["state"] / "admission" / "holders").glob("*.json"))
+
+
+def test_declared_local_work_that_gets_no_turn_does_not_run(at_home):
+    _hold(at_home["ledger"])
+    assert main(["observe", "--cpu", "3", "--", sys.executable, "-c", WRITE_RAN]) \
+        == EXIT_ADMISSION_WAITING
+    assert not (at_home["project"] / "ran.txt").exists()
+
+
+def test_local_work_returns_its_grant_and_status_when_it_fails(at_home):
+    assert main(["observe", "--cpu", "3", "--", sys.executable, "-c",
+                 "raise SystemExit(7)"]) == 7
+    assert at_home["ledger"].list_requests() == []
+
+
+def test_undeclared_local_work_never_touches_admission(at_home, monkeypatch):
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("undeclared work used admission")
+
+    monkeypatch.setattr(admission, "AdmissionClient", forbidden)
+    assert main(["observe", "--", sys.executable, "-c", WRITE_RAN]) == EXIT_OK
+
+
+def _set_nice(env: dict, value: int) -> None:
+    devices = _config_path(env, "devices.toml")
+    devices.write_text(devices.read_text(encoding="utf-8").replace(
+        "[devices.TEST]\n", f"[devices.TEST]\nnice = {value}\n"), encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="nice is a POSIX device setting")
+@pytest.mark.parametrize("verb", [["run", "TEST"], ["observe"]])
+def test_commands_run_at_their_devices_niceness(at_home, monkeypatch, verb):
+    # The person at that machine keeps priority; the command keeps its exit status.
+    _set_nice(at_home, 7)
+    _install_fake(monkeypatch)
+    before = os.nice(0)
+    write = "import os, pathlib; pathlib.Path('ran.txt').write_text(str(os.nice(0))); os._exit(5)"
+    assert main([*verb, "--", sys.executable, "-c", write]) == 5
+    assert int((at_home["project"] / "ran.txt").read_text()) == min(19, before + 7)
+
+
+@pytest.mark.parametrize(("cpu", "average", "suggest"), [
+    (None, 400.0, "--cpu 5 --ram-gib 2.5"),  # parallel work nobody declared
+    (None, 100.0, None),
+    (8, 160.0, "--cpu 2 --ram-gib 2.5"),  # holds eight cores, uses under two
+    (2, 700.0, "--cpu 9 --ram-gib 2.5"),  # crowds everything admitted beside it
+    (8, 640.0, None),
+    (4, 320.0, None),
+])
+def test_a_run_is_told_when_its_declaration_does_not_match_its_use(cpu, average, suggest):
+    # Declarations are what every other job's place is decided on, and most were guesses:
+    # runs declaring 8 cores averaged under 2.
+    import argparse
+
+    used = cli._resource_use(argparse.Namespace(cpu=cpu),
+                             {"avg_cpu_pct": average, "peak_rss_mb": 2048.0}, 300.0)
+    assert (used or {}).get("suggest") == suggest
+    assert cli._resource_use(argparse.Namespace(cpu=cpu),
+                             {"avg_cpu_pct": average, "peak_rss_mb": 2048.0}, 5.0) is None

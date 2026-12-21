@@ -309,6 +309,29 @@ def _wait_seconds(value: str) -> float:
     return result
 
 
+def _add_declaration(p: argparse.ArgumentParser, *, holder: str, device: str) -> None:
+    """The flags that declare what a command will hold. Declaring any of them makes it
+    take a turn from shared admission before it starts."""
+    p.add_argument("--cpu", type=int, metavar="N",
+                   help=f"admission: {holder} holds N cores of {device}")
+    p.add_argument("--ram-gib", dest="ram_mib", type=_ram_gib_as_mib, metavar="G",
+                   help=f"admission: {holder} holds G GiB of RAM on {device}")
+    p.add_argument("--key", action="append", default=[], metavar="K",
+                   help=f"admission: a capacity-one resource key {holder} holds, e.g. "
+                        "pool/gpu (repeatable)")
+    p.add_argument("--device-bound", action="store_true",
+                   help=f"admission: {holder} needs something only {device} has")
+    p.add_argument("--critical", action="store_true",
+                   help=f"admission: {holder} is on a blocked critical path")
+    p.add_argument("--thread", help="admission: the owning agent thread "
+                                    "(default: $T3CODE_THREAD_ID)")
+    p.add_argument("--logical-thread",
+                   help="admission: the logical work stream (default: the owning thread)")
+    p.add_argument("--admission-wait", type=_wait_seconds, metavar="SECONDS",
+                   help="admission: give up after SECONDS without a grant "
+                        "(default: [admission] run_wait_seconds)")
+
+
 def _declared_admission(args: argparse.Namespace) -> dict | None:
     """A run's admission declaration as request fields, or None when it declares nothing."""
     get = partial(getattr, args)
@@ -525,25 +548,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="when another running remrun holds this project's lock, wait up to "
              "SECONDS for it instead of failing at once (default 0)",
     )
-    # Declaring any resource makes the run take a turn from shared admission first.
-    p.add_argument("--cpu", type=int, metavar="N",
-                   help="admission: the run holds N cores of its target")
-    p.add_argument("--ram-gib", dest="ram_mib", type=_ram_gib_as_mib, metavar="G",
-                   help="admission: the run holds G GiB of its target's RAM")
-    p.add_argument("--key", action="append", default=[], metavar="K",
-                   help="admission: a capacity-one resource key the run holds, e.g. "
-                        "pool/gpu (repeatable)")
-    p.add_argument("--device-bound", action="store_true",
-                   help="admission: the run needs something only its target has")
-    p.add_argument("--critical", action="store_true",
-                   help="admission: the run is on a blocked critical path")
-    p.add_argument("--thread", help="admission: the owning agent thread "
-                                    "(default: $T3CODE_THREAD_ID)")
-    p.add_argument("--logical-thread",
-                   help="admission: the logical work stream (default: the owning thread)")
-    p.add_argument("--admission-wait", type=_wait_seconds, metavar="SECONDS",
-                   help="admission: give up after SECONDS without a grant "
-                        "(default: [admission] run_wait_seconds)")
+    _add_declaration(p, holder="the run", device="its target")
 
     p = sub.add_parser(
         "bootstrap",
@@ -559,6 +564,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--label", type=_job_label,
                    help="short label shown by `fleet jobs`, e.g. 'regen 2019'")
+    _add_declaration(p, holder="the command", device="this machine")
 
     p = sub.add_parser("resume", help="Resume an exact controller-owned durable run")
     p.add_argument("run_id", type=_recovery_id, help="the exact durable run ID")
@@ -3209,6 +3215,39 @@ def _report_abandoned(
     return EXIT_OK
 
 
+def _take_turn(
+    args: argparse.Namespace, client, requests: list, reporter: Reporter, config,  # noqa: ANN001
+    *, on_grant: Callable[[Any], None],
+) -> dict[str, Any] | int:
+    """Wait for one of a declared command's requests; its granted document, or the exit
+    code to end with when no turn came."""
+    from .admission import AdmissionError, AdmissionTimeout, AdmissionUnavailable, admit_first
+
+    wait = getattr(args, "admission_wait", None)
+    if wait is None:
+        wait = admission_settings(config)["run_wait_seconds"]
+    _settle_before_admission(reporter, config)
+    try:
+        document = admit_first(
+            client, requests, wait_seconds=wait, on_grant=on_grant, hold=True,
+            report=lambda doc: reporter.event("admission_waiting", **_admission_place(doc)),
+            unresolved=partial(_report_unresolved, reporter, client),
+        )
+    except AdmissionTimeout as exc:
+        reporter.event("admission_timeout", waited_seconds=wait,
+                       exit_code=EXIT_ADMISSION_WAITING, **_admission_place(exc.document))
+        return EXIT_ADMISSION_WAITING
+    except AdmissionUnavailable as exc:
+        reporter.event("admission_unavailable", message=str(exc), exit_code=EXIT_INFRA)
+        return EXIT_INFRA
+    if document["state"] != "granted":
+        raise AdmissionError(
+            f"admission request {document['request_id']} on {document['device']} "
+            f"ended: {document['end_reason']}"
+        )
+    return document
+
+
 def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
              admission_fields: dict | None) -> int:
     config = load_config()
@@ -3366,16 +3405,9 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
     if admission_fields is not None:
         # A declared run takes its turn before anything that could start user code, keeps
         # the candidate order, and is then bound to the device that granted it.
-        from .admission import (
-            AdmissionClient, AdmissionError, AdmissionRequest, AdmissionTimeout,
-            AdmissionUnavailable, admit_first, bind_holder,
-        )
+        from .admission import AdmissionClient, AdmissionRequest, bind_holder
 
-        settings = admission_settings(config)
-        wait = getattr(args, "admission_wait", None)
-        wait = settings["run_wait_seconds"] if wait is None else wait
-        _settle_before_admission(reporter, config)
-        client = AdmissionClient(config, settings["coordinator"])
+        client = AdmissionClient.for_config(config)
         token = secrets.token_hex(8)
         label = getattr(args, "label", None) or command_label(plan.command)
         requests = [
@@ -3391,24 +3423,9 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
             held.update(admission=grant, project_id=plan.project.project_id, config=config,
                         run_ids=set(), target=request.device)
 
-        try:
-            document = admit_first(
-                client, requests, wait_seconds=wait, on_grant=hold_grant, hold=True,
-                report=lambda doc: reporter.event("admission_waiting", **_admission_place(doc)),
-                unresolved=partial(_report_unresolved, reporter, client),
-            )
-        except AdmissionTimeout as exc:
-            reporter.event("admission_timeout", waited_seconds=wait,
-                           exit_code=EXIT_ADMISSION_WAITING, **_admission_place(exc.document))
-            return EXIT_ADMISSION_WAITING
-        except AdmissionUnavailable as exc:
-            reporter.event("admission_unavailable", message=str(exc), exit_code=EXIT_INFRA)
-            return EXIT_INFRA
-        if document["state"] != "granted":
-            raise AdmissionError(
-                f"admission request {document['request_id']} on {document['device']} "
-                f"ended: {document['end_reason']}"
-            )
+        document = _take_turn(args, client, requests, reporter, config, on_grant=hold_grant)
+        if isinstance(document, int):
+            return document
         plan = replace(plan, admission=held["admission"])
         selection = [selection[[item.request_id for item in requests].index(
             document["request_id"])]]
@@ -4418,6 +4435,7 @@ def _run_locked(
         if validation_exit is not None:
             return validation_exit
 
+    dispatch_command = _niced(plan.target, dispatch_command)
     if getattr(args, "durable", False):
         reporter.event(
             "durable_target_bound",
@@ -4542,7 +4560,7 @@ def _run_locked(
                 target=plan.target.name,
                 phase="command",
                 command=dispatch_command,
-                declared_label=getattr(args, "label", None),
+                declared_label=getattr(args, "label", None) or command_label(plan.command),
                 # The label the fence saved, not a fresh reading: a rename in between
                 # would register the job under a label settling never compares.
                 source_controller=hazard.get("controller"),
@@ -4764,6 +4782,9 @@ def _run_locked(
     # Remote command exec time (excludes reconcile/pullback); folded into the
     # per-device profile after pullback so trip_s captures the full round-trip.
     exec_s = round(time.monotonic() - cmd_t0, 3)
+    use = _resource_use(args, result.telemetry, exec_s)
+    if use is not None:
+        reporter.event("resource_use", **use)
 
     # --- post-run pullback ---------------------------------------------------
     post = None
@@ -5122,6 +5143,31 @@ def _run_locked(
     return final_exit
 
 
+def _niced(device, command: list[str]) -> list[str]:  # noqa: ANN001
+    """``command`` at the device's configured ``nice``, so whoever is using that machine
+    keeps priority over it. ``nice`` replaces itself with the command, which keeps its
+    process id, signals and exit status."""
+    return ["nice", "-n", str(device.nice), *command] if device.nice else command
+
+
+def _resource_use(args: argparse.Namespace, telemetry: dict | None, seconds: float) -> dict | None:
+    """What a long enough command used against what it declared, when the two differ by
+    enough to act on: undeclared parallel work, or a declaration at least twice, or less
+    than three quarters of, what it averaged. An average hides short peaks, so it is
+    advice for the next launch and changes nothing."""
+    average, peak = (telemetry or {}).get("avg_cpu_pct"), (telemetry or {}).get("peak_rss_mb")
+    if seconds < 30 or average is None or peak is None:
+        return None
+    cores, declared = average / 100, getattr(args, "cpu", None)
+    need = max(1, math.ceil(cores * 1.25))
+    if (cores <= 1.5 if not declared else 0.75 * cores <= declared < 2 * need):
+        return None
+    ram = max(0.5, math.ceil(peak / 1024 * 1.25 * 2) / 2)
+    return {"average_cores": round(cores, 1), "declared_cpu": declared,
+            "peak_ram_gib": round(peak / 1024, 1),
+            "suggest": f"--cpu {need} --ram-gib {ram:g}"}
+
+
 def _observed_project(cwd: Path, config, device) -> str:  # noqa: ANN001
     """The project directory a local command runs in, for display in ``fleet jobs``.
 
@@ -5293,10 +5339,51 @@ def cmd_observe(args: argparse.Namespace, reporter: Reporter) -> int:
     Other controllers see it through ``fleet jobs`` exactly like a job launched here
     by ``run``. Observation is fail-open: the command runs and its exit status is
     returned whether or not it could be registered.
+
+    A command that declares what it needs first takes this machine's turn from shared
+    admission, exactly as a declared ``run`` does, so local work and work sent here queue
+    together. The grant goes back when the command ends.
     """
     command = normalize_cmd(args.cmd)
     config = load_config()
     device = local_device(config)
+    fields = _declared_admission(args)
+    if fields is None:
+        return _observe(args, reporter, config, device, command)
+    if device is None:
+        raise ValueError("this machine is not a configured remrun device, so there is no "
+                         "admission queue for it; drop the declaration to run anyway")
+    from .admission import AdmissionClient, AdmissionRequest
+
+    client = AdmissionClient.for_config(config)
+    request = AdmissionRequest(
+        request_id=f"observe-{secrets.token_hex(8)}", device=device.name,
+        root_project=_observed_project(Path.cwd(), config, device),
+        label=getattr(args, "label", None) or command_label(command), **fields,
+    )
+    held = threading.Event()
+    try:
+        document = _take_turn(args, client, [request], reporter, config,
+                              on_grant=lambda _request: held.set())
+        if isinstance(document, int):
+            return document
+        reporter.event("admission_granted", request_id=request.request_id, device=device.name)
+        return _observe(args, reporter, config, device, command)
+    finally:
+        if held.is_set():
+            try:
+                client.release(request.request_id)
+            except Exception as exc:  # noqa: BLE001 - never mask the command's own outcome
+                reporter.event("admission_release_failed", request_id=request.request_id,
+                               message=str(exc),
+                               guidance="the next remrun admission call here retries it")
+
+
+def _observe(args: argparse.Namespace, reporter: Reporter, config, device,  # noqa: ANN001
+             command: list[str]) -> int:
+    label = getattr(args, "label", None) or command_label(command)
+    if device is not None:
+        command = _niced(device, command)
     if not job_observation_enabled(device):
         reporter.event(
             "observation_unavailable",
@@ -5314,7 +5401,7 @@ def cmd_observe(args: argparse.Namespace, reporter: Reporter) -> int:
         target=device.name,
         phase="native",
         command=command,
-        declared_label=getattr(args, "label", None),
+        declared_label=label,
         source_controller=device.name,
     )
     root = local_registry_root(config)
@@ -6554,7 +6641,7 @@ def _run_durable_locked(
         target=plan.target.name,
         phase="command",
         command=dispatch_command,
-        declared_label=getattr(args, "label", None),
+        declared_label=getattr(args, "label", None) or command_label(plan.command),
         source_controller=source_controller,
     )
     record: dict[str, object] = {
