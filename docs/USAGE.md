@@ -30,7 +30,7 @@ remrun bench [macbox,winbox] [--no-local] -- <cmd>  # time local vs. remote
 remrun sync <tree>/<sub> macbox [--pull|--push|--both] [--dry-run]
 remrun action macbox <action> --input FILE [--dry-run]
 remrun git-sync macbox [--pull|--push] [--branch NAME] [--status]
-remrun observe [--label TEXT] -- <cmd>  # run here, visible to `fleet jobs`
+remrun observe [--label TEXT] [--cpu N --ram-gib G] -- <cmd>  # run here, visible to `fleet jobs`
 remrun admit acquire|release|status|cancel|withdraw|list ...   # shared admission
 remrun fleet ...                        # see "Fleet commands" below
 ```
@@ -41,7 +41,7 @@ remrun fleet ...                        # see "Fleet commands" below
 
 ### Choosing a target
 
-The target can be a device name, `--auto`, the word `auto`, or nothing (which means auto). Automatic placement uses the project's `[placement]` hints, the scheduler order, learned run times and memory use, and live load; [SCHEDULING_AND_TELEMETRY.md](SCHEDULING_AND_TELEMETRY.md) explains the ranking. If a device is unreachable, or its copy of the project conflicts with yours, `--auto` moves on to the next one. A named target never fails over. `plan --probe` contacts each candidate and reports reachability, load and how much the run would push; `plan --check-git` also compares each candidate's Git checkout with yours.
+The target can be a device name, `--auto`, the word `auto`, or nothing (which means auto). Automatic placement uses the project's `[placement]` hints, the scheduler order, learned run times and memory use, and live load; [SCHEDULING_AND_TELEMETRY.md](SCHEDULING_AND_TELEMETRY.md) explains the ranking. If a device is unreachable, or its copy of the project conflicts with yours, `--auto` moves on to the next one. A named target never fails over. `plan --probe` contacts each candidate and reports reachability, load and how much the run would push; `plan --check-git` also compares each candidate's Git checkout with yours. A run that declares what it needs (`--cpu`, `--ram-gib`) is placed better: it goes to the device expected to finish it soonest among those with room, and waits on all of them when none has any.
 
 ### Run options
 
@@ -220,7 +220,7 @@ On a target with a memory guard, the repository-root check (and `--dry-run`) run
 
 ## Shared admission (`admit`)
 
-`remrun admit` queues requests for CPU cores, RAM or named resources on a device, so heavy work from several callers takes turns there. `remrun run` joins the same queue when you pass `--cpu`, `--ram-gib`, `--key` or another admission option. `admit acquire` exits `0` when granted and `75` while still waiting. See "Shared admission" in [SCHEDULING_AND_TELEMETRY.md](SCHEDULING_AND_TELEMETRY.md).
+`remrun admit` queues requests for CPU cores, RAM or named resources on a device, so heavy work from several callers takes turns there. `remrun run` and `remrun observe` join the same queue when you pass `--cpu`, `--ram-gib`, `--key` or another admission option. `admit acquire` exits `0` when granted and `75` while still waiting. See "Shared admission" in [SCHEDULING_AND_TELEMETRY.md](SCHEDULING_AND_TELEMETRY.md).
 
 ## Fleet commands
 
@@ -251,7 +251,7 @@ Tasks are defined under `[fleet.tasks.<name>]` in `config/devices.toml`; start f
 - `resources`, `jobs`, `mesh` and `presence` only read. Resource probes read operating-system counters and never scan files. RAM, VRAM and disk show as percentages; set `[fleet.resources] usage_display = "amounts"` for used and total. On Windows, `LOAD` is ready threads per core (`q`); on POSIX it is the one-minute run queue per core (`x`), so the two are related but not equal.
 - `fleet jobs` lists runs only from targets that set `observe_jobs = true`. Set it after `native-gates/fleet_jobs_native_gate.py` passes for that target. Jobs from before the target's last boot are counted in `registry.stale_hidden` rather than shown (with a 10-minute margin for clock corrections). On Windows, a shutdown with Fast Startup enabled does not count as a boot.
 - `remrun fleet jobs --retire-ended [--device NAME] [--all-controllers] [--dry-run]` reports each registry row and retires this controller's jobs whose whole ownership boundary has provably ended: no process left in the job's POSIX process group, or an empty Windows Job Object. A root process that exited is not enough, and rows that name no process group or Job Object are never retired automatically. Rows registered by other controllers are reported and kept unless you pass `--all-controllers`. A row whose schema this version does not support is reported with its row ID and kept unchanged. Use `--json` for the per-target report. An unreachable target makes the sweep exit nonzero. For a row marked `cannot prove ended`, verify the job and its descendants have exited, then use the printed `--retire-row ROW_ID --confirmed-ended` command. It removes only that registry generation. A changed row requires a new check, and a row that any recorded process shows alive is never retired, even by hand.
-- `remrun observe [--label TEXT] -- <cmd>` runs a command on this machine and registers it, so it appears in every controller's `fleet jobs` with its project, label, threads and memory. It keeps your terminal (prompts, input and Ctrl-C work normally) and returns the command's exit status. This machine must be a configured device with `observe_jobs = true`; otherwise the command still runs, unregistered, with a warning. When this controller observes jobs, each `git-sync` in progress also shows as one row.
+- `remrun observe [--label TEXT] -- <cmd>` runs a command on this machine and registers it, so it appears in every controller's `fleet jobs` with its project, label, threads and memory. It keeps your terminal (prompts, input and Ctrl-C work normally) and returns the command's exit status. This machine must be a configured device with `observe_jobs = true`; otherwise the command still runs, unregistered, with a warning. With `--cpu`, `--ram-gib` or another admission option, the command first waits for this machine's turn in the same queue `run` uses. When this controller observes jobs, each `git-sync` in progress also shows as one row.
 - A saved plan (`plan --save`) succeeds only when every item is placed exactly once. Submitting the same `PLAN_ID` again returns the original submission instead of queueing twice. `--request-id` tags a submission so `fleet status --request-id` can find it; reusing one for different work is refused. `--priority` given to `plan --save` is stored in the plan. `--preview-route` adds a live placement preview to `submit --json`.
 - `--memory-limit-mib N` on `plan`, `submit`, `run` and `fleet command` sets a hard memory limit for the job; the target must have a memory guard and room for it.
 - A task with no timing history runs on one device and reports `Uncalibrated placement; no duration estimate.`; unknown times are `null`, never zero. `fleet dispatch --drain --json` ends with one summary document, and exits `2` if queued work could not be placed. Work whose result was lost after launch becomes `completion_unknown` and waits for review rather than running again.

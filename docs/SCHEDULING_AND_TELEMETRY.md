@@ -332,9 +332,13 @@ protected, `--device-bound` (the work needs something only this device has), `--
 and everything else. A request passed by a newer one only because of class becomes
 protected, so class can pass it at most once.
 
+A **passing** request (`--passing`) keeps its turn but does not hold up the queue: while it
+does not fit, the requests behind it are still considered. It suits work that is also waiting on
+another device. Repeating the request without the flag makes its place firm.
+
 **Grants.** Promotion grants the head of the queue while it fits and stops at the first
-request that does not. Nothing behind a blocked head is granted, however small. A request
-fits when all of these hold:
+request that does not. Nothing behind a blocked head is granted, however small, unless that
+head is passing. A request fits when all of these hold:
 
 - the device's grants plus this request stay within its budget, for CPU and RAM separately.
   The budget is what the device's `resource_policy` offers at zero load: the same reserve
@@ -348,19 +352,21 @@ is older than it, the probe is trusted, even if that grant's command has not sta
 reached its full load. Only the budget check counts every grant for its whole life.
 
 A resource the request does not ask for never blocks it. A device with no
-`resource_policy`, or whose probe fails or lacks a CPU or RAM value, grants nothing. A
+`resource_policy`, or whose probe fails or lacks a CPU or RAM value, grants nothing. Neither
+does one whose [`start_gate`](CONFIGURATION.md) is shut or cannot be read. A
 request larger than the device's whole budget is cancelled (`exceeds_device_budget`).
 
 **Lifetimes.** A waiting request stays queued only while it is renewed: repeat the same
 `acquire`, or let `--wait` do it. A request not renewed within `[admission]
-wait_ttl_seconds` is cancelled (`heartbeat_expired`). A grant never expires; only `release`
-ends it.
+wait_ttl_seconds` is cancelled (`heartbeat_expired`). A grant stands until it is released.
+The ledger itself ends one (`holder_lost`) only at four times `[logging]
+abandon_unresolved_after_days`, when no run can still own it.
 
 `acquire` exits 0 when granted, 75 while still waiting, and 1 on an error or when its id
 has already ended. JSON output gives the state, `position`, and the ids `ahead` in the
 queue. After `acquire` it also gives the facts the decision used and why the head of the
-queue is blocked: `facts_unknown`, `key_held`, `ledger_cpu`, `ledger_ram`, `live_cpu`, or
-`live_ram`. Interrupting `acquire --wait` withdraws its request. Releasing a grant does
+queue is blocked: `facts_unknown`, `start_gate`, `key_held`, `ledger_cpu`, `ledger_ram`,
+`live_cpu`, or `live_ram`. Interrupting `acquire --wait` withdraws its request. Releasing a grant does
 not probe the device; the next waiter's poll (at most every 10 seconds) promotes the queue.
 
 ### Declared runs
@@ -368,6 +374,7 @@ not probe the device; the next waiter's poll (at most every 10 seconds) promotes
 ```bash
 remrun run macbox --cpu 8 --ram-gib 16 -- python do/fit.py
 remrun run --auto --cpu 2 --key pool/gpu --device-bound --admission-wait 900 -- python train.py
+remrun observe --cpu 4 --ram-gib 8 -- python -m pytest -n 4     # work on this machine
 ```
 
 A run that declares any of `--cpu N`, `--ram-gib G`, `--key K` (repeatable),
@@ -379,14 +386,24 @@ controller and process), and `--logical-thread` names the work stream when it di
 `--thread`, `--logical-thread` and `--admission-wait` without a declaration are refused.
 
 - **Explicit target**: the run queues on that device.
-- **`--auto`**: in the usual candidate order, the run takes the first device that grants at
-  once and cancels the requests it made on the others. If none grants, it waits on the
-  first candidate whose capacity it could measure (else the first candidate) and cancels the
-  rest. Once granted, the run is bound to that device and does not fail over.
+- **`--auto`**: the candidates are the reachable devices automatic placement may use,
+  including those set to `automatic_placement = "declared"`. They are ordered by how long the
+  job should take on each: this command's measured round trip there, or an estimate from how the
+  devices compared on the project's other commands. Devices with nothing measured follow in the
+  configured order. A `placement` event shows the order and the estimates. The run takes the
+  first device that grants at once. If none does, it waits on all of them, firmly on the first
+  whose capacity it could measure and passing on the rest, takes whichever has room first, and
+  cancels its other requests. Once granted, the run is bound to that device and does not fail
+  over. A device in an [owner presence](#owner-presence) window is a candidate only when no
+  other is reachable. A `--transfer commit` run, which works in a private tree, may also run on
+  this controller, always as the last choice.
+- **`remrun observe`**: the command takes this machine's own turn, then runs here. Local work
+  and work sent here are counted together. An `observe` that gets no turn exits like a run and
+  starts nothing.
 
 While it waits the run renews its request and prints one `admission_waiting` event each
-time its place changes, with its `position`, the ids `ahead` of it, and why the head is
-blocked. After `--admission-wait` seconds (default `[admission] run_wait_seconds`) without
+time its place changes, with its `position`, the ids `ahead` of it, why the head is
+blocked, and the other devices it is waiting on (`also_on`). After `--admission-wait` seconds (default `[admission] run_wait_seconds`) without
 a grant it cancels its request, emits `admission_timeout`, and exits 75 without having
 started anything. An unreachable coordinator exits 4 (`admission_unavailable`).
 
@@ -424,11 +441,21 @@ command completed or never started. When a live waiter owns finalization, it rel
 the grant after the handoff.
 An unreadable run record or a run still in preflight keeps its grant.
 
-Apart from that abandonment, which applies the age rule in
-[USAGE.md](USAGE.md#when-completion-is-unknown) and checks the ledger first, nothing
-releases a grant on a timer. If a release itself fails, the run reports
+A process that is killed releases nothing. Each declared run and `observe` therefore records
+itself as the holder of its requests, and before this controller next talks to admission
+it ends those of holders that have exited: at once when nothing was launched, otherwise once
+the target's job registry, read in full, shows the job is not running. A job that is running, a
+registry that cannot be read, a job launched in the last two minutes, and a run on a target that
+does not observe its jobs all keep the grant. Only the grant is ended. The run's fence, which
+protects its files, follows the slower rule in
+[USAGE.md](USAGE.md#when-completion-is-unknown). If a release itself fails, the run reports
 `admission_release_failed`; release the grant with `remrun admit release ID` once the run
 is known to have ended.
+
+When a run of at least 30 seconds averaged far from what it declared, or an undeclared one
+averaged more than one and a half cores, it ends with a `resource_use` event giving the average,
+the memory peak, and the flags to use next time. An average hides short peaks, so treat it as a
+starting point.
 
 ## Benchmark mode
 

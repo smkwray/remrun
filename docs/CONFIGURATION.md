@@ -60,8 +60,29 @@ closed boolean and defaults to `false`.
 
 `automatic_placement = false` keeps an enabled device out of automatic fleet placement and
 auto-route candidacy while still allowing an explicitly forced fleet task that names that exact
-device. It is a closed boolean and defaults to `true`. Unforced reclaim and auto placement must
+device. It defaults to `true`. Unforced reclaim and auto placement must
 not treat such a device as an ordinary candidate.
+
+`automatic_placement = "declared"` offers the device to `--auto` only for runs that declare what
+they need (`--cpu`, `--ram-gib`, ...). Those wait until the device's `resource_policy` leaves room
+for them; an undeclared run, and every automatic fleet task, treats the device as `false`. Use it
+for a machine that must not be handed work of unknown size, such as one whose GPU shares its RAM.
+
+`start_gate` keeps new declared work off a device whose own reading says no, such as a
+temperature. The command runs on the device each time admission looks at it, and nothing is
+granted there unless it exits 0 and prints a number below `max`:
+
+```toml
+[devices.winbox.start_gate]
+command = ["pwsh", "-NoProfile", "-File", "C:\\tools\\temperature.ps1"]
+pattern = "cpu_c\\s*:\\s*([0-9.]+)"   # a regular expression with one group, the number
+max = 85
+```
+
+`nice` (0-19, POSIX devices) runs the commands remrun starts there at that scheduling
+niceness, whether they come from `run` or `observe`, so the person using the machine keeps
+priority. A missing program then ends as `nice`'s exit 127 instead of a refused launch.
+
 Agents may later add:
 
 ```toml
@@ -85,8 +106,10 @@ address_candidates = ["100.x.y.z", "macbox.local"]
 | `path`, `[devices.<name>.env]` | | Folders prepended to `PATH`, and environment variables, for every command; useful on Windows, which has no login shell |
 | `venv_root` | | Base folder for external per-project virtual environments; required by `[run.bootstrap]` |
 | `enabled`, `allow_explicit_run`, `automatic_placement` | `true`, `false`, `true` | Placement switches; see above |
+| `start_gate` | | A check that must pass before admission grants anything on the device; see above |
+| `nice` | `0` | Niceness of the commands remrun runs on a POSIX device; see above |
 | `observe_jobs` | `false` | Register runs so `fleet jobs` can see them |
-| `max_jobs` | `1` | Most jobs the device takes at once in fleet placement, and the cap on memory-guard leases |
+| `max_jobs` | `1` | Most jobs the device takes at once in fleet placement, and the cap on memory-guard leases held without an admission grant |
 | `perf_cores`, `eff_cores`, `ram_gb`, `vram_gb`, `tags` | | Hardware hints for placement and display |
 
 A `local-sim` device needs absolute `project_root` and `state_root` paths; it runs the
@@ -120,7 +143,9 @@ schemas are rejected rather than silently reinterpreted. Windows targets are
 explicitly rejected while the same schema-3 semantics are
 unproved there. Physical RAM is sampled on the target under the
 admission-ledger lock. The per-command ceiling is rounded downward to MiB.
-`max_jobs` independently caps guarded leases. Policy maxima do not reserve
+`max_jobs` independently caps guarded leases. A run holding an admission grant takes no
+slot, because the ledger already bounds what the device's grants use together, and neither do
+remrun's own hard-limited git steps. Policy maxima do not reserve
 capacity for jobs that did not ask for it. Existing learned and unprofiled
 allowances also do not reserve future growth or veto another inferred command.
 Each new inferred candidate is sized against measured host availability, the

@@ -66,6 +66,10 @@ enabled = false
 # allow_explicit_run = true
 # Register runs here for `fleet jobs` once native-gates/fleet_jobs_native_gate.py passes.
 # observe_jobs = true
+# Offer this device to `run --auto` only for runs that declare --cpu/--ram-gib.
+# automatic_placement = "declared"
+# Run remrun's commands here below whoever is using the machine (POSIX only).
+# nice = 10
 kind = "ssh-posix"
 os = "macos"
 address_candidates = ["macbox.local"]
@@ -80,7 +84,8 @@ vram_gb = 0
 
 # Optional POSIX hard execution boundary. Fractions are applied to physical RAM
 # measured on the target; ram_gb remains scheduler/display metadata only.
-# max_jobs also caps concurrent guarded leases. The guard remains active for
+# max_jobs also caps concurrent guarded leases of runs without an admission grant. The guard
+# remains active for
 # ordinary runs, workload runs, and --no-telemetry.
 [devices.macbox.memory_guard]
 schema = 3
