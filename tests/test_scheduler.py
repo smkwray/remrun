@@ -269,10 +269,12 @@ def test_this_controller_is_only_ever_the_last_resort_for_a_private_tree(monkeyp
         "WINBOX", "MACBOX"]
 
 
-def test_measured_devices_rank_by_time_and_unmeasured_keep_their_order_after_them():
+def test_measured_devices_rank_by_time_and_unmeasured_ones_keep_their_place():
+    # One run on one device must not put it ahead of a preferred device never tried yet:
+    # that one would then only ever run when the first is full, and never be measured.
     devices = [_dev(name) for name in ("NEW-A", "SLOW", "NEW-B", "FAST")]
     assert _named(rank_by_speed(devices, {"SLOW": 900.0, "FAST": 300.0})) == [
-        "FAST", "SLOW", "NEW-A", "NEW-B"]
+        "NEW-A", "FAST", "NEW-B", "SLOW"]
     assert _named(rank_by_speed(devices, {})) == ["NEW-A", "SLOW", "NEW-B", "FAST"]
 
 

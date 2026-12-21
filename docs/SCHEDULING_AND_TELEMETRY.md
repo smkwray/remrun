@@ -389,8 +389,8 @@ controller and process), and `--logical-thread` names the work stream when it di
 - **`--auto`**: the candidates are the reachable devices automatic placement may use,
   including those set to `automatic_placement = "declared"`. They are ordered by how long the
   job should take on each: this command's measured round trip there, or an estimate from how the
-  devices compared on the project's other commands. Devices with nothing measured follow in the
-  configured order. A `placement` event shows the order and the estimates. The run takes the
+  devices compared on the project's other commands. A device with nothing measured keeps its
+  place in the configured order, so each gets tried. A `placement` event shows the order and the estimates. The run takes the
   first device that grants at once. If none does, it waits on all of them, firmly on the first
   whose capacity it could measure and passing on the rest, takes whichever has room first, and
   cancels its other requests. Once granted, the run is bound to that device and does not fail

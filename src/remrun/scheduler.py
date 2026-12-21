@@ -164,13 +164,17 @@ def order_devices(
 
 
 def rank_by_speed(devices: list[Device], estimates: dict[str, float]) -> list[Device]:
-    """``devices`` with an estimated round trip first, fastest first; the rest keep their
-    order after them. This controller, wherever it is listed, stays last."""
-    def rank(item: tuple[int, Device]) -> tuple[bool, float, int]:
-        index, device = item
-        return is_self(device), estimates.get(device.name, float("inf")), index
+    """``devices`` with the estimated ones sorted fastest first among the places they hold.
 
-    return [device for _, device in sorted(enumerate(devices), key=rank)]
+    A device with no estimate keeps its own place, so the configured order decides when it
+    is first tried and one measured device never hides the rest. This controller, wherever
+    it is listed, stays last.
+    """
+    others = [device for device in devices if not is_self(device)]
+    fastest = iter(sorted((device for device in others if device.name in estimates),
+                          key=lambda device: estimates[device.name]))
+    ranked = [next(fastest) if device.name in estimates else device for device in others]
+    return ranked + [device for device in devices if is_self(device)]
 
 
 def choose_device(
