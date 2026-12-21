@@ -3542,3 +3542,40 @@ def test_bootstrap_memory_refusal_clears_fence_and_tree(commit_env, monkeypatch,
     assert "insufficient memory" in summary["error"]
     assert not _lease_fences(commit_env) and not _work_dirs(commit_env)
     assert not log.exists() and not (commit_env["project"] / "out/x.txt").exists()
+
+
+def test_runs_launched_together_all_create_a_new_projects_cache(tmp_path):
+    """The first runs of a project on a target used to fail unless a caller staggered them:
+    each creates the shared git cache, and git fails whichever loses a race for a file."""
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from remrun import isolated
+
+    class Target:
+        def exec(self, command, cwd, env=None):  # noqa: ANN001, ANN202
+            done = subprocess.run(command, cwd=cwd, capture_output=True, text=True)
+            return ExecResult(done.returncode, done.stdout, done.stderr)
+
+    for index in range(3):
+        cache = tmp_path / f"cache-{index}.git"
+        work = SimpleNamespace(path=str(tmp_path), cache=str(cache))
+        with ThreadPoolExecutor(8) as pool:
+            for made in [pool.submit(isolated._init_cache, Target(), work) for _ in range(8)]:
+                made.result()
+        assert _git(cache, "rev-parse", "--is-bare-repository") == "true"
+
+
+def test_a_half_made_cache_is_finished_rather_than_fatal(commit_env):
+    """Another run may be part-way through creating the cache: the folder is there, but it
+    is no repository yet."""
+    state = commit_env["state"]
+    code, run_id = _launch(state, ["run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+                                   *_py(_write("out/a.txt", "one"))])
+    assert code == 0
+    (cache,) = (commit_env["target_state"] / "work" / "git").glob("*.git")
+    (cache / "HEAD").unlink()
+    code, run_id = _launch(state, ["run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+                                   *_py(_write("out/a.txt", "two"))])
+    assert code == 0, _summary(state, run_id)
+    assert (commit_env["project"] / "out" / "a.txt").read_text() == "two"

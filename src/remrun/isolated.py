@@ -17,6 +17,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -28,6 +29,7 @@ from .config import RemrunConfig, work_min_free_fraction
 from .gitsync import (
     GitSyncError,
     _bounded_metadata_transport,
+    _remote_git,
     _remote_git_ok,
     _remote_memory_limit_mib,
     _repository_scaled_transport,
@@ -982,12 +984,14 @@ def seed_commit_tree(
             "--transfer commit seeds its tree with git"
         )
     bases: list[str] = []
-    if probe["exists"]:  # the cache exists; its refs are the incremental bases
-        listing = _remote_git_ok(meta, work.cache, [
-            "for-each-ref", "--sort=-committerdate", "--format=%(objectname) %(refname)",
-            _CACHE_REFS,
-        ]).stdout.split("\n")
-        refs = [line.split() for line in listing if len(line.split()) == 2]
+    # A cache another run is creating right now exists but is no repository yet; it is
+    # then set up below like a missing one.
+    listed = _remote_git(meta, work.cache, [
+        "for-each-ref", "--sort=-committerdate", "--format=%(objectname) %(refname)",
+        _CACHE_REFS,
+    ]) if probe["exists"] else None
+    if listed is not None and listed.exit_code == 0:  # its refs are the incremental bases
+        refs = [line.split() for line in listed.stdout.split("\n") if len(line.split()) == 2]
         bases = list(dict.fromkeys(sha for sha, _ref in refs))
         work.extra["stale_refs"] = [ref for _sha, ref in refs[_CACHE_REFS_KEPT:]]
     local_root = plan.project.local_project_root
@@ -1022,8 +1026,8 @@ def seed_commit_tree(
             why = marked.get("reason", marked["status"])
             raise TransportError(f"cannot create the run's tree {work.path}: {why}")
         work.seeded = True
-        if not probe["exists"]:
-            _remote_git_ok(git, work.path, ["init", "--bare", "-q", work.cache])
+        if listed is None or listed.exit_code != 0:
+            _init_cache(git, work)
         if has_bundle:
             remote_bundle = transport.native_join(work.path, "seed.bundle")
             transport.push_file(bundle, remote_bundle)
@@ -1067,6 +1071,20 @@ def seed_commit_tree(
         local_root, plan.tree_excludes, hash_below_bytes=plan.hash_below_bytes or None,
         include_paths=outputs, within=outputs,
     ))
+
+
+def _init_cache(git: BaseTransport, work: CommitWork) -> None:
+    """Create the target's git cache for this project, or finish creating it.
+
+    Runs launched together for a project new to a target all create it at once, and git
+    fails whichever loses a race for one of its files. Running it again over a repository
+    is harmless, so the losers do that once the winner is through.
+    """
+    for pause in (0.5, 1.0, 2.0, 4.0):
+        if _remote_git(git, work.path, ["init", "--bare", "-q", work.cache]).exit_code == 0:
+            return
+        time.sleep(pause)
+    _remote_git_ok(git, work.path, ["init", "--bare", "-q", work.cache])
 
 
 def _floor_again(
