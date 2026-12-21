@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 import uuid
@@ -1197,3 +1198,109 @@ def test_local_transport_guarded_exit_uses_reserved_lease_end_to_end(tmp_path: P
     assert result.memory_guard["command_limit_enforced"] is False
     assert result.memory_guard["enforced_command_limit_bytes"] is None
     assert _ledger_leases(tmp_path / "state") == []
+
+
+def _claimed_lease(state_root: Path, **process: object) -> dict[str, object]:
+    """Turn the one reserved lease into a running one held by the given processes."""
+    ledger_path = state_root / "memory-guard" / "v2" / "ledger.json"
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    (lease,) = ledger["leases"]
+    lease.update(state="running", **process)
+    ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+    return lease
+
+
+def test_a_finished_command_awaiting_its_helper_never_refuses_the_next_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A guard helper finalizes its lease under the ledger lock, so while another job is
+    being admitted the lease of a command that just ended is still listed, its helper
+    alive and nothing left to sample. That ordinary moment used to refuse the new job."""
+    monkeypatch.setattr(telemetry, "_host_memory", lambda: (TOTAL, AVAILABLE_SAFE))
+    monkeypatch.setattr(telemetry, "_control_overhead_budget_bytes", lambda: CONTROL)
+    state_root = tmp_path / "state"
+    assert telemetry._handle_admission_request(_request(state_root))["status"] == "admitted"
+    ended = _ended_process()
+    _claimed_lease(
+        state_root,
+        helper_pid=os.getpid(), helper_identity=telemetry._identity_for_pid(os.getpid()),
+        root_pid=ended, root_identity=f"{ended}:gone", pgid=ended,
+    )
+
+    result = telemetry._handle_admission_request(_request(state_root))
+
+    assert result["status"] == "admitted"
+
+
+def test_a_live_tree_the_sampler_cannot_see_still_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The other half: a command that is alive but missing from the sample is unmeasured
+    memory, so admission must keep failing closed."""
+    monkeypatch.setattr(telemetry, "_host_memory", lambda: (TOTAL, AVAILABLE_SAFE))
+    monkeypatch.setattr(telemetry, "_control_overhead_budget_bytes", lambda: CONTROL)
+    state_root = tmp_path / "state"
+    assert telemetry._handle_admission_request(_request(state_root))["status"] == "admitted"
+    me = os.getpid()
+    identity = telemetry._identity_for_pid(me)
+    _claimed_lease(state_root, helper_pid=me, helper_identity=identity,
+                   root_pid=me, root_identity=identity, pgid=os.getpgrp())
+    monkeypatch.setattr(telemetry, "_processes", dict)
+
+    with pytest.raises(RuntimeError, match="cannot sample a live guarded process group"):
+        telemetry._handle_admission_request(_request(state_root))
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="zombies keep an identity on Linux")
+def test_an_unreaped_command_never_refuses_the_next_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(telemetry, "_host_memory", lambda: (TOTAL, AVAILABLE_SAFE))
+    monkeypatch.setattr(telemetry, "_control_overhead_budget_bytes", lambda: CONTROL)
+    state_root = tmp_path / "state"
+    assert telemetry._handle_admission_request(_request(state_root))["status"] == "admitted"
+    child = subprocess.Popen(["true"], process_group=0)
+    try:
+        while not telemetry._exited_unreaped(child.pid):
+            time.sleep(0.01)
+        _claimed_lease(
+            state_root,
+            helper_pid=os.getpid(), helper_identity=telemetry._identity_for_pid(os.getpid()),
+            root_pid=child.pid, root_identity=telemetry._identity_for_pid(child.pid),
+            pgid=child.pid,
+        )
+        assert telemetry._handle_admission_request(_request(state_root))["status"] == "admitted"
+    finally:
+        child.wait()
+
+
+def _ended_process() -> int:
+    child = subprocess.Popen(["true"], process_group=0)
+    child.wait()
+    return child.pid
+
+
+def test_a_reservation_without_a_job_slot_ignores_the_job_limit_but_not_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Work something else already bounds (a run holding an admission grant, remrun's own
+    git steps) was refused by ``max_jobs`` after being told to start. It must neither be
+    refused by the count nor use it up, and must still face every memory check."""
+    available = AVAILABLE_SAFE
+    monkeypatch.setattr(telemetry, "_host_memory", lambda: (TOTAL, available))
+    monkeypatch.setattr(telemetry, "_control_overhead_budget_bytes", lambda: CONTROL)
+    state_root = tmp_path / "state"
+
+    def reserve(**fields: object) -> dict[str, object]:
+        return telemetry._handle_admission_request({**_request(state_root, max_jobs=1), **fields})
+
+    unslotted = [reserve(job_slot=False), reserve(job_slot=False)]
+    assert [item["status"] for item in unslotted] == ["admitted", "admitted"]
+    assert reserve()["status"] == "admitted", "unslotted leases must not use up max_jobs"
+    assert reserve()["reason"] == "guarded_job_limit"
+    assert reserve(job_slot=False)["status"] == "admitted"
+
+    available = 1 * GIB
+    assert reserve(job_slot=False)["reason"] == "insufficient_live_memory"
+    with pytest.raises(ValueError, match="job_slot must be a boolean"):
+        reserve(job_slot="no")

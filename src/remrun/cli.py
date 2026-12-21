@@ -3409,13 +3409,11 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
             )
         elif getattr(transport, "memory_guard", None) is not None:
             if memory_limit_mib is not None:
-                admission = transport.reserve_memory_guard(
-                    explicit_limit_mib=memory_limit_mib
-                )
+                admission = _reserve_command(
+                    transport, plan, explicit_limit_mib=memory_limit_mib)
             else:
-                admission = transport.reserve_memory_guard(
-                    predicted_rss_mb=predicted_rss_mb
-                )
+                admission = _reserve_command(
+                    transport, plan, predicted_rss_mb=predicted_rss_mb)
         if admission is not None:
             reporter.event(
                 "memory_admission",
@@ -3606,6 +3604,15 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
                 pass
 
     return last_conflict_exit
+
+
+def _reserve_command(transport, plan: RunPlan, **allowance: object) -> MemoryAdmissionResult:  # noqa: ANN001
+    """Reserve the run's memory on a guarded target. A run holding an admission grant
+    takes no ``max_jobs`` slot: the ledger already bounds what its device's grants may
+    use together, and a second count would refuse a run the first one just let start."""
+    if plan.admission is not None:
+        allowance["job_slot"] = False
+    return transport.reserve_memory_guard(**allowance)
 
 
 def _run_locked(
@@ -3910,9 +3917,11 @@ def _run_locked(
                     )
         if reseat:
             if memory_limit_mib is not None:
-                admission = transport.reserve_memory_guard(explicit_limit_mib=memory_limit_mib)
+                admission = _reserve_command(
+                    transport, plan, explicit_limit_mib=memory_limit_mib)
             else:
-                admission = transport.reserve_memory_guard(predicted_rss_mb=predicted_rss_mb)
+                admission = _reserve_command(
+                    transport, plan, predicted_rss_mb=predicted_rss_mb)
             if not admission.admitted:
                 # The seeded tree is removed by the caller: the command never started.
                 detail = "target capacity was unavailable after seeding: " + admission.detail
@@ -4252,13 +4261,11 @@ def _run_locked(
                 return EXIT_INFRA
             if used_existing_guard and not setup_only:
                 if memory_limit_mib is not None:
-                    admission = transport.reserve_memory_guard(
-                        explicit_limit_mib=memory_limit_mib
-                    )
+                    admission = _reserve_command(
+                        transport, plan, explicit_limit_mib=memory_limit_mib)
                 else:
-                    admission = transport.reserve_memory_guard(
-                        predicted_rss_mb=predicted_rss_mb
-                    )
+                    admission = _reserve_command(
+                        transport, plan, predicted_rss_mb=predicted_rss_mb)
                 if not admission.admitted:
                     detail = "target capacity was unavailable after bootstrap: " + admission.detail
                     reporter.event("memory_admission", target=plan.target.name,

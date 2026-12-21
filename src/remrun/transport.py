@@ -2039,7 +2039,12 @@ class BaseTransport:
         *,
         predicted_rss_mb: object = None,
         explicit_limit_mib: object = None,
+        job_slot: bool = True,
     ) -> MemoryAdmissionResult:
+        """Reserve memory on the target. ``job_slot=False`` leaves the reservation out of
+        ``max_jobs``, for work whose concurrency something else already bounds: a run
+        holding an admission grant, or one of remrun's own hard-limited git steps. The
+        memory checks are the same either way."""
         if self.memory_guard is None:
             return MemoryAdmissionResult.refused(
                 "guard_not_configured", "device has no memory guard"
@@ -2078,6 +2083,7 @@ class BaseTransport:
                 "predicted_rss_bytes": predicted_bytes,
                 "explicit_limit_bytes": explicit_limit_bytes,
                 "max_jobs": self.memory_guard.max_jobs,
+                "job_slot": job_slot,
                 "reservation_ttl_seconds": RESERVATION_TTL_SECONDS,
             }
             if self.memory_guard.command_limit_fraction is not None:
@@ -2264,6 +2270,7 @@ class BaseTransport:
         telemetry: bool = False,
         on_stdout: StreamSink | None = None,
         telemetry_request: TelemetryRequest | None = None,
+        job_slot: bool = True,
     ) -> ExecResult:
         """Run once under an explicit hard process-tree memory limit.
 
@@ -2279,7 +2286,9 @@ class BaseTransport:
             raise TransportError(
                 "explicit memory limit requires a configured target memory guard"
             )
-        admission = self.reserve_memory_guard(explicit_limit_mib=memory_limit_mib)
+        admission = self.reserve_memory_guard(
+            explicit_limit_mib=memory_limit_mib, job_slot=job_slot,
+        )
         if not admission.admitted:
             return _admission_exec_refusal(self.memory_guard, admission)
         reservation = admission.reservation

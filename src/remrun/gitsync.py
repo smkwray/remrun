@@ -97,6 +97,9 @@ class _MemoryLimitedGitTransport:
             command,
             cwd=cwd,
             memory_limit_mib=self._memory_limit_mib,
+            # One of remrun's own short steps, already bounded: a running job must not
+            # keep the next one's tree from being prepared.
+            job_slot=False,
             **kwargs,
         )
 

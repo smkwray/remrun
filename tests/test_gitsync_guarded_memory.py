@@ -81,8 +81,11 @@ class _RecordingGuardedTransport:
         cwd: str,
         *,
         memory_limit_mib: int,
+        job_slot: bool,
         **kwargs,
     ) -> ExecResult:
+        # A job already running on the target must not keep remrun's own git from running.
+        assert job_slot is False
         self.limited_calls.append((list(command), cwd, memory_limit_mib))
         return self._base.exec(command, cwd=cwd, **kwargs)
 

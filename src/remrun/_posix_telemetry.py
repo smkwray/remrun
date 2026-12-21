@@ -933,9 +933,26 @@ def _lease_process_rows(
                 selected[row.pid] = row
     else:
         raise RuntimeError("ledger contains an unknown lease state")
-    if not selected and _lease_owner_alive(lease):
+    if not selected and _lease_owner_alive(lease) and not _lease_tree_ended(lease):
         raise RuntimeError("cannot sample a live guarded process group")
     return selected
+
+
+def _lease_tree_ended(lease: dict[str, object]) -> bool:
+    """Whether a claimed or running lease's command has ended and only its helper is left.
+
+    The helper needs the ledger lock to finalize the lease, so while another admission
+    holds that lock the lease is still listed with nothing left to sample. Its unspent
+    commitment keeps counting; it only earns no credit for resident memory.
+    """
+    if lease.get("state") not in {"claimed", "running"}:
+        return False
+    root_pid = int(lease.get("root_pid") or 0)
+    pgid = int(lease.get("pgid") or 0)
+    root_identity = str(lease.get("root_identity") or "")
+    if root_pid <= 0 or pgid <= 0 or not root_identity:
+        return False
+    return _identity_for_pid(root_pid) != root_identity and not _group_alive(pgid)
 
 
 def _lease_private_snapshot(
@@ -962,8 +979,9 @@ def _lease_private_snapshot(
             if _identity_for_pid(pid) != row.identity:
                 continue
             values[pid] = (row.identity, private_bytes, max(0, row.rss_bytes))
-        if not values and selected and any(
-            _identity_for_pid(pid) == row.identity for pid, row in selected.items()
+        if not values and any(
+            _identity_for_pid(pid) == row.identity and not _exited_unreaped(pid)
+            for pid, row in selected.items()
         ):
             raise RuntimeError("private resident accounting failed for a live guarded tree")
         snapshots[lease_name] = values
@@ -1275,7 +1293,11 @@ def _reserve_memory_lease(request: dict[str, object]) -> dict[str, object]:
                 active_leases=len(leases),
                 stale_reaped=stale_reaped,
             )
-        if len(leases) >= int(policy["safe_concurrency"]):
+        job_slot = request.get("job_slot", True)
+        if not isinstance(job_slot, bool):
+            raise ValueError("job_slot must be a boolean")
+        slots_taken = sum(lease.get("job_slot") is not False for lease in leases)
+        if job_slot and slots_taken >= int(policy["safe_concurrency"]):
             return _admission_result(
                 "refused",
                 "guarded_job_limit",
@@ -1418,6 +1440,7 @@ def _reserve_memory_lease(request: dict[str, object]) -> dict[str, object]:
             "allocation_rule": policy["allocation_rule"],
             "control_overhead_bytes": control_overhead,
             "capacity_bytes": capacity_bytes,
+            "job_slot": job_slot,
             "state": "reserved",
             "created_at": now,
             "expires_at": expires_at,
@@ -3018,6 +3041,19 @@ def _identity_for_pid(pid: int) -> str | None:
         return row.identity if row is not None else None
     except Exception:
         return None
+
+
+def _exited_unreaped(pid: int) -> bool:
+    """Whether a Linux process has exited and only waits to be reaped.
+
+    It keeps its identity and its process group but holds no memory to attribute.
+    macOS already reports no identity for such a process.
+    """
+    try:
+        text = open(f"/proc/{pid}/stat", encoding="ascii").read()
+        return text[text.rfind(")") + 2:].split()[0] in {"Z", "X", "x"}
+    except (OSError, IndexError):
+        return False
 
 
 def _known_alive(known: dict[int, str]) -> list[int]:
