@@ -109,7 +109,7 @@ address_candidates = ["100.x.y.z", "macbox.local"]
 | `start_gate` | | A check that must pass before admission grants anything on the device; see above |
 | `nice` | `0` | Niceness of the commands remrun runs on a POSIX device; see above |
 | `observe_jobs` | `false` | Register runs so `fleet jobs` can see them |
-| `max_jobs` | `1` | Most jobs the device takes at once in fleet placement, and the cap on memory-guard leases held without an admission grant |
+| `max_jobs` | `1` | Most jobs the device takes at once in fleet placement, and the cap on memory-guard leases of runs not granted their RAM by admission |
 | `perf_cores`, `eff_cores`, `ram_gb`, `vram_gb`, `tags` | | Hardware hints for placement and display |
 
 A `local-sim` device needs absolute `project_root` and `state_root` paths; it runs the
@@ -143,9 +143,9 @@ schemas are rejected rather than silently reinterpreted. Windows targets are
 explicitly rejected while the same schema-3 semantics are
 unproved there. Physical RAM is sampled on the target under the
 admission-ledger lock. The per-command ceiling is rounded downward to MiB.
-`max_jobs` independently caps guarded leases. A run holding an admission grant takes no
-slot, because the ledger already bounds what the device's grants use together, and neither do
-remrun's own hard-limited git steps. Policy maxima do not reserve
+`max_jobs` independently caps guarded leases. A run granted the RAM it declared
+(`--ram-gib`) takes no slot, because the ledger already bounds what the device's grants use
+together, and neither do remrun's own hard-limited git steps. Policy maxima do not reserve
 capacity for jobs that did not ask for it. Existing learned and unprofiled
 allowances also do not reserve future growth or veto another inferred command.
 Each new inferred candidate is sized against measured host availability, the

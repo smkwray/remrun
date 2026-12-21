@@ -53,7 +53,7 @@ from .resource_envelope import (
     parse_device_resource_policy,
 )
 from .resource_probe import ResourceSnapshot, probe_target_resources, unavailable_snapshot
-from .state import ProjectLock, default_state_root, read_json, started, write_json
+from .state import ProjectLock, default_state_root, started
 from .transport import BaseTransport, TransportError, _atomic_write_local, make_transport
 
 SCHEMA_VERSION = 1
@@ -770,15 +770,20 @@ class AdmissionClient:
         Not for a grant meant to outlive the process that asked (`remrun admit acquire`).
         """
         pid = os.getpid()
-        write_json(_holder_path(request.request_id), {
-            "coordinator": self.coordinator, "request": _saved(request),
-            "pid": pid, "start": started(pid), "run_id": None,
-        })
+        with _holder_book() as book:
+            book.execute(
+                "INSERT OR REPLACE INTO holders (request_id,coordinator,request_json,pid,start)"
+                " VALUES (?,?,?,?,?)",
+                (request.request_id, self.coordinator, json.dumps(_saved(request)), pid,
+                 started(pid)),
+            )
 
     @staticmethod
     def forget(request_id: str) -> None:
         """Drop this controller's record of holding a request that has been ended."""
-        _holder_path(request_id).unlink(missing_ok=True)
+        if _holder_book_path().exists():
+            with _holder_book() as book:
+                book.execute("DELETE FROM holders WHERE request_id=?", (request_id,))
 
     def save_withdrawal(self, request: AdmissionRequest) -> Path:
         # Bind the original authority and every digest field, including when the
@@ -916,13 +921,32 @@ class Holder:
     request: AdmissionRequest
     coordinator: str | None
     run_id: str | None
-    alive: bool | None  # None when the process's death cannot be proven
-    checked_at: float = 0.0  # when a sweep last found its job may still be running
+    pid: int
+    start: int | None
+    checked_at: float  # when a sweep last found its job may still be running
+    ending: bool  # a sweep has decided to end it, which nothing reverses
+
+    @property
+    def gone(self) -> bool:
+        """Whether the holding process has provably exited."""
+        return ProjectLock.holder_liveness({"pid": self.pid, "start": self.start})[0] is False
 
     @property
     def grant(self) -> dict[str, str | None]:
         """The grant as its run records it under ``plan.admission``."""
         return {"request_id": self.request.request_id, "coordinator": self.coordinator}
+
+
+_HOLDERS = """CREATE TABLE IF NOT EXISTS holders (
+    request_id TEXT PRIMARY KEY,
+    coordinator TEXT,
+    request_json TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    start INTEGER,
+    run_id TEXT,
+    checked_at REAL NOT NULL DEFAULT 0,
+    ending INTEGER NOT NULL DEFAULT 0
+)"""
 
 
 def _saved(request: AdmissionRequest) -> dict[str, Any]:
@@ -933,57 +957,84 @@ def _saved(request: AdmissionRequest) -> dict[str, Any]:
     return fields
 
 
-def _holder_path(request_id: str) -> Path:
-    name = hashlib.sha256(request_id.encode("utf-8")).hexdigest()
-    return default_state_root() / "admission" / "holders" / f"{name}.json"
+def _holder_book_path() -> Path:
+    return default_state_root() / "admission" / "holders.sqlite3"
+
+
+@contextmanager
+def _holder_book() -> Iterator[sqlite3.Connection]:
+    """One serialized transaction on this controller's holder records. A process taking
+    over a grant and a sweep ending it are each one, so exactly one of them wins."""
+    book = _open(_holder_book_path())
+    try:
+        book.execute("BEGIN IMMEDIATE")
+        try:
+            book.execute(_HOLDERS)
+            yield book
+            book.execute("COMMIT")
+        except BaseException:
+            if book.in_transaction:
+                book.execute("ROLLBACK")
+            raise
+    finally:
+        book.close()
 
 
 def bind_holder(request_id: str, run_id: str) -> None:
     """Name the run a held request now belongs to, before that run can launch anything."""
-    path = _holder_path(request_id)
-    record = read_json(path)
-    if isinstance(record, dict):  # absent only when its grant has already been ended
-        write_json(path, {**record, "run_id": run_id})
+    with _holder_book() as book:
+        book.execute("UPDATE holders SET run_id=? WHERE request_id=?", (run_id, request_id))
 
 
 def hand_over(request_id: str, pid: int) -> None:
     """Make process ``pid`` the holder: a command started on this machine outlives a remrun
-    that is killed, and its cores are in use until it ends itself."""
-    path = _holder_path(request_id)
-    record = read_json(path)
-    if isinstance(record, dict):
-        write_json(path, {**record, "pid": pid, "start": started(pid)})
+    that is killed, and its cores are in use until it ends itself. Raises when a sweep has
+    already decided to end the request: someone else may then be given those cores."""
+    with _holder_book() as book:
+        taken = book.execute(
+            "UPDATE holders SET pid=?, start=? WHERE request_id=? AND ending=0",
+            (pid, started(pid), request_id),
+        ).rowcount
+    if not taken:
+        raise AdmissionError(f"admission request {request_id} was ended before its command ran")
+
+
+def begin_ending(holder: Holder) -> bool:
+    """Decide to end the request of a holder found gone, unless another process has taken
+    it over since. The decision stands until the request is ended, whoever finishes it."""
+    with _holder_book() as book:
+        return bool(book.execute(
+            "UPDATE holders SET ending=1 WHERE request_id=? AND pid=? AND start IS ?",
+            (holder.request.request_id, holder.pid, holder.start),
+        ).rowcount)
 
 
 def note_checked(holder: Holder) -> None:
     """Remember that a dead process's job was just looked for, so that every remrun started
     meanwhile need not ask its target again."""
-    path = _holder_path(holder.request.request_id)
-    record = read_json(path)
-    if isinstance(record, dict):
-        write_json(path, {**record, "checked_at": time.time()})
+    with _holder_book() as book:
+        book.execute("UPDATE holders SET checked_at=? WHERE request_id=?",
+                     (time.time(), holder.request.request_id))
 
 
 def holders(report: Callable[..., None]) -> list[Holder]:
-    """Every held request recorded on this controller. An unreadable record is reported
-    and left as it is: its grant then ends with its run, or by the ledger's age limit."""
+    """Every held request recorded on this controller. A malformed record is reported and
+    left as it is."""
+    if not _holder_book_path().exists():
+        return []
+    with _holder_book() as book:
+        rows = book.execute("SELECT * FROM holders ORDER BY request_id").fetchall()
     found = []
-    for path in sorted((default_state_root() / "admission" / "holders").glob("*.json")):
+    for row in rows:
         try:
-            record = read_json(path)
-            if record is None:
-                continue  # ended meanwhile
-            request = AdmissionRequest(**{**record["request"],
-                                          "keys": tuple(record["request"]["keys"])})
-            coordinator, run_id = record["coordinator"], record["run_id"]
-            if not all(value is None or isinstance(value, str) for value in (coordinator, run_id)):
-                raise ValueError("coordinator and run_id must be names or null")
-            alive = ProjectLock.holder_liveness(record)[0]
-            checked_at = float(record.get("checked_at", 0.0))
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            report("admission_unresolved", path=str(path), message=f"unreadable holder: {exc}")
+            fields = json.loads(row["request_json"])
+            request = AdmissionRequest(**{**fields, "keys": tuple(fields["keys"])})
+        except (ValueError, KeyError, TypeError) as exc:
+            report("admission_unresolved", request_ids=[row["request_id"]],
+                   message=f"unreadable holder record: {exc}")
             continue
-        found.append(Holder(request, coordinator, run_id, alive, checked_at))
+        found.append(Holder(request, row["coordinator"], row["run_id"], row["pid"], row["start"],
+                            row["checked_at"], bool(row["ending"])))
     return found
 
 
@@ -1273,7 +1324,8 @@ def _iso(timestamp: float | None) -> str | None:
     return datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _connect(path: Path) -> sqlite3.Connection:
+def _open(path: Path) -> sqlite3.Connection:
+    """A connection to a database that serializes this machine's processes."""
     probe = filesystem_probe(str(path))
     if not probe["local"]:
         raise AdmissionError(
@@ -1288,6 +1340,15 @@ def _connect(path: Path) -> sqlite3.Connection:
             raise AdmissionError("admission ledger requires SQLite rollback journal mode")
         conn.execute("PRAGMA synchronous = EXTRA")
         conn.execute("PRAGMA busy_timeout = 10000")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _connect(path: Path) -> sqlite3.Connection:
+    conn = _open(path)
+    try:
         conn.execute("BEGIN IMMEDIATE")
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if version == 0:

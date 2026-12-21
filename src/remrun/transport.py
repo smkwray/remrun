@@ -4864,6 +4864,13 @@ sys.stdout.write(json.dumps({"path":dest,"sha256":digest,"reused":reused}))
 """
 
 
+def _niceness_step(device: Device) -> list[str]:
+    """The shell step that lowers a command to the device's ``nice``. The shell lowers
+    itself, so the command line keeps its shell syntax and a missing program still ends as
+    it would without it."""
+    return [f"renice -n {device.nice} -p $$ >/dev/null 2>&1"] if device.nice else []
+
+
 class SSHPosixTransport(_SSHCommon):
     """POSIX backend over OpenSSH.
 
@@ -5226,7 +5233,7 @@ class SSHPosixTransport(_SSHCommon):
         start_gate_path = posixpath.join(root, "durable-runs", run_id, "start-gate.json")
         started_path = posixpath.join(root, "durable-runs", run_id, "started.json")
 
-        parts = self._niceness()
+        parts = _niceness_step(self.device)
         for key, value in (env or {}).items():
             parts.append(f"export {key}={shlex.quote(self._expand_remote(str(value)))}")
         if path_prepend:
@@ -5409,13 +5416,6 @@ class SSHPosixTransport(_SSHCommon):
             raise TransportError(f"ssh connection failed (exit 255): {stderr.strip()}")
         return ExecResult(proc.returncode, stdout, stderr)
 
-    def _niceness(self) -> list[str]:
-        """The shell step that lowers a command to the device's ``nice``. The shell lowers
-        itself, so the command line keeps its shell syntax and a missing program still
-        ends as it would without it."""
-        nice = self.device.nice
-        return [f"renice -n {nice} -p $$ >/dev/null 2>&1"] if nice else []
-
     def _exec_posix(
         self, command, cwd, env=None, timeout=None, path_prepend=None,  # noqa: ANN001
         telemetry=False, on_stdout=None,
@@ -5442,7 +5442,7 @@ class SSHPosixTransport(_SSHCommon):
         elif self.memory_guard is None and reservation is not None:
             raise TransportError("memory reservation supplied for an unguarded target")
 
-        parts = self._niceness()
+        parts = _niceness_step(self.device)
         for key, value in (env or {}).items():
             parts.append(f"export {key}={shlex.quote(self._expand_remote(str(value)))}")
         if path_prepend:

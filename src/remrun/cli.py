@@ -3053,7 +3053,8 @@ def _end_orphaned_grants(reporter: Reporter, config) -> None:  # noqa: ANN001
     target's job registry is enough. The fence is not touched.
     """
     from .admission import (
-        AdmissionClient, AdmissionConflict, AdmissionUnavailable, holders, note_checked,
+        AdmissionClient, AdmissionConflict, AdmissionUnavailable, begin_ending, holders,
+        note_checked,
     )
 
     payloads: dict[str, object] = {}
@@ -3063,13 +3064,16 @@ def _end_orphaned_grants(reporter: Reporter, config) -> None:  # noqa: ANN001
         request, run_id = holder.request, holder.run_id
         if holder.coordinator in unreachable:
             continue
-        if holder.alive is not False or (
-                0 <= time.time() - holder.checked_at < _REGISTRY_RECHECK_SECONDS):
+        if not holder.ending and (not holder.gone or (
+                0 <= time.time() - holder.checked_at < _REGISTRY_RECHECK_SECONDS)):
             continue
         try:
-            if run_id is not None and not _held_command_ended(holder, config, payloads):
+            if not holder.ending and run_id is not None and not _held_command_ended(
+                    holder, config, payloads):
                 note_checked(holder)
                 continue
+            if not begin_ending(holder):
+                continue  # its command took it over since the list was read
             client = clients.get(holder.coordinator)
             if client is None:
                 client = clients[holder.coordinator] = AdmissionClient(
@@ -3105,7 +3109,9 @@ def _held_command_ended(holder, config, payloads: dict[str, object]) -> bool:  #
     if fence is None:
         fence = read_unknown_completion_hazard(project_id)
     if fence is None or fence.get("run_id") != run_id:
-        return False
+        # It stood from before the launch until the run was finalized, settled or
+        # confirmed ended; only the release that should have followed is missing.
+        return True
     age = fence_age(fence, datetime.now(timezone.utc))
     durable = _present(_durable_record_path(run_dir(run_id)))
     device = config.devices.get(target)
@@ -3555,10 +3561,10 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
         elif getattr(transport, "memory_guard", None) is not None:
             if memory_limit_mib is not None:
                 admission = _reserve_command(
-                    transport, plan, explicit_limit_mib=memory_limit_mib)
+                    args, transport, plan, explicit_limit_mib=memory_limit_mib)
             else:
                 admission = _reserve_command(
-                    transport, plan, predicted_rss_mb=predicted_rss_mb)
+                    args, transport, plan, predicted_rss_mb=predicted_rss_mb)
         if admission is not None:
             reporter.event(
                 "memory_admission",
@@ -3751,11 +3757,14 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
     return last_conflict_exit
 
 
-def _reserve_command(transport, plan: RunPlan, **allowance: object) -> MemoryAdmissionResult:  # noqa: ANN001
-    """Reserve the run's memory on a guarded target. A run holding an admission grant
+def _reserve_command(
+    args: argparse.Namespace, transport, plan: RunPlan, **allowance: object,  # noqa: ANN001
+) -> MemoryAdmissionResult:
+    """Reserve the run's memory on a guarded target. A run granted the RAM it declared
     takes no ``max_jobs`` slot: the ledger already bounds what its device's grants may
-    use together, and a second count would refuse a run the first one just let start."""
-    if plan.admission is not None:
+    use together, and a second count would refuse a run the first one just let start.
+    One that declared no RAM is bounded by nothing but that count, so it keeps its slot."""
+    if plan.admission is not None and getattr(args, "ram_mib", None):
         allowance["job_slot"] = False
     return transport.reserve_memory_guard(**allowance)
 
@@ -4063,10 +4072,10 @@ def _run_locked(
         if reseat:
             if memory_limit_mib is not None:
                 admission = _reserve_command(
-                    transport, plan, explicit_limit_mib=memory_limit_mib)
+                    args, transport, plan, explicit_limit_mib=memory_limit_mib)
             else:
                 admission = _reserve_command(
-                    transport, plan, predicted_rss_mb=predicted_rss_mb)
+                    args, transport, plan, predicted_rss_mb=predicted_rss_mb)
             if not admission.admitted:
                 # The seeded tree is removed by the caller: the command never started.
                 detail = "target capacity was unavailable after seeding: " + admission.detail
@@ -4407,10 +4416,10 @@ def _run_locked(
             if used_existing_guard and not setup_only:
                 if memory_limit_mib is not None:
                     admission = _reserve_command(
-                        transport, plan, explicit_limit_mib=memory_limit_mib)
+                        args, transport, plan, explicit_limit_mib=memory_limit_mib)
                 else:
                     admission = _reserve_command(
-                        transport, plan, predicted_rss_mb=predicted_rss_mb)
+                        args, transport, plan, predicted_rss_mb=predicted_rss_mb)
                 if not admission.admitted:
                     detail = "target capacity was unavailable after bootstrap: " + admission.detail
                     reporter.event("memory_admission", target=plan.target.name,
@@ -5240,8 +5249,37 @@ def _set_foreground(fd: int, pgid: int) -> None:
         signal.signal(signal.SIGTTOU, previous)
 
 
+def _popen_owned(command: list[str], own: Callable[[int], None] | None,
+                 **options: Any) -> subprocess.Popen:
+    """Start ``command``, calling ``own`` with its process id first.
+
+    There is no moment at which the command runs and nobody is recorded as holding its
+    grant, and if ``own`` raises, it never runs. On POSIX the new process calls ``own``
+    itself before it becomes the command; on Windows it stays suspended until this one has.
+    """
+    env = local_command_env()
+    if own is None:
+        return subprocess.Popen(command, env=env, **options)
+    if os.name == "posix":
+        return subprocess.Popen(
+            command, env=env, preexec_fn=lambda: own(os.getpid()), **options)
+    import ctypes
+
+    create_suspended = 0x4
+    proc = subprocess.Popen(command, env=env, creationflags=create_suspended, **options)
+    try:
+        own(proc.pid)
+        status = ctypes.WinDLL("ntdll").NtResumeProcess(ctypes.c_void_p(int(proc._handle)))
+        if status != 0:
+            raise OSError(f"could not resume the command (NTSTATUS {status & 0xFFFFFFFF:#x})")
+    except BaseException:
+        proc.kill()
+        raise
+    return proc
+
+
 def _observe_posix(command: list[str], root: Path, observation: JobObservation,
-                   on_start: Callable[[int], None]) -> int:
+                   own: Callable[[int], None] | None = None) -> int:
     """Run ``command`` as its own process group, registered as that group.
 
     The group is what ``fleet jobs`` measures, and it is the foreground job when a
@@ -5276,9 +5314,8 @@ def _observe_posix(command: list[str], root: Path, observation: JobObservation,
     terminal = None
     try:
         terminal = _claim_terminal()
-        proc = subprocess.Popen(command, process_group=0, env=local_command_env())
+        proc = _popen_owned(command, own, process_group=0)
         started.append(proc)
-        on_start(proc.pid)
         if terminal is not None:
             try:
                 _set_foreground(terminal[0], proc.pid)
@@ -5339,15 +5376,14 @@ def _observe_posix(command: list[str], root: Path, observation: JobObservation,
 
 
 def _observe_windows(command: list[str], root: Path, observation: JobObservation,
-                     on_start: Callable[[int], None]) -> int:
+                     own: Callable[[int], None] | None = None) -> int:
     """Run ``command`` under the job-object observer; the console delivers Ctrl-C to it."""
     from . import _job_observer
 
-    proc = subprocess.Popen([
+    proc = _popen_owned([
         sys.executable, "-S", str(Path(_job_observer.__file__)), "run",
         "--state-root", str(root), "--metadata-b64", observation.encoded(), "--", *command,
-    ], env=local_command_env())
-    on_start(proc.pid)
+    ], own)
     while True:
         try:
             return _exit_status(proc.wait())
@@ -5391,7 +5427,7 @@ def cmd_observe(args: argparse.Namespace, reporter: Reporter) -> int:
             return document
         reporter.event("admission_granted", request_id=request.request_id, device=device.name)
         return _observe(args, reporter, config, device, command,
-                        on_start=partial(hand_over, request.request_id))
+                        own=partial(hand_over, request.request_id))
     finally:
         if held.is_set():
             try:
@@ -5403,8 +5439,9 @@ def cmd_observe(args: argparse.Namespace, reporter: Reporter) -> int:
 
 
 def _observe(args: argparse.Namespace, reporter: Reporter, config, device,  # noqa: ANN001
-             command: list[str], *, on_start: Callable[[int], None] = lambda _pid: None) -> int:
-    """Run ``command`` here; ``on_start`` is given its process id once it has started."""
+             command: list[str], *, own: Callable[[int], None] | None = None) -> int:
+    """Run ``command`` here. ``own`` is called with its process id before it executes
+    (``_popen_owned``)."""
     if device is not None and device.nice:
         os.nice(device.nice)  # inherited by the command; this process only waits for it
     if not job_observation_enabled(device):
@@ -5416,9 +5453,8 @@ def _observe(args: argparse.Namespace, reporter: Reporter, config, device,  # no
             ),
             detail="command runs unobserved",
         )
-        with subprocess.Popen(command, env=local_command_env()) as proc:
+        with _popen_owned(command, own) as proc:
             try:
-                on_start(proc.pid)
                 return _exit_status(proc.wait())
             except BaseException:
                 proc.kill()
@@ -5435,8 +5471,8 @@ def _observe(args: argparse.Namespace, reporter: Reporter, config, device,  # no
     )
     root = local_registry_root(config)
     if os.name == "posix":
-        return _observe_posix(command, root, observation, on_start)
-    return _observe_windows(command, root, observation, on_start)
+        return _observe_posix(command, root, observation, own)
+    return _observe_windows(command, root, observation, own)
 
 
 def cmd_bench(args: argparse.Namespace, reporter: Reporter) -> int:

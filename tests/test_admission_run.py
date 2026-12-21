@@ -5,10 +5,11 @@ import io
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import asdict
 from pathlib import Path
 
@@ -357,7 +358,9 @@ class _Guarded(_FakeDurableTransport):
 
 
 @pytest.mark.parametrize(("declaration", "takes_a_slot"), [
-    (["--cpu", "4"], False), ([], True)])
+    (["--cpu", "4", "--ram-gib", "1"], False),
+    # Nothing else bounds how many jobs of unknown size share the target's memory.
+    (["--cpu", "4"], True), ([], True)])
 def test_a_run_with_a_grant_never_competes_for_the_guards_job_slots(
     admitted, monkeypatch, declaration, takes_a_slot,
 ):
@@ -542,7 +545,8 @@ def test_an_unreachable_coordinator_is_tried_once_for_all_dead_holders(
     monkeypatch.setattr(receiver, "probe", lambda: probes.append(1) or probe())
     cli._end_orphaned_grants(cli.Reporter(), load_config())
     assert len(probes) == 1
-    assert len(list((admitted["state"] / "admission" / "holders").glob("*.json"))) == 5
+    # The decision stands, so whichever call next reaches the coordinator finishes it.
+    assert [row["ending"] for row in _held(admitted["state"])] == [1] + [0] * 4
 
 
 def test_a_withdrawal_saved_before_requests_could_be_passing_is_still_retried(
@@ -1257,13 +1261,30 @@ def test_resumed_older_checkpoint_keeps_fence_for_inconclusive_guard(
 
 # --- a grant whose holder died ------------------------------------------------------
 
-def _holder_dies(state: Path) -> None:
-    """Rewrite every holder record as if its process had since exited."""
+def _held(state: Path) -> list[sqlite3.Row]:
+    """This controller's holder records."""
+    path = state / "admission" / "holders.sqlite3"
+    if not path.exists():
+        return []
+    with closing(sqlite3.connect(path)) as book:
+        book.row_factory = sqlite3.Row
+        return book.execute("SELECT * FROM holders ORDER BY request_id").fetchall()
+
+
+def _holder_becomes(state: Path, pid: int) -> None:
+    with closing(sqlite3.connect(state / "admission" / "holders.sqlite3")) as book, book:
+        book.execute("UPDATE holders SET pid=?, start=NULL", (pid,))
+
+
+def _exited_pid() -> int:
     child = subprocess.Popen([sys.executable, "-c", "pass"])
     child.wait()
-    for path in (state / "admission" / "holders").glob("*.json"):
-        record = json.loads(path.read_text())
-        path.write_text(json.dumps({**record, "pid": child.pid, "start": None}))
+    return child.pid
+
+
+def _holder_dies(state: Path) -> None:
+    """Rewrite every holder record as if its process had since exited."""
+    _holder_becomes(state, _exited_pid())
 
 
 def _age_fences(state: Path, minutes: int) -> None:
@@ -1340,8 +1361,7 @@ def test_a_grant_stays_while_its_command_may_be_running(admitted, monkeypatch, w
         devices.write_text(devices.read_text(encoding="utf-8").replace(
             "observe_jobs = true\n", ""), encoding="utf-8")
     if why == "alive":
-        for path in (admitted["state"] / "admission" / "holders").glob("*.json"):
-            path.write_text(json.dumps({**json.loads(path.read_text()), "pid": os.getpid()}))
+        _holder_becomes(admitted["state"], os.getpid())
     assert main(["admit", "list"]) == EXIT_OK
     assert admitted["ledger"].status(request_id)["state"] == "granted"
 
@@ -1384,13 +1404,13 @@ def test_a_process_killed_while_queued_leaves_no_grant_behind(admitted, monkeypa
 
     assert main(["admit", "list"]) == EXIT_OK
     assert admitted["ledger"].status("run-dead-0")["state"] == "released"
-    assert not list((admitted["state"] / "admission" / "holders").glob("*.json"))
+    assert not _held(admitted["state"])
 
 
 def test_a_finished_run_leaves_no_holder_record(admitted, monkeypatch):
     _install_fake(monkeypatch)
     assert main(["run", "TEST", "--cpu", "4", "--", sys.executable, "-c", WRITE_RAN]) == EXIT_OK
-    assert not list((admitted["state"] / "admission" / "holders").glob("*.json"))
+    assert not _held(admitted["state"])
 
 
 # --- work started on this machine ----------------------------------------------------
@@ -1423,7 +1443,7 @@ def test_declared_local_work_waits_its_turn_and_gives_it_back(at_home, monkeypat
     assert code == EXIT_OK and ran.exists()
     assert "admission_waiting" in capsys.readouterr().err
     assert at_home["ledger"].list_requests() == []
-    assert not list((at_home["state"] / "admission" / "holders").glob("*.json"))
+    assert not _held(at_home["state"])
 
 
 def test_declared_local_work_that_gets_no_turn_does_not_run(at_home):
@@ -1475,12 +1495,94 @@ def test_a_command_outlives_a_killed_observe_and_keeps_its_cores(at_home, tmp_pa
         assert main(["admit", "list"]) == EXIT_OK
         assert [item["state"] for item in at_home["ledger"].list_requests()] == ["granted"]
     finally:
-        os.kill(command, signal.SIGKILL)
+        os.kill(command, getattr(signal, "SIGKILL", signal.SIGTERM))
     deadline = time.monotonic() + 30
     while at_home["ledger"].list_requests() and time.monotonic() < deadline:
         assert main(["admit", "list"]) == EXIT_OK
         time.sleep(0.05)
     assert at_home["ledger"].list_requests() == []
+
+
+def test_local_work_is_recorded_as_the_holder_before_it_runs(at_home):
+    # Killed between launching a command and recording it, remrun left cores in use that
+    # the next sweep gave away. The command checks the record as its first act. On Windows
+    # a virtual environment's python.exe is a launcher, so only "no longer remrun" holds.
+    check = ("import os, sqlite3, sys; "
+             "((pid,),) = sqlite3.connect(sys.argv[1]).execute('SELECT pid FROM holders'); "
+             "sys.exit(pid == int(sys.argv[2]) or os.name == 'posix' and pid != os.getpid())")
+    book = at_home["state"] / "admission" / "holders.sqlite3"
+    assert main(["observe", "--cpu", "3", "--", sys.executable, "-c", check, str(book),
+                 str(os.getpid())]) == 0
+
+
+def test_a_sweep_leaves_a_grant_its_command_claimed_meanwhile(admitted, monkeypatch):
+    # The same through the command line: the list is read, then the command takes over.
+    client = AdmissionClient(load_config(), None)
+    request = AdmissionRequest(request_id="claimed", device="TEST", root_project="proj1",
+                               owner_thread="t", cpu_cores=4)
+    client.hold(request)
+    assert client.acquire(request)["state"] == "granted"
+    _holder_dies(admitted["state"])
+    listed = admission.holders
+
+    def then_claimed(report):  # noqa: ANN001, ANN202
+        found = listed(report)
+        admission.hand_over("claimed", os.getpid())
+        return found
+
+    monkeypatch.setattr(admission, "holders", then_claimed)
+    assert main(["admit", "list"]) == EXIT_OK
+    assert admitted["ledger"].status("claimed")["state"] == "granted"
+
+
+def test_a_grant_is_either_taken_over_or_ended_never_both(admitted):
+    # A sweep acts on a list it read earlier. In between, the command of a killed remrun
+    # may have made the grant its own; ending it then gives cores in use to someone else.
+    client = AdmissionClient(load_config(), None)
+
+    def swept_list(name: str) -> admission.Holder:
+        client.hold(AdmissionRequest(request_id=name, device="TEST", root_project="proj1",
+                                     owner_thread="t", cpu_cores=1))
+        _holder_dies(admitted["state"])
+        return next(item for item in admission.holders(lambda *_a, **_k: None)
+                    if item.request.request_id == name)
+
+    command_first = swept_list("command-first")
+    admission.hand_over("command-first", os.getpid())
+    assert admission.begin_ending(command_first) is False
+    client.forget("command-first")
+
+    sweep_first = swept_list("sweep-first")
+    assert admission.begin_ending(sweep_first) is True
+    with pytest.raises(AdmissionError, match="was ended before its command ran"):
+        admission.hand_over("sweep-first", os.getpid())
+
+
+def test_local_work_never_starts_on_a_grant_that_was_ended(at_home, monkeypatch):
+    granted = admission.admit_first
+
+    def swept(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        document = granted(*args, **kwargs)
+        AdmissionClient.forget(document["request_id"])
+        return document
+
+    monkeypatch.setattr(admission, "admit_first", swept)
+    assert main(["observe", "--cpu", "3", "--", sys.executable, "-c", WRITE_RAN]) != EXIT_OK
+    assert not (at_home["project"] / "ran.txt").exists()
+    assert at_home["ledger"].list_requests() == []
+
+
+def test_a_release_that_failed_after_the_run_was_settled_is_made_up_for(
+    admitted, monkeypatch,
+):
+    # The fence is gone and the summary still says "unknown"; the grant would stay held.
+    run_id, request_id = _lost_run(admitted, monkeypatch)
+    monkeypatch.setattr(AdmissionClient, "release", lambda *_a: (_ for _ in ()).throw(
+        AdmissionUnavailable("unreachable")))
+    assert main(["resolve-unknown", run_id, "--confirmed-ended"]) == EXIT_OK
+    assert admitted["ledger"].status(request_id)["state"] == "granted"
+    assert main(["admit", "list"]) == EXIT_OK
+    assert admitted["ledger"].status(request_id)["state"] == "released"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="nice is a POSIX device setting")

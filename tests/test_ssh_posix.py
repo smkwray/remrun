@@ -1382,8 +1382,8 @@ def test_user_command_with_merged_pty_output(monkeypatch):
 @pytest.mark.skipif(os.name != "posix", reason="runs the composed line in a real shell")
 @pytest.mark.parametrize(("command", "code", "output"), [
     # Shell syntax a caller may rely on, an exit status, and a missing program.
-    (["LEVEL=7", "sh", "-c", 'echo "$LEVEL $(ps -o nice= -p $$ | tr -d " ")"; exit 3'], 3, "7 {}"),
-    (["no-such-program-here"], 127, ""),
+    (["LEVEL=7", "sh", "-c", 'echo "$LEVEL $(ps -o nice= -p $$ | tr -d " ")"; exit 3'], 3, ["7"]),
+    (["no-such-program-here"], 127, []),
 ])
 def test_a_devices_niceness_changes_nothing_else_about_a_command(
     tmp_path, monkeypatch, command, code, output,
@@ -1401,4 +1401,7 @@ def test_a_devices_niceness_changes_nothing_else_about_a_command(
     monkeypatch.setattr(backend, "_address_or_resolve", lambda: "macbox")
     result = backend.exec(command, cwd=str(tmp_path))
     assert result.exit_code == code
-    assert result.stdout.strip() == output.format(min(19, os.nice(0) + 6))
+    words = result.stdout.split()
+    assert words[:1] == output
+    if words:  # raised by 6, or to 6, depending on the system's renice
+        assert max(6, os.nice(0)) <= int(words[1]) <= os.nice(0) + 6
