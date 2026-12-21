@@ -1195,6 +1195,28 @@ def test_a_grant_stays_while_its_command_may_be_running(admitted, monkeypatch, w
     assert admitted["ledger"].status(request_id)["state"] == "granted"
 
 
+def test_a_job_still_running_is_not_looked_for_by_every_new_run(admitted, monkeypatch):
+    # A detached job can run for hours, and an unreachable target takes 30 s to say so:
+    # every remrun started meanwhile would pay for the question again.
+    run_id, request_id = _lost_run(admitted, monkeypatch)
+    asked: list[float] = []
+
+    class Counting(_Registry):
+        def query_observed_jobs(self, **_kwargs):  # noqa: ANN003
+            asked.append(time.time())
+            raise TransportError("registry unreadable")
+
+    monkeypatch.setattr(cli, "make_transport", Counting)
+    for _ in range(3):
+        assert main(["admit", "list"]) == EXIT_OK
+    assert len(asked) == 1
+    monkeypatch.setattr(cli, "_REGISTRY_RECHECK_SECONDS", 0.0)
+    monkeypatch.setattr(cli, "make_transport", _Registry)
+    monkeypatch.setattr(_Registry, "answer", {"status": "ok", "jobs": []})
+    assert main(["admit", "list"]) == EXIT_OK
+    assert admitted["ledger"].status(request_id)["state"] == "released"
+
+
 def test_a_process_killed_while_queued_leaves_no_grant_behind(admitted, monkeypatch):
     # Another request's poll grants the head of the queue, so a run killed while it waited
     # could be granted afterwards, with no run, fence or process to ever give it back.

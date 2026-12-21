@@ -3037,6 +3037,8 @@ def _in_turn(kind: str, names: list[str], limit: int) -> list[str]:
 
 # How long a launched command may take to appear in its target's job registry.
 _REGISTRATION_GRACE = timedelta(minutes=2)
+# How long a dead process's job that may still be running is not looked for again.
+_REGISTRY_RECHECK_SECONDS = 60.0
 
 
 def _end_orphaned_grants(reporter: Reporter, config) -> None:  # noqa: ANN001
@@ -3049,15 +3051,17 @@ def _end_orphaned_grants(reporter: Reporter, config) -> None:  # noqa: ANN001
     the device, whose live probe counts a command that is still there anyway, so the
     target's job registry is enough. The fence is not touched.
     """
-    from .admission import AdmissionClient, AdmissionConflict, holders
+    from .admission import AdmissionClient, AdmissionConflict, holders, note_checked
 
     payloads: dict[str, object] = {}
     for holder in holders(reporter.event):
         request, run_id = holder.request, holder.run_id
-        if holder.alive is not False:
+        if holder.alive is not False or (
+                0 <= time.time() - holder.checked_at < _REGISTRY_RECHECK_SECONDS):
             continue
         try:
             if run_id is not None and not _held_command_ended(holder, config, payloads):
+                note_checked(holder)
                 continue
             client = AdmissionClient(config, holder.coordinator)
             try:

@@ -347,6 +347,10 @@ head is passing. A request fits when all of these hold:
 - a fresh probe's offer covers it after subtracting grants younger than
   `[admission] settle_seconds`, whose load the probe may not show yet.
 
+Requests waiting on the same device share its latest reading for up to 10 seconds, or up to a
+minute while another caller is already taking the next, so many waiters cost no more probes
+than one.
+
 The settle window is a headroom heuristic, not accounting for promised work: once a grant
 is older than it, the probe is trusted, even if that grant's command has not started or
 reached its full load. Only the budget check counts every grant for its whole life.

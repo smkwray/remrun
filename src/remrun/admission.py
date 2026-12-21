@@ -63,6 +63,11 @@ WAIT_POLL_SECONDS = 10.0
 # A coordinator answers one `remrun admit` call, including its own probe, within this.
 REMOTE_TIMEOUT_SECONDS = 120.0
 GATE_TIMEOUT_SECONDS = 30.0
+# Every waiter asks about every device it may use, but one reading a poll is enough for all
+# of them: whoever takes it promotes the whole queue. A reading this old is used as it is,
+# and one up to the second age while another caller is already taking the next.
+PROBE_REUSE_SECONDS = 10.0
+PROBE_STALE_SECONDS = 60.0
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 # Set on calls forwarded to the coordinator, which must answer them from its own ledger.
 FORWARDED_ENV = "REMRUN_ADMISSION_FORWARDED"
@@ -103,6 +108,12 @@ _SCHEMA = (
         PRIMARY KEY (device, root_project)
     )""",
 )
+# The last reading of each device, and when a caller last set out to take a new one.
+_READINGS = """CREATE TABLE IF NOT EXISTS readings (
+    device TEXT PRIMARY KEY,
+    facts_json TEXT,
+    probing_since REAL
+)"""
 
 
 class AdmissionError(ValueError):
@@ -371,6 +382,40 @@ class AdmissionLedger:
             promotion = self._promote(request.device, facts, now)
             document = self._document(self._get(request.request_id))
         return {**document, "replayed": row is not None, "promotion": promotion}
+
+    def reading(self, device: str) -> DeviceFacts | None:
+        """A reading of ``device`` recent enough to decide on, or None when the caller is
+        to take the next one and ``save_reading`` it.
+
+        A shared reading is as safe as a fresh one: what was granted since shortly before
+        it is still subtracted from its offer (``_pending``).
+        """
+        with self._immediate() as now:
+            row = self._db.execute(
+                "SELECT facts_json, probing_since FROM readings WHERE device=?", (device,)
+            ).fetchone()
+            if row is not None and row["facts_json"] is not None:
+                facts = DeviceFacts(**json.loads(row["facts_json"]))
+                age = now - facts.observed_at
+                taking = row["probing_since"]
+                if 0 <= age < PROBE_REUSE_SECONDS or (
+                    0 <= age < PROBE_STALE_SECONDS
+                    and taking is not None and 0 <= now - taking < PROBE_STALE_SECONDS
+                ):
+                    return facts
+            self._db.execute(
+                "INSERT INTO readings (device, probing_since) VALUES (?,?) "
+                "ON CONFLICT (device) DO UPDATE SET probing_since=excluded.probing_since",
+                (device, now),
+            )
+            return None
+
+    def save_reading(self, facts: DeviceFacts) -> None:
+        with self._immediate():
+            self._db.execute(
+                "UPDATE readings SET facts_json=?, probing_since=NULL WHERE device=?",
+                (json.dumps(asdict(facts)), facts.device),
+            )
 
     def withdraw(self, request: AdmissionRequest) -> dict[str, Any]:
         """End the caller's own request, whatever became of its acquire: cancel it if
@@ -705,7 +750,12 @@ class AdmissionClient:
         device = self.config.devices.get(request.device)
         if device is None:
             raise AdmissionError(f"unknown device {request.device!r}")
-        facts = probe_device_facts(device)
+        with self._ledger() as ledger:
+            facts = ledger.reading(device.name)
+        if facts is None:
+            facts = probe_device_facts(device)
+            with self._ledger() as ledger:
+                ledger.save_reading(facts)
         with self._ledger() as ledger:
             return ledger.acquire(request, facts)
 
@@ -876,6 +926,7 @@ class Holder:
     coordinator: str | None
     run_id: str | None
     alive: bool | None  # None when the process's death cannot be proven
+    checked_at: float = 0.0  # when a sweep last found its job may still be running
 
     @property
     def grant(self) -> dict[str, str | None]:
@@ -896,6 +947,15 @@ def bind_holder(request_id: str, run_id: str) -> None:
         write_json(path, {**record, "run_id": run_id})
 
 
+def note_checked(holder: Holder) -> None:
+    """Remember that a dead process's job was just looked for, so that every remrun started
+    meanwhile need not ask its target again."""
+    path = _holder_path(holder.request.request_id)
+    record = read_json(path)
+    if isinstance(record, dict):
+        write_json(path, {**record, "checked_at": time.time()})
+
+
 def holders(report: Callable[..., None]) -> list[Holder]:
     """Every held request recorded on this controller. An unreadable record is reported
     and left as it is: its grant then ends with its run, or by the ledger's age limit."""
@@ -911,10 +971,11 @@ def holders(report: Callable[..., None]) -> list[Holder]:
             if not all(value is None or isinstance(value, str) for value in (coordinator, run_id)):
                 raise ValueError("coordinator and run_id must be names or null")
             alive = ProjectLock.holder_liveness(record)[0]
+            checked_at = float(record.get("checked_at", 0.0))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             report("admission_unresolved", path=str(path), message=f"unreadable holder: {exc}")
             continue
-        found.append(Holder(request, coordinator, run_id, alive))
+        found.append(Holder(request, coordinator, run_id, alive, checked_at))
     return found
 
 
@@ -1227,6 +1288,7 @@ def _connect(path: Path) -> sqlite3.Connection:
             raise AdmissionError(
                 f"admission ledger schema {version} is not the supported {SCHEMA_VERSION}"
             )
+        conn.execute(_READINGS)
         conn.execute("COMMIT")
     except BaseException:
         try:

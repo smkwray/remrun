@@ -784,3 +784,61 @@ def test_admit_cli_end_to_end(tmp_path: Path, monkeypatch, capsys) -> None:
     assert set(probes) == {("macbox", 5.0)}
 
     assert acquire("d1", "delta", "--device", "winbox")[0] == cli.EXIT_INTERNAL
+
+
+@pytest.fixture
+def counted_probes(ledger, clock, monkeypatch, tmp_path):
+    """A client on this controller's own ledger whose device probes are counted."""
+    probes: list[str] = []
+
+    def probe(device, **_kwargs):  # noqa: ANN001, ANN202
+        probes.append(device.name)
+        return facts(clock, offer_cpu=8, device=device.name)
+
+    monkeypatch.setattr(admission, "probe_device_facts", probe)
+    monkeypatch.setattr(AdmissionClient, "_ledger", lambda _self: AdmissionLedger(
+        tmp_path / "state", settle_seconds=SETTLE, wait_ttl_seconds=TTL, clock=clock))
+    config = RemrunConfig(tmp_path, load_toml(Path("config/defaults.toml")), {
+        "macbox": Device.from_mapping("macbox", {}),
+        "winbox": Device.from_mapping("winbox", {}),
+    }, {})
+    return AdmissionClient(config, None), probes
+
+
+def test_many_waiters_cost_no_more_probes_than_one(counted_probes, clock) -> None:
+    # Each waiting run polls every device it may use. Probing for each of them made ten
+    # waiting runs open ten times the connections, most from the machine in use.
+    client, probes = counted_probes
+    for index in range(10):
+        client.acquire(request(f"wait-{index}", "alpha", cpu=9))
+    assert probes == ["macbox"]
+    client.acquire(request("elsewhere", "alpha", cpu=9, device="winbox"))
+    assert probes == ["macbox", "winbox"]
+    clock.now += admission.PROBE_REUSE_SECONDS
+    client.acquire(request("wait-0", "alpha", cpu=9))
+    assert probes == ["macbox", "winbox", "macbox"]
+
+
+def test_a_shared_reading_never_grants_the_same_cores_twice(counted_probes) -> None:
+    # The reading predates the first grant, so its offer alone would admit both.
+    client, probes = counted_probes
+    assert client.acquire(request("first", "alpha", cpu=6))["state"] == "granted"
+    second = client.acquire(request("second", "beta", cpu=6))
+    assert second["state"] == "waiting" and len(probes) == 1
+    assert second["promotion"]["blocked"]["reason"] == "live_cpu"
+    assert second["promotion"]["room"]["cpu_cores"] == 2
+
+
+def test_a_reading_being_taken_is_awaited_only_while_the_last_one_is_usable(
+    ledger, clock,
+) -> None:
+    assert ledger.reading("macbox") is None  # this caller takes the first
+    assert ledger.reading("macbox") is None  # nothing to use yet, so another takes one too
+    ledger.save_reading(facts(clock))
+    clock.now += admission.PROBE_REUSE_SECONDS
+    assert ledger.reading("macbox") is None  # too old: this caller takes the next
+    clock.now += 5
+    assert ledger.reading("macbox") is not None  # meanwhile the last one serves
+    # Its taker died: the reading must not be trusted for ever.
+    clock.now += admission.PROBE_STALE_SECONDS
+    assert ledger.reading("macbox") is None
