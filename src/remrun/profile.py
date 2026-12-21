@@ -519,14 +519,22 @@ def target_rss_mb(prediction: dict | None, device: str) -> float | None:
     return prediction.get("rss_by_device", {}).get(device, prediction.get("rss_mb"))
 
 
-def estimate_trips(profiles: dict, project_id: str, key: str) -> dict[str, float]:
+@dataclass(frozen=True)
+class TripEstimates:
+    """How long a job should take per device. Until the command has been ``measured``
+    somewhere the values only compare devices; they are not seconds yet."""
+
+    seconds: dict[str, float]
+    measured: bool
+
+
+def estimate_trips(profiles: dict, project_id: str, key: str) -> TripEstimates:
     """Estimated seconds a job takes on each device this project has run on.
 
     A device that ran this command key has its own measured time. Any other is estimated
     from how it compared with the rest on the project's other commands: its pace is the
     median, over the commands measured on it and at least one more device, of its time
-    against that command's geometric mean. A new command has only paces, so its values
-    rank devices but are not seconds. Devices with nothing to go on are left out.
+    against that command's geometric mean. Devices with nothing to go on are left out.
     """
     def times(node: str) -> dict[str, float]:
         rows = _devmap(profiles, project_id, node)
@@ -546,8 +554,9 @@ def estimate_trips(profiles: dict, project_id: str, key: str) -> dict[str, float
     scale = [value / pace[name] for name, value in measured.items() if name in pace]
     unit = statistics.median(scale) if scale else 1.0
     if measured and not scale:
-        return measured
-    return {name: value * unit for name, value in pace.items()} | measured
+        return TripEstimates(measured, True)
+    return TripEstimates({name: value * unit for name, value in pace.items()} | measured,
+                         bool(measured))
 
 
 def recommend_offload(profiles: dict, project_id: str, key: str, *,

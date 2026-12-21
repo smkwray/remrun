@@ -63,7 +63,7 @@ from .project import (
     ProjectDetectionError, detect_project, find_project_config, project_root_base,
 )
 from .profile import (
-    LOCAL_DEVICE, WorkloadObservation, command_key, device_profile, estimate_trips, load_job_costs,
+    LOCAL_DEVICE, TripEstimates, WorkloadObservation, command_key, device_profile, estimate_trips, load_job_costs,
     load_profiles, merge_job_costs, predict_job, profile_project_id,
     recommend_offload, target_rss_mb, update_profile, update_workload_profile,
 )
@@ -1321,7 +1321,7 @@ def _resolve_targets(plan: RunPlan, target_name: str | None, sched: dict, report
                      prediction: dict | None = None, *, diagnostics: list[dict] | None = None,
                      check_git: bool = False, emit_events: bool = True,
                      presence: PresencePolicy | None = None,
-                     estimates: dict[str, float] | None = None):
+                     estimates: TripEstimates | None = None):
     """Probe and rank once for both ``run`` and opt-in, read-only ``plan`` diagnostics.
 
     Returns ``[(device, transport, probe, reason), ...]``. Diagnostics only record
@@ -1488,11 +1488,12 @@ def _resolve_targets(plan: RunPlan, target_name: str | None, sched: dict, report
     clear = [x for x in reachable if x[0].name not in owner_until]
     pool = clear or reachable
     if estimates is not None:
-        ranked_all = rank_by_speed([x[0] for x in reachable], estimates)
+        ranked_all = rank_by_speed([x[0] for x in reachable], estimates.seconds)
         order = [d for d in ranked_all if any(d is x[0] for x in pool)]
         event("placement", order=[d.name for d in order],
-              estimated_s={d.name: round(estimates[d.name]) for d in order
-                           if d.name in estimates} or None)
+              estimated_s={d.name: round(estimates.seconds[d.name]) for d in order
+                           if d.name in estimates.seconds} or None if estimates.measured
+              else None)
         reason = ("presence-fallback" if not clear
                   else "auto" if order[0] is ranked_all[0] else "presence-avoided")
         found = {x[0].name: x for x in pool}
@@ -3051,11 +3052,17 @@ def _end_orphaned_grants(reporter: Reporter, config) -> None:  # noqa: ANN001
     the device, whose live probe counts a command that is still there anyway, so the
     target's job registry is enough. The fence is not touched.
     """
-    from .admission import AdmissionClient, AdmissionConflict, holders, note_checked
+    from .admission import (
+        AdmissionClient, AdmissionConflict, AdmissionUnavailable, holders, note_checked,
+    )
 
     payloads: dict[str, object] = {}
+    clients: dict[str | None, AdmissionClient] = {}
+    unreachable: set[str | None] = set()
     for holder in holders(reporter.event):
         request, run_id = holder.request, holder.run_id
+        if holder.coordinator in unreachable:
+            continue
         if holder.alive is not False or (
                 0 <= time.time() - holder.checked_at < _REGISTRY_RECHECK_SECONDS):
             continue
@@ -3063,7 +3070,10 @@ def _end_orphaned_grants(reporter: Reporter, config) -> None:  # noqa: ANN001
             if run_id is not None and not _held_command_ended(holder, config, payloads):
                 note_checked(holder)
                 continue
-            client = AdmissionClient(config, holder.coordinator)
+            client = clients.get(holder.coordinator)
+            if client is None:
+                client = clients[holder.coordinator] = AdmissionClient(
+                    config, holder.coordinator)
             try:
                 client.withdraw(request)
             except AdmissionConflict:
@@ -3072,6 +3082,8 @@ def _end_orphaned_grants(reporter: Reporter, config) -> None:  # noqa: ANN001
             if run_id is not None and run_dir(run_id).is_dir():
                 write_json(run_dir(run_id) / "admission-released.json", holder.grant)
         except Exception as exc:  # noqa: BLE001 - retried by the next call
+            if isinstance(exc, AdmissionUnavailable):
+                unreachable.add(holder.coordinator)
             reporter.event("admission_release_failed", request_id=request.request_id,
                            message=str(exc))
             continue
@@ -3086,6 +3098,9 @@ def _held_command_ended(holder, config, payloads: dict[str, object]) -> bool:  #
     project_id, target = request.root_project, request.device
     if _possibly_running(project_id, [run_id], holder.grant) is None:
         return True
+    summary = read_json(run_dir(run_id) / "summary.json")
+    if not isinstance(summary, dict) or summary.get("phase") == "bootstrap":
+        return False  # environment setup runs on the target but registers no job
     fence = read_unknown_completion_hazard(project_id, run_id=run_id)
     if fence is None:
         fence = read_unknown_completion_hazard(project_id)
@@ -4442,7 +4457,6 @@ def _run_locked(
         if validation_exit is not None:
             return validation_exit
 
-    dispatch_command = _niced(plan.target, dispatch_command)
     if getattr(args, "durable", False):
         reporter.event(
             "durable_target_bound",
@@ -4567,7 +4581,7 @@ def _run_locked(
                 target=plan.target.name,
                 phase="command",
                 command=dispatch_command,
-                declared_label=getattr(args, "label", None) or command_label(plan.command),
+                declared_label=getattr(args, "label", None),
                 # The label the fence saved, not a fresh reading: a rename in between
                 # would register the job under a label settling never compares.
                 source_controller=hazard.get("controller"),
@@ -5150,13 +5164,6 @@ def _run_locked(
     return final_exit
 
 
-def _niced(device, command: list[str]) -> list[str]:  # noqa: ANN001
-    """``command`` at the device's configured ``nice``, so whoever is using that machine
-    keeps priority over it. ``nice`` replaces itself with the command, which keeps its
-    process id, signals and exit status."""
-    return ["nice", "-n", str(device.nice), *command] if device.nice else command
-
-
 def _resource_use(args: argparse.Namespace, telemetry: dict | None, seconds: float) -> dict | None:
     """What a long enough command used against what it declared, when the two differ by
     enough to act on: undeclared parallel work, cores declared at least twice, or less than
@@ -5233,7 +5240,8 @@ def _set_foreground(fd: int, pgid: int) -> None:
         signal.signal(signal.SIGTTOU, previous)
 
 
-def _observe_posix(command: list[str], root: Path, observation: JobObservation) -> int:
+def _observe_posix(command: list[str], root: Path, observation: JobObservation,
+                   on_start: Callable[[int], None]) -> int:
     """Run ``command`` as its own process group, registered as that group.
 
     The group is what ``fleet jobs`` measures, and it is the foreground job when a
@@ -5270,6 +5278,7 @@ def _observe_posix(command: list[str], root: Path, observation: JobObservation) 
         terminal = _claim_terminal()
         proc = subprocess.Popen(command, process_group=0, env=local_command_env())
         started.append(proc)
+        on_start(proc.pid)
         if terminal is not None:
             try:
                 _set_foreground(terminal[0], proc.pid)
@@ -5329,7 +5338,8 @@ def _observe_posix(command: list[str], root: Path, observation: JobObservation) 
                 signal.signal(sig, handler)
 
 
-def _observe_windows(command: list[str], root: Path, observation: JobObservation) -> int:
+def _observe_windows(command: list[str], root: Path, observation: JobObservation,
+                     on_start: Callable[[int], None]) -> int:
     """Run ``command`` under the job-object observer; the console delivers Ctrl-C to it."""
     from . import _job_observer
 
@@ -5337,6 +5347,7 @@ def _observe_windows(command: list[str], root: Path, observation: JobObservation
         sys.executable, "-S", str(Path(_job_observer.__file__)), "run",
         "--state-root", str(root), "--metadata-b64", observation.encoded(), "--", *command,
     ], env=local_command_env())
+    on_start(proc.pid)
     while True:
         try:
             return _exit_status(proc.wait())
@@ -5364,7 +5375,7 @@ def cmd_observe(args: argparse.Namespace, reporter: Reporter) -> int:
     if device is None:
         raise ValueError("this machine is not a configured remrun device, so there is no "
                          "admission queue for it; drop the declaration to run anyway")
-    from .admission import AdmissionClient, AdmissionRequest
+    from .admission import AdmissionClient, AdmissionRequest, hand_over
 
     client = AdmissionClient.for_config(config)
     request = AdmissionRequest(
@@ -5379,7 +5390,8 @@ def cmd_observe(args: argparse.Namespace, reporter: Reporter) -> int:
         if isinstance(document, int):
             return document
         reporter.event("admission_granted", request_id=request.request_id, device=device.name)
-        return _observe(args, reporter, config, device, command)
+        return _observe(args, reporter, config, device, command,
+                        on_start=partial(hand_over, request.request_id))
     finally:
         if held.is_set():
             try:
@@ -5391,10 +5403,10 @@ def cmd_observe(args: argparse.Namespace, reporter: Reporter) -> int:
 
 
 def _observe(args: argparse.Namespace, reporter: Reporter, config, device,  # noqa: ANN001
-             command: list[str]) -> int:
-    label = getattr(args, "label", None) or command_label(command)
-    if device is not None:
-        command = _niced(device, command)
+             command: list[str], *, on_start: Callable[[int], None] = lambda _pid: None) -> int:
+    """Run ``command`` here; ``on_start`` is given its process id once it has started."""
+    if device is not None and device.nice:
+        os.nice(device.nice)  # inherited by the command; this process only waits for it
     if not job_observation_enabled(device):
         reporter.event(
             "observation_unavailable",
@@ -5404,7 +5416,13 @@ def _observe(args: argparse.Namespace, reporter: Reporter, config, device,  # no
             ),
             detail="command runs unobserved",
         )
-        return _exit_status(subprocess.call(command, env=local_command_env()))
+        with subprocess.Popen(command, env=local_command_env()) as proc:
+            try:
+                on_start(proc.pid)
+                return _exit_status(proc.wait())
+            except BaseException:
+                proc.kill()
+                raise
     project = _observed_project(Path.cwd(), config, device)
     observation = JobObservation.for_command(
         job_id=new_run_id(device.name, project),
@@ -5412,13 +5430,13 @@ def _observe(args: argparse.Namespace, reporter: Reporter, config, device,  # no
         target=device.name,
         phase="native",
         command=command,
-        declared_label=label,
+        declared_label=getattr(args, "label", None),
         source_controller=device.name,
     )
     root = local_registry_root(config)
     if os.name == "posix":
-        return _observe_posix(command, root, observation)
-    return _observe_windows(command, root, observation)
+        return _observe_posix(command, root, observation, on_start)
+    return _observe_windows(command, root, observation, on_start)
 
 
 def cmd_bench(args: argparse.Namespace, reporter: Reporter) -> int:
@@ -6652,7 +6670,7 @@ def _run_durable_locked(
         target=plan.target.name,
         phase="command",
         command=dispatch_command,
-        declared_label=getattr(args, "label", None) or command_label(plan.command),
+        declared_label=getattr(args, "label", None),
         source_controller=source_controller,
     )
     record: dict[str, object] = {

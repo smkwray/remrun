@@ -130,6 +130,9 @@ def order_devices(
     if primary:
         order.append(primary)
     order.extend(sched.get("fallback", []))
+    if declared:
+        # Admission decides whether each has room, so none needs to be vouched for here.
+        order.extend(name for name, d in enabled.items() if d.kind != "local-sim")
     # Generic fallback if config is empty and no placement matched: preserve the
     # user's device order from devices.toml.
     if not any(name in enabled for name in order):

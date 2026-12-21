@@ -1274,6 +1274,26 @@ def test_an_unreaped_command_never_refuses_the_next_job(
         child.wait()
 
 
+def test_the_transport_asks_for_no_job_slot_where_none_is_due(tmp_path: Path):
+    """The same through the real transport and helper: two reservations that take no slot
+    fit beside the one job allowed, and a second ordinary one does not."""
+    from remrun.models import Device
+    from remrun.transport import LocalSimTransport
+
+    fraction = max(2 * MIB / telemetry._host_memory()[0], 0.000001)
+    transport = LocalSimTransport(Device(
+        name="LOCAL", enabled=True, role="runner", kind="local-sim", os="posix",
+        address_candidates=[], project_root=str(tmp_path / "remote"),
+        state_root=str(tmp_path / "state"), cache_root=str(tmp_path / "cache"), max_jobs=1,
+        memory_guard={"schema": 3, "command_limit_fraction": fraction,
+                      "host_reserve_fraction": fraction},
+    ))
+    results = [transport.reserve_memory_guard(predicted_rss_mb=1, job_slot=slot)
+               for slot in (True, False, False, True)]
+    assert [item.admitted for item in results] == [True, True, True, False]
+    assert results[-1].reason == "guarded_job_limit"
+
+
 def _ended_process() -> int:
     child = subprocess.Popen(["true"], process_group=0)
     child.wait()

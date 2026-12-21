@@ -340,6 +340,84 @@ def test_a_busy_fleet_never_pushes_a_run_onto_a_device_its_owner_is_using(
     assert transports["OTHER"].exec_calls >= 1 and transports["TEST"].exec_calls == 0
 
 
+class _Guarded(_FakeDurableTransport):
+    """A memory-guarded target that records how each reservation was asked for."""
+
+    asked: list[dict] = []
+
+    def __init__(self, device) -> None:  # noqa: ANN001
+        super().__init__(device)
+        self.memory_guard = object()
+
+    def reserve_memory_guard(self, **allowance):  # noqa: ANN003, ANN201
+        from remrun.memory_guard import MemoryAdmissionResult
+
+        self.asked.append(allowance)
+        return MemoryAdmissionResult.refused("guarded_job_limit", "one job at a time")
+
+
+@pytest.mark.parametrize(("declaration", "takes_a_slot"), [
+    (["--cpu", "4"], False), ([], True)])
+def test_a_run_with_a_grant_never_competes_for_the_guards_job_slots(
+    admitted, monkeypatch, declaration, takes_a_slot,
+):
+    # The ledger granted 415 runs in a week that the guard's own count then refused.
+    monkeypatch.setattr(_Guarded, "asked", [])
+    monkeypatch.setattr(cli, "make_transport", _Guarded)
+    main(["run", "TEST", *declaration, "--", sys.executable, "-c", "pass"])
+    assert [ask.get("job_slot", True) for ask in _Guarded.asked] == [takes_a_slot]
+
+
+def test_auto_offers_a_declared_only_device_to_declared_runs_alone(admitted, monkeypatch):
+    from test_durable_run import _ranked_fakes
+
+    devices = _config_path(admitted, "devices.toml")
+    text = devices.read_text(encoding="utf-8")
+    devices.write_text(text.replace(
+        "[devices.OTHER]\n", '[devices.OTHER]\nautomatic_placement = "declared"\n'
+    ), encoding="utf-8")
+    _hold(admitted["ledger"], "TEST")
+    transports = _ranked_fakes(monkeypatch)
+    command = ["--", sys.executable, "-c", WRITE_RAN]
+    assert main(["run", "--auto", "--cpu", "4", *command]) == EXIT_OK
+    assert transports["OTHER"].exec_calls >= 1
+    transports.clear()
+    assert main(["run", "--auto", *command]) == EXIT_OK
+    assert "OTHER" not in transports
+
+
+def test_a_shut_start_gate_stops_a_declared_run_at_the_door(admitted, monkeypatch, capsys):
+    _append(_config_path(admitted, "devices.toml"),
+            '\n[devices.TEST.start_gate]\ncommand = ["sensors"]\n'
+            "pattern = '([0-9]+) C'\nmax = 85\n")
+
+    class Hot(_FakeDurableTransport):
+        def exec_control(self, command, _cwd, **_kwargs):  # noqa: ANN001, ANN003, ANN201
+            assert command == ["sensors"]
+            return ExecResult(0, "91 C", "")
+
+    monkeypatch.setattr(admission, "make_transport", Hot)
+    holder = _install_fake(monkeypatch)
+    assert main(["run", "TEST", "--cpu", "1", "--", sys.executable, "-c", WRITE_RAN]) \
+        == EXIT_ADMISSION_WAITING
+    assert "head_blocked=start_gate" in capsys.readouterr().err
+    assert holder["transport"].exec_calls == 0
+
+
+def test_a_finished_run_reports_what_it_used(admitted, monkeypatch, capsys):
+    seen: list[tuple] = []
+
+    def use(args, telemetry, seconds):  # noqa: ANN001, ANN202
+        seen.append((args.cpu, telemetry, seconds > 0))
+        return {"suggest": "--cpu 1 --ram-gib 0.5"}
+
+    monkeypatch.setattr(cli, "_resource_use", use)
+    _install_fake(monkeypatch)
+    assert main(["run", "TEST", "--cpu", "4", "--", sys.executable, "-c", WRITE_RAN]) == EXIT_OK
+    assert len(seen) == 1 and seen[0][0] == 4 and seen[0][2]
+    assert 'resource_use suggest="--cpu 1 --ram-gib 0.5"' in capsys.readouterr().err
+
+
 class _Receiver:
     """The coordinator's end of the transport. Each forwarded `remrun admit` call runs in
     this process through the real receiving `cli.main`, with the receiver's own config,
@@ -421,6 +499,69 @@ def test_another_coordinator_owns_every_admission_call(admitted, monkeypatch):
         assert ledger.status(request_id)["state"] == "released"
     assert admitted["ledger"].list_requests() == []  # nothing in this controller's ledger
     assert _run_admission(admitted, run_id)["coordinator"] == "OTHER"
+
+
+def test_waiting_on_several_devices_goes_through_the_coordinator(admitted, monkeypatch):
+    # The passing places must reach the ledger that queues them, and ending one must not
+    # depend on a flag that a coordinator from before it would reject.
+    from test_durable_run import _ranked_fakes
+
+    receiver = _coordinated(admitted, monkeypatch)
+    _ranked_fakes(monkeypatch)
+    with receiver.ledger() as ledger:
+        for device in ("TEST", "OTHER"):
+            _hold(ledger, device)
+    passing: list[list[bool]] = []
+
+    def poll(_seconds: float) -> None:
+        with receiver.ledger() as ledger:
+            mine = [item for item in ledger.list_requests() if item["state"] == "waiting"]
+            passing.append(sorted(item["passing"] for item in mine))
+            if len(passing) == 2:
+                ledger.release("holder-OTHER")
+
+    monkeypatch.setattr(admission, "_sleep", poll)
+    assert main(["run", "--auto", "--cpu", "4", "--admission-wait", "60",
+                 "--", sys.executable, "-c", WRITE_RAN]) == EXIT_OK
+    assert passing == [[True, True], [False, True]]
+    withdrawn = [command for command, _env in receiver.calls if command[2] == "withdraw"]
+    assert withdrawn and not any("--passing" in command for command in withdrawn)
+
+
+def test_an_unreachable_coordinator_is_tried_once_for_all_dead_holders(
+    admitted, monkeypatch,
+):
+    receiver = _coordinated(admitted, monkeypatch, reachable=False)
+    client = AdmissionClient(load_config(), "OTHER")
+    for index in range(5):
+        client.hold(AdmissionRequest(request_id=f"dead-{index}", device="TEST", cpu_cores=1,
+                                     root_project="proj1", owner_thread="t"))
+    _holder_dies(admitted["state"])
+    probes: list[int] = []
+    probe = receiver.probe
+    monkeypatch.setattr(receiver, "probe", lambda: probes.append(1) or probe())
+    cli._end_orphaned_grants(cli.Reporter(), load_config())
+    assert len(probes) == 1
+    assert len(list((admitted["state"] / "admission" / "holders").glob("*.json"))) == 5
+
+
+def test_a_withdrawal_saved_before_requests_could_be_passing_is_still_retried(
+    admitted, monkeypatch,
+):
+    # An upgrade must finish what the previous version left owing, or its grant stays held.
+    import hashlib
+
+    lost = AdmissionRequest(request_id="lost", device="TEST", root_project="proj1",
+                            owner_thread="t", cpu_cores=4)
+    admitted["ledger"].acquire(lost, DeviceFacts("TEST", time.time(), 8, 16384, 8, 16384))
+    fields = {key: value for key, value in asdict(lost).items() if key != "passing"}
+    data = json.dumps({"coordinator": None, "request": fields}, sort_keys=True).encode()
+    pending = admitted["state"] / "admission" / "withdrawals"
+    pending.mkdir(parents=True)
+    (pending / f"{hashlib.sha256(data).hexdigest()}.json").write_bytes(data)
+    assert main(["admit", "list"]) == EXIT_OK
+    assert admitted["ledger"].status("lost")["state"] == "released"
+    assert not list(pending.iterdir())
 
 
 def test_unreachable_coordinator_fails_closed(admitted, monkeypatch, capsys):
@@ -1171,13 +1312,16 @@ def test_a_dead_holders_grant_returns_once_the_registry_shows_its_job_gone(
     assert main(["admit", "list"]) == EXIT_OK
     assert admitted["ledger"].status(request_id)["state"] == "released"
     assert cli.read_unknown_completion_hazard("proj1")["run_id"] == run_id
+    receipt = admitted["state"] / "runs" / run_id / "admission-released.json"
+    assert json.loads(receipt.read_text()) == _run_admission(admitted, run_id)
     # Settling it later owes nothing more, and must not fail on the ended grant.
     capsys.readouterr()
     assert main(["resolve-unknown", run_id, "--confirmed-ended"]) == EXIT_OK
     assert "admission_release_failed" not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("why", ["running", "unreadable", "partial", "just launched", "alive"])
+@pytest.mark.parametrize("why", [
+    "running", "unreadable", "partial", "just launched", "alive", "setup", "unobserved"])
 def test_a_grant_stays_while_its_command_may_be_running(admitted, monkeypatch, why):
     run_id, request_id = _lost_run(admitted, monkeypatch)
     gone = {"status": "ok", "jobs": []}
@@ -1188,6 +1332,13 @@ def test_a_grant_stays_while_its_command_may_be_running(admitted, monkeypatch, w
     monkeypatch.setattr(_Registry, "answer", answer)
     if why == "just launched":  # it may not have registered yet
         _age_fences(admitted["state"], minutes=0)
+    if why == "setup":  # it runs on the target but registers no job
+        path = admitted["state"] / "runs" / run_id / "summary.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "phase": "bootstrap"}))
+    if why == "unobserved":  # the registry of a target that observes nothing proves nothing
+        devices = _config_path(admitted, "devices.toml")
+        devices.write_text(devices.read_text(encoding="utf-8").replace(
+            "observe_jobs = true\n", ""), encoding="utf-8")
     if why == "alive":
         for path in (admitted["state"] / "admission" / "holders").glob("*.json"):
             path.write_text(json.dumps({**json.loads(path.read_text()), "pid": os.getpid()}))
@@ -1240,23 +1391,6 @@ def test_a_finished_run_leaves_no_holder_record(admitted, monkeypatch):
     _install_fake(monkeypatch)
     assert main(["run", "TEST", "--cpu", "4", "--", sys.executable, "-c", WRITE_RAN]) == EXIT_OK
     assert not list((admitted["state"] / "admission" / "holders").glob("*.json"))
-
-
-def test_the_ledger_ends_a_grant_older_than_any_run_may_stay_unresolved(tmp_path):
-    # The last resort, for a grant whose holder's records are gone: two such grants once
-    # held cores on two devices for a month.
-    now = [1_000_000.0]
-    with AdmissionLedger(tmp_path, settle_seconds=60, wait_ttl_seconds=300,
-                         grant_max_seconds=1000, clock=lambda: now[0]) as ledger:
-        ledger.acquire(
-            AdmissionRequest(request_id="lost", device="TEST", root_project="p",
-                             owner_thread="t", cpu_cores=8),
-            DeviceFacts("TEST", now[0], 8, 16384, 8, 16384))
-        now[0] += 999
-        assert ledger.status("lost")["state"] == "granted"
-        now[0] += 2
-        ended = ledger.status("lost")
-    assert (ended["state"], ended["end_reason"]) == ("released", "holder_lost")
 
 
 # --- work started on this machine ----------------------------------------------------
@@ -1313,22 +1447,51 @@ def test_undeclared_local_work_never_touches_admission(at_home, monkeypatch):
     assert main(["observe", "--", sys.executable, "-c", WRITE_RAN]) == EXIT_OK
 
 
-def _set_nice(env: dict, value: int) -> None:
-    devices = _config_path(env, "devices.toml")
-    devices.write_text(devices.read_text(encoding="utf-8").replace(
-        "[devices.TEST]\n", f"[devices.TEST]\nnice = {value}\n"), encoding="utf-8")
+def test_a_command_outlives_a_killed_observe_and_keeps_its_cores(at_home, tmp_path):
+    # The command goes on running when remrun is killed. Its grant used to be swept as if
+    # nothing had been launched, and the next job was let in beside it.
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        "import sys, time\n"
+        "import remrun.admission as admission, remrun.cli as cli\n"
+        "for module in (cli, admission):\n"
+        "    module.local_device = lambda config: config.devices['TEST']\n"
+        "admission.probe_device_facts = lambda device, **_: admission.DeviceFacts(\n"
+        "    device.name, time.time(), 8, 16384, 8, 16384)\n"
+        "sys.exit(cli.main(['observe', '--cpu', '6', '--', sys.executable, '-c',\n"
+        "    'import os, pathlib, time; '\n"
+        "    'pathlib.Path(\"pid\").write_text(str(os.getpid())); time.sleep(60)']))\n")
+    env = {**os.environ, "PYTHONPATH": str(Path(admission.__file__).resolve().parents[1])}
+    remrun = subprocess.Popen([sys.executable, str(driver)], env=env)
+    pid_file = at_home["project"] / "pid"
+    deadline = time.monotonic() + 60
+    while not (pid_file.exists() and pid_file.read_text()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    command = int(pid_file.read_text())
+    try:
+        time.sleep(0.5)  # the hand-over follows the start
+        remrun.kill()
+        remrun.wait()
+        assert main(["admit", "list"]) == EXIT_OK
+        assert [item["state"] for item in at_home["ledger"].list_requests()] == ["granted"]
+    finally:
+        os.kill(command, signal.SIGKILL)
+    deadline = time.monotonic() + 30
+    while at_home["ledger"].list_requests() and time.monotonic() < deadline:
+        assert main(["admit", "list"]) == EXIT_OK
+        time.sleep(0.05)
+    assert at_home["ledger"].list_requests() == []
 
 
 @pytest.mark.skipif(os.name != "posix", reason="nice is a POSIX device setting")
-@pytest.mark.parametrize("verb", [["run", "TEST"], ["observe"]])
-def test_commands_run_at_their_devices_niceness(at_home, monkeypatch, verb):
-    # The person at that machine keeps priority; the command keeps its exit status.
-    _set_nice(at_home, 7)
-    _install_fake(monkeypatch)
-    before = os.nice(0)
-    write = "import os, pathlib; pathlib.Path('ran.txt').write_text(str(os.nice(0))); os._exit(5)"
-    assert main([*verb, "--", sys.executable, "-c", write]) == 5
-    assert int((at_home["project"] / "ran.txt").read_text()) == min(19, before + 7)
+def test_local_work_runs_at_the_devices_niceness(at_home, monkeypatch):
+    devices = _config_path(at_home, "devices.toml")
+    devices.write_text(devices.read_text(encoding="utf-8").replace(
+        "[devices.TEST]\n", "[devices.TEST]\nnice = 7\n"), encoding="utf-8")
+    lowered: list[int] = []
+    monkeypatch.setattr(cli.os, "nice", lowered.append)  # not this test process itself
+    assert main(["observe", "--", sys.executable, "-c", "raise SystemExit(5)"]) == 5
+    assert lowered == [7]
 
 
 @pytest.mark.parametrize(("cpu", "ram_gib", "average", "suggest"), [

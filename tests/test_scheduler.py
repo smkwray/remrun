@@ -287,9 +287,24 @@ def test_a_new_command_is_placed_by_how_devices_compared_on_the_projects_others(
         "seen-on-slow": {"SLOW": {"trip_s": 60.0}, "LOCAL": {"trip_s": 1.0}},
     }}
     unseen = estimate_trips(profiles, "proj", "never-run")
-    assert set(unseen) == {"FAST", "SLOW"} and unseen["FAST"] < unseen["SLOW"]
+    assert set(unseen.seconds) == {"FAST", "SLOW"}
+    assert unseen.seconds["FAST"] < unseen.seconds["SLOW"]
+    assert not unseen.measured  # a comparison only: nothing may present it as seconds
     # Measured somewhere: that time stands, and scales the others into seconds.
     seen = estimate_trips(profiles, "proj", "seen-on-slow")
-    assert seen["SLOW"] == 60.0 and seen["FAST"] == pytest.approx(20.0)
-    assert estimate_trips(profiles, "proj", "a") == pytest.approx(rows)
-    assert estimate_trips({}, "proj", "a") == {}
+    assert seen.measured
+    assert seen.seconds["SLOW"] == 60.0 and seen.seconds["FAST"] == pytest.approx(20.0)
+    assert estimate_trips(profiles, "proj", "a").seconds == pytest.approx(rows)
+    assert estimate_trips({}, "proj", "a").seconds == {}
+
+
+def test_a_declared_run_reaches_devices_the_configured_order_leaves_out():
+    # Admission decides whether each has room; one missing from a list is not unusable.
+    devices = {"WINBOX": _dev("WINBOX"), "UNLISTED": _dev("UNLISTED"),
+               "SHARED": _dev("SHARED", automatic_placement="declared"),
+               "OFF": _dev("OFF", automatic_placement=False),
+               "SIM": _dev("SIM", kind="local-sim", os="posix")}
+    order = {"primary": "WINBOX", "fallback": []}
+    assert _named(order_devices(devices, "auto", scheduler_cfg=order)) == ["WINBOX"]
+    assert _named(order_devices(devices, "auto", scheduler_cfg=order, declared=True)) == [
+        "WINBOX", "UNLISTED", "SHARED"]

@@ -38,7 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import RemrunConfig, admission_settings, load_retention
+from .config import RemrunConfig, admission_settings
 from .job_observation import local_device
 from .models import Device
 from .remote.runner import RESOURCE_KEY_RE, filesystem_probe
@@ -241,8 +241,9 @@ class _StartGate:
         if not (isinstance(command, list) and command
                 and all(isinstance(token, str) and token for token in command)):
             raise AdmissionError(f"{where}.command must be a list of words")
-        if isinstance(limit, bool) or not isinstance(limit, (int, float)):
-            raise AdmissionError(f"{where}.max must be a number")
+        if isinstance(limit, bool) or not isinstance(limit, (int, float)) \
+                or not math.isfinite(limit):
+            raise AdmissionError(f"{where}.max must be a finite number")
         try:
             pattern = re.compile(raw["pattern"])
         except (re.error, TypeError) as exc:
@@ -336,7 +337,6 @@ class AdmissionLedger:
         *,
         settle_seconds: float,
         wait_ttl_seconds: float,
-        grant_max_seconds: float | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         # Every symlink on the way, the database file's own included, is resolved before
@@ -346,7 +346,6 @@ class AdmissionLedger:
         ))
         self.settle_seconds = settle_seconds
         self.wait_ttl_seconds = wait_ttl_seconds
-        self.grant_max_seconds = grant_max_seconds
         self._clock = clock
         self._db = _connect(self.path)
 
@@ -475,19 +474,13 @@ class AdmissionLedger:
         try:
             now = self._clock()
             # A waiting request holds nothing, so dropping a silent one frees no resource
-            # and loses only intent. A grant is ended by whoever holds it; one older than
-            # any run may stay unresolved has lost its holder, and nothing else ends it.
+            # and loses only intent. A grant never expires: only its holder, or a sweep that
+            # finds the holder gone, ends it.
             self._db.execute(
                 "UPDATE requests SET state='cancelled', end_reason='heartbeat_expired', "
                 "ended_at=? WHERE state='waiting' AND heartbeat_at < ?",
                 (now, now - self.wait_ttl_seconds),
             )
-            if self.grant_max_seconds is not None:
-                self._db.execute(
-                    "UPDATE requests SET state='released', end_reason='holder_lost', "
-                    "ended_at=? WHERE state='granted' AND granted_at < ?",
-                    (now, now - self.grant_max_seconds),
-                )
             yield now
             self._db.execute("COMMIT")
         except BaseException:
@@ -762,7 +755,8 @@ class AdmissionClient:
     def withdraw(self, request: AdmissionRequest) -> dict[str, Any]:
         """End this caller's own request, even one whose acquire has not landed yet."""
         if self._remote is not None:
-            document = self._call("withdraw", _request_argv(request), request.request_id)
+            document = self._call(
+                "withdraw", _request_argv(replace(request, passing=False)), request.request_id)
         else:
             with self._ledger() as ledger:
                 document = ledger.withdraw(request)
@@ -777,7 +771,7 @@ class AdmissionClient:
         """
         pid = os.getpid()
         write_json(_holder_path(request.request_id), {
-            "coordinator": self.coordinator, "request": asdict(request),
+            "coordinator": self.coordinator, "request": _saved(request),
             "pid": pid, "start": started(pid), "run_id": None,
         })
 
@@ -789,7 +783,7 @@ class AdmissionClient:
     def save_withdrawal(self, request: AdmissionRequest) -> Path:
         # Bind the original authority and every digest field, including when the
         # acquire is still in flight and there is no ledger row to look up.
-        data = json.dumps({"coordinator": self.coordinator, "request": asdict(request)},
+        data = json.dumps({"coordinator": self.coordinator, "request": _saved(request)},
                           sort_keys=True).encode("utf-8")
         path = default_state_root() / "admission" / "withdrawals" / (
             hashlib.sha256(data).hexdigest() + ".json")
@@ -815,7 +809,7 @@ class AdmissionClient:
                 coordinator = saved["coordinator"]
                 if coordinator is not None:
                     _text(coordinator, "coordinator", required=True)
-                fields = {**asdict(request), "keys": list(request.keys)}
+                fields = {**_saved(request), "keys": list(request.keys)}
                 if saved != {"coordinator": coordinator, "request": fields}:
                     raise ValueError("incomplete or malformed saved request")
             except FileNotFoundError:
@@ -864,9 +858,6 @@ class AdmissionClient:
             default_state_root(),
             settle_seconds=self._settings["settle_seconds"],
             wait_ttl_seconds=self._settings["wait_ttl_seconds"],
-            # Four times the age is when even a durable run on an unreadable target is
-            # abandoned, so no run's grant is still owned past it.
-            grant_max_seconds=4 * 86400 * load_retention(self.config).abandon_unresolved_days,
         )
 
     def _call(self, action: str, argv: list[str], request_id: str | None = None) -> dict[str, Any]:
@@ -934,6 +925,14 @@ class Holder:
         return {"request_id": self.request.request_id, "coordinator": self.coordinator}
 
 
+def _saved(request: AdmissionRequest) -> dict[str, Any]:
+    """The request as a retry record keeps it. How it waited is left out: ending a request
+    never needs it, and records written before requests could be passing lack it."""
+    fields = asdict(request)
+    del fields["passing"]
+    return fields
+
+
 def _holder_path(request_id: str) -> Path:
     name = hashlib.sha256(request_id.encode("utf-8")).hexdigest()
     return default_state_root() / "admission" / "holders" / f"{name}.json"
@@ -945,6 +944,15 @@ def bind_holder(request_id: str, run_id: str) -> None:
     record = read_json(path)
     if isinstance(record, dict):  # absent only when its grant has already been ended
         write_json(path, {**record, "run_id": run_id})
+
+
+def hand_over(request_id: str, pid: int) -> None:
+    """Make process ``pid`` the holder: a command started on this machine outlives a remrun
+    that is killed, and its cores are in use until it ends itself."""
+    path = _holder_path(request_id)
+    record = read_json(path)
+    if isinstance(record, dict):
+        write_json(path, {**record, "pid": pid, "start": started(pid)})
 
 
 def note_checked(holder: Holder) -> None:
@@ -1029,8 +1037,9 @@ def admit_first(
     """Get one of ``requests``, which name different devices in order of preference.
 
     Each is asked for in order, and the first granted at once is kept. If none is, the run
-    waits on all of them: firmly on the first whose device's capacity is known (else the
-    first), and passing on the rest, so it holds up at most one queue. Every poll replays
+    waits on all of them: firmly on the first whose device is measured with its gate open
+    (else the first), and passing on the rest, so it holds up at most one queue. The firm
+    place moves when its device can no longer grant and another can. Every poll replays
     them in order, refreshing their heartbeats, until one is granted or ``wait_seconds``
     pass. ``report`` sees the firm request each time its place in the queue changes, with
     the other devices it is waiting on under ``also_on`` and what each could grant now
@@ -1071,6 +1080,11 @@ def admit_first(
     def state(request: AdmissionRequest) -> str:
         return documents[request.request_id]["state"]
 
+    def grants(request: AdmissionRequest) -> bool:
+        """Whether its device can grant anything now: measured, and its gate open."""
+        facts = documents[request.request_id].get("promotion", {}).get("facts", {})
+        return bool(facts.get("known")) and not facts.get("gate")
+
     try:
         several = len(requests) > 1
         kept = first_granted(
@@ -1082,10 +1096,11 @@ def admit_first(
             if not queued:
                 kept = made[0]  # every device ended it, such as one too large for each
                 break
-            if firm not in {item.request_id for item in queued}:
-                known = [item for item in queued if documents[item.request_id].get(
-                    "promotion", {}).get("facts", {}).get("known")]
-                firm = (known or queued)[0].request_id
+            able = [item.request_id for item in queued if grants(item)]
+            if firm not in able:
+                firm = able[0] if able else (
+                    firm if firm in {item.request_id for item in queued}
+                    else queued[0].request_id)
             if several:
                 queued = [replace(item, passing=item.request_id != firm) for item in queued]
             document = documents[firm]
@@ -1094,8 +1109,8 @@ def admit_first(
                 if keep_waiting:
                     kept = next(item for item in queued if item.request_id == firm)
                     break
-                pending, made = made, []
-                _withdraw_all(client, pending, unresolved)
+                _withdraw_all(client, made, unresolved)
+                made = []
                 raise AdmissionTimeout({**document, "room": {
                     item.device: documents[item.request_id].get("promotion", {}).get("room")
                     for item in queued}})

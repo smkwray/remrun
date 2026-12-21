@@ -649,6 +649,70 @@ def test_auto_waits_on_where_a_job_fits_when_its_first_choice_is_too_small(
     assert (document["request_id"], document["state"]) == ("run-1", "granted")
 
 
+def test_a_run_never_waits_firmly_where_nothing_can_be_granted(
+    ledger, clock, monkeypatch,
+) -> None:
+    # Firm on a device whose gate is shut, a large job is only passing where it could run,
+    # and small jobs arriving there went ahead of it for as long as they kept coming.
+    shut = {"macbox"}
+    ledger.acquire(request("busy", "alpha", cpu=12, device="winbox"),
+                   facts(clock, device="winbox"))
+
+    class Gated(LedgerClient):
+        def acquire(self, item):  # noqa: ANN001, ANN201
+            gate = "start gate shut" if item.device in shut else ""
+            return self.ledger.acquire(
+                item, replace(facts(clock, device=item.device), gate=gate))
+
+    firm: list[str] = []
+
+    def sleep(seconds: float) -> None:
+        clock.now += seconds
+        firm.append(next((item["device"] for item in ledger.list_requests()
+                          if item["root_project"] == "beta" and not item["passing"]), None))
+        if len(firm) == 2:
+            shut.clear()
+            shut.add("winbox")
+        if len(firm) == 4:
+            shut.clear()
+            ledger.release("busy")
+
+    ledger.acquire(request("also-busy", "alpha", cpu=12), facts(clock))
+    monkeypatch.setattr(admission, "_sleep", sleep)
+    reports: list[dict] = []
+    document = admit_first(
+        Gated(ledger, clock),
+        [request("job-0", "beta", cpu=8), request("job-1", "beta", cpu=8, device="winbox")],
+        wait_seconds=3600, report=reports.append, unresolved=_no_unresolved, clock=clock)
+    assert document["device"] == "winbox"
+    # A place is made firm by the poll after it is chosen.
+    assert firm == [None, "winbox", "winbox", "macbox"]
+
+
+def test_an_interrupt_while_giving_up_leaves_nothing_queued(ledger, clock) -> None:
+    # A request left waiting could be granted to a run that no longer exists.
+    for device in ("macbox", "winbox"):
+        ledger.acquire(request(f"full-{device}", "alpha", cpu=16, device=device),
+                       facts(clock, device=device))
+
+    class Interrupted(LedgerClient):
+        interrupts = 1
+
+        def withdraw(self, item):  # noqa: ANN001, ANN201
+            if self.interrupts:
+                self.interrupts -= 1
+                raise KeyboardInterrupt
+            return super().withdraw(item)
+
+    with pytest.raises(KeyboardInterrupt):
+        admit_first(Interrupted(ledger, clock),
+                    [request("run-0", "beta", cpu=4),
+                     request("run-1", "beta", cpu=4, device="winbox")],
+                    wait_seconds=0, report=lambda _doc: None,
+                    unresolved=lambda _ids, _unsaved: None, clock=clock)
+    assert {item["root_project"] for item in ledger.list_requests()} == {"alpha"}
+
+
 def test_a_shut_start_gate_grants_nothing_and_opens_by_itself(ledger, clock) -> None:
     # An overheating device has free cores; only the gate knows not to use them.
     hot = replace(facts(clock), gate="start gate shut: 91 is not below 85")
@@ -681,7 +745,7 @@ def test_a_start_gate_that_cannot_be_read_is_shut(code, output, shut) -> None:
 
 @pytest.mark.parametrize("broken", [
     {"command": []}, {"command": "sensors"}, {"pattern": "temp"}, {"pattern": "("},
-    {"max": "85"}, {"max": True}, {"extra": 1},
+    {"max": "85"}, {"max": True}, {"max": float("inf")}, {"extra": 1},
 ])
 def test_a_malformed_start_gate_fails_loud(broken) -> None:
     gate = {"command": ["sensors"], "pattern": "([0-9]+)", "max": 85, **broken}
@@ -748,6 +812,7 @@ def test_admit_cli_end_to_end(tmp_path: Path, monkeypatch, capsys) -> None:
         return probe["snapshot"]
 
     monkeypatch.setattr(admission, "probe_target_resources", fake_probe)
+    monkeypatch.setattr(admission, "PROBE_REUSE_SECONDS", 0.0)  # the target changes at once
 
     def admit(*argv: str):
         code = cli.main(["admit", *argv])

@@ -1377,3 +1377,28 @@ def test_user_command_with_merged_pty_output(monkeypatch):
     monkeypatch.setattr(transport, "_remote", run_merged)
     result = transport.exec(["sh", "-c", "printf output >&2; exit 7"], cwd="/")
     assert (result.exit_code, result.stdout, result.stderr) == (7, "output", "")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="runs the composed line in a real shell")
+@pytest.mark.parametrize(("command", "code", "output"), [
+    # Shell syntax a caller may rely on, an exit status, and a missing program.
+    (["LEVEL=7", "sh", "-c", 'echo "$LEVEL $(ps -o nice= -p $$ | tr -d " ")"; exit 3'], 3, "7 {}"),
+    (["no-such-program-here"], 127, ""),
+])
+def test_a_devices_niceness_changes_nothing_else_about_a_command(
+    tmp_path, monkeypatch, command, code, output,
+):
+    """The command runs below whoever uses the machine, and is otherwise the same command:
+    wrapping it in `nice` broke a leading assignment and hid a missing program."""
+    backend = SSHPosixTransport(device(nice=6, login_shell=False))
+    backend._address = "macbox"
+
+    def remote(_address, script, input_bytes=None, timeout=None, on_stdout=None, **_kwargs):
+        done = subprocess.run(["sh", "-c", script], capture_output=True)
+        return cp(done.returncode, done.stdout, done.stderr)
+
+    monkeypatch.setattr(backend, "_remote", remote)
+    monkeypatch.setattr(backend, "_address_or_resolve", lambda: "macbox")
+    result = backend.exec(command, cwd=str(tmp_path))
+    assert result.exit_code == code
+    assert result.stdout.strip() == output.format(min(19, os.nice(0) + 6))

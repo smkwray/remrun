@@ -295,7 +295,8 @@ Every other controller then runs each `remrun admit` call, and each admission st
 declared run, as `remrun admit ... --json` on that device over its configured SSH
 transport, with the device's `path` entries prepended so `remrun` is found. If the
 coordinator cannot be reached or cannot run `remrun`, the call fails; nothing falls back
-to a local ledger. Its answer must be the document for the call that was made (the same
+to a local ledger. Upgrade the coordinator first: an older one rejects the options a newer
+controller sends. Its answer must be the document for the call that was made (the same
 request, in a state that action can produce); anything else is treated as no answer.
 
 A forwarded call names the coordinator its sender expects. The receiving controller
@@ -362,9 +363,9 @@ request larger than the device's whole budget is cancelled (`exceeds_device_budg
 
 **Lifetimes.** A waiting request stays queued only while it is renewed: repeat the same
 `acquire`, or let `--wait` do it. A request not renewed within `[admission]
-wait_ttl_seconds` is cancelled (`heartbeat_expired`). A grant stands until it is released.
-The ledger itself ends one (`holder_lost`) only at four times `[logging]
-abandon_unresolved_after_days`, when no run can still own it.
+wait_ttl_seconds` is cancelled (`heartbeat_expired`). A grant never expires. One taken
+with `admit acquire` stands until `release`; a declared command's is also ended once its
+holder is gone (see "Declared runs"). `admit list` shows since when each is held.
 
 `acquire` exits 0 when granted, 75 while still waiting, and 1 on an error or when its id
 has already ended. JSON output gives the state, `position`, and the ids `ahead` in the
@@ -391,16 +392,18 @@ controller and process), and `--logical-thread` names the work stream when it di
 
 - **Explicit target**: the run queues on that device.
 - **`--auto`**: the candidates are the reachable devices automatic placement may use,
-  including those set to `automatic_placement = "declared"`. They are ordered by how long the
-  job should take on each: this command's measured round trip there, or an estimate from how the
-  devices compared on the project's other commands. A device with nothing measured keeps its
-  place in the configured order, so each gets tried. A `placement` event shows the order and the estimates. The run takes the
-  first device that grants at once. If none does, it waits on all of them, firmly on the first
-  whose capacity it could measure and passing on the rest, takes whichever has room first, and
-  cancels its other requests. Once granted, the run is bound to that device and does not fail
-  over. A device in an [owner presence](#owner-presence) window is a candidate only when no
-  other is reachable. A `--transfer commit` run, which works in a private tree, may also run on
-  this controller, always as the last choice.
+  including those set to `automatic_placement = "declared"` and any the configured order
+  leaves out. They are ordered by how long the job should take on each: this command's
+  measured round trip there, or an estimate from how the devices compared on the project's
+  other commands. A device with nothing measured keeps its place in the configured order, so
+  each gets tried. A `placement` event shows the order and the estimates. The run takes the
+  first device that grants at once. If none does, it waits on all of them, takes whichever
+  has room first, and cancels its other requests. Its place is firm on the first device that
+  is measured with its start gate open, and passing on the rest. Once granted, the run is
+  bound to that device and does not fail over. A device in an [owner
+  presence](#owner-presence) window is a candidate only when no other is reachable. A
+  `--transfer commit` run, which works in a private tree, may also run on this controller,
+  always as the last choice.
 - **`remrun observe`**: the command takes this machine's own turn, then runs here. Local work
   and work sent here are counted together. An `observe` that gets no turn exits like a run and
   starts nothing.
@@ -450,8 +453,9 @@ A process that is killed releases nothing. Each declared run and `observe` there
 itself as the holder of its requests, and before this controller next talks to admission
 it ends those of holders that have exited: at once when nothing was launched, otherwise once
 the target's job registry, read in full, shows the job is not running. A job that is running, a
-registry that cannot be read, a job launched in the last two minutes, and a run on a target that
-does not observe its jobs all keep the grant. Only the grant is ended. The run's fence, which
+registry that cannot be read, a job launched in the last two minutes, environment setup, and a
+run on a target that does not observe its jobs all keep the grant. Once an `observe` command
+has started it is the holder itself, so its grant lasts as long as it does. Only the grant is ended. The run's fence, which
 protects its files, follows the slower rule in
 [USAGE.md](USAGE.md#when-completion-is-unknown). If a release itself fails, the run reports
 `admission_release_failed`; release the grant with `remrun admit release ID` once the run

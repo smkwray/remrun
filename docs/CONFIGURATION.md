@@ -81,7 +81,7 @@ max = 85
 
 `nice` (0-19, POSIX devices) runs the commands remrun starts there at that scheduling
 niceness, whether they come from `run` or `observe`, so the person using the machine keeps
-priority. A missing program then ends as `nice`'s exit 127 instead of a refused launch.
+priority.
 
 Agents may later add:
 
