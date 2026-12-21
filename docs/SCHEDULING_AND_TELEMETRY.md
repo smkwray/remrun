@@ -403,7 +403,8 @@ controller and process), and `--logical-thread` names the work stream when it di
 
 While it waits the run renews its request and prints one `admission_waiting` event each
 time its place changes, with its `position`, the ids `ahead` of it, why the head is
-blocked, and the other devices it is waiting on (`also_on`). After `--admission-wait` seconds (default `[admission] run_wait_seconds`) without
+blocked, the other devices it is waiting on (`also_on`), and the largest request each could
+grant now (`room`); a run that asked for more than it needs can be relaunched to fit. After `--admission-wait` seconds (default `[admission] run_wait_seconds`) without
 a grant it cancels its request, emits `admission_timeout`, and exits 75 without having
 started anything. An unreachable coordinator exits 4 (`admission_unavailable`).
 
@@ -452,8 +453,8 @@ protects its files, follows the slower rule in
 `admission_release_failed`; release the grant with `remrun admit release ID` once the run
 is known to have ended.
 
-When a run of at least 30 seconds averaged far from what it declared, or an undeclared one
-averaged more than one and a half cores, it ends with a `resource_use` event giving the average,
+When a run of at least 30 seconds used far more or fewer cores than it declared, or much less
+memory, or an undeclared one averaged more than one and a half cores, it ends with a `resource_use` event giving the average,
 the memory peak, and the flags to use next time. An average hides short peaks, so treat it as a
 starting point.
 

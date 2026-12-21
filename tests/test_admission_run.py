@@ -292,6 +292,22 @@ def test_auto_prefers_the_device_that_runs_this_command_fastest(admitted, monkey
     assert 'placement order=["OTHER", "TEST"]' in capsys.readouterr().err
 
 
+def test_a_run_that_gets_no_turn_learns_what_each_device_could_have_granted(
+    admitted, monkeypatch, capsys,
+):
+    # "live_ram" alone left callers retrying a request that would have fitted if smaller.
+    from test_durable_run import _ranked_fakes
+
+    _hold(admitted["ledger"], "TEST", cpu=8)
+    _hold(admitted["ledger"], "OTHER", cpu=5)
+    _ranked_fakes(monkeypatch)
+    assert main(["run", "--auto", "--cpu", "4", "--ram-gib", "2", "--admission-wait", "0",
+                 "--", sys.executable, "-c", "pass"]) == EXIT_ADMISSION_WAITING
+    timeout = next(line for line in capsys.readouterr().err.splitlines()
+                   if "admission_timeout" in line)
+    assert 'room={"TEST": "--cpu 0 --ram-gib 16", "OTHER": "--cpu 3 --ram-gib 16"}' in timeout
+
+
 def test_auto_moves_to_whichever_device_frees_first(admitted, monkeypatch):
     from test_durable_run import _ranked_fakes
 
@@ -1293,21 +1309,24 @@ def test_commands_run_at_their_devices_niceness(at_home, monkeypatch, verb):
     assert int((at_home["project"] / "ran.txt").read_text()) == min(19, before + 7)
 
 
-@pytest.mark.parametrize(("cpu", "average", "suggest"), [
-    (None, 400.0, "--cpu 5 --ram-gib 2.5"),  # parallel work nobody declared
-    (None, 100.0, None),
-    (8, 160.0, "--cpu 2 --ram-gib 2.5"),  # holds eight cores, uses under two
-    (2, 700.0, "--cpu 9 --ram-gib 2.5"),  # crowds everything admitted beside it
-    (8, 640.0, None),
-    (4, 320.0, None),
+@pytest.mark.parametrize(("cpu", "ram_gib", "average", "suggest"), [
+    (None, None, 400.0, "--cpu 5 --ram-gib 2.5"),  # parallel work nobody declared
+    (None, None, 100.0, None),
+    (8, 2, 160.0, "--cpu 2 --ram-gib 2.5"),  # holds eight cores, uses under two
+    (2, 2, 700.0, "--cpu 9 --ram-gib 2.5"),  # crowds everything admitted beside it
+    (8, 4, 640.0, None),
+    (4, 7, 320.0, None),
+    (4, 8, 320.0, "--cpu 4 --ram-gib 2.5"),  # keeps a small-memory device looking full
 ])
-def test_a_run_is_told_when_its_declaration_does_not_match_its_use(cpu, average, suggest):
+def test_a_run_is_told_when_its_declaration_does_not_match_its_use(
+    cpu, ram_gib, average, suggest,
+):
     # Declarations are what every other job's place is decided on, and most were guesses:
-    # runs declaring 8 cores averaged under 2.
+    # runs declaring 8 cores averaged under 2, and jobs asking 4 GiB to use 0.4 were
+    # refused by a device with idle cores and 1 GiB to give.
     import argparse
 
-    used = cli._resource_use(argparse.Namespace(cpu=cpu),
-                             {"avg_cpu_pct": average, "peak_rss_mb": 2048.0}, 300.0)
-    assert (used or {}).get("suggest") == suggest
-    assert cli._resource_use(argparse.Namespace(cpu=cpu),
-                             {"avg_cpu_pct": average, "peak_rss_mb": 2048.0}, 5.0) is None
+    args = argparse.Namespace(cpu=cpu, ram_mib=None if ram_gib is None else ram_gib * 1024)
+    telemetry = {"avg_cpu_pct": average, "peak_rss_mb": 2048.0}
+    assert (cli._resource_use(args, telemetry, 300.0) or {}).get("suggest") == suggest
+    assert cli._resource_use(args, telemetry, 5.0) is None

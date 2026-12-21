@@ -549,7 +549,30 @@ class AdmissionLedger:
                                   "detail": detail}
             if not head["passing"]:
                 break
-        return {"facts": facts.document(), "granted": granted, "blocked": blocked}
+        return {"facts": facts.document(), "granted": granted, "blocked": blocked,
+                "room": self._room(device, facts)}
+
+    def _room(self, device: str, facts: DeviceFacts) -> dict[str, int] | None:
+        """The largest request the device could grant now, so a caller that asked for more
+        than it needs can see by how much; None when it can grant nothing it knows of."""
+        if facts.gate or not facts.known:
+            return None
+        held = self._granted(device)
+        pending = self._pending(held, facts)
+
+        def left(column: str, budget: int, offer: int) -> int:
+            return max(0, min(budget - sum(row[column] for row in held),
+                              offer - sum(row[column] for row in pending)))
+
+        return {
+            "cpu_cores": left("cpu_cores", facts.budget_cpu_cores, facts.offer_cpu_cores),
+            "ram_mib": left("ram_mib", facts.budget_ram_mib, facts.offer_ram_mib),
+        }
+
+    def _pending(self, granted: list[sqlite3.Row], facts: DeviceFacts) -> list[sqlite3.Row]:
+        """The grants whose load the probe may not show yet."""
+        return [row for row in granted
+                if row["granted_at"] > facts.observed_at - self.settle_seconds]
 
     def _misfit(
         self, head: sqlite3.Row, granted: list[sqlite3.Row], facts: DeviceFacts,
@@ -558,10 +581,9 @@ class AdmissionLedger:
         clash = sorted(held.intersection(json.loads(head["keys_json"])))
         if clash:
             return "key_held", ", ".join(clash)
-        # Telemetry may not show a recent grant's load yet, so the live offer covers only
-        # what remains after every grant made since shortly before the probe.
-        pending = [row for row in granted
-                   if row["granted_at"] > facts.observed_at - self.settle_seconds]
+        # The live offer covers only what remains after every grant made since shortly
+        # before the probe.
+        pending = self._pending(granted, facts)
         checks = (
             ("ledger_cpu", "cores", granted, facts.budget_cpu_cores, "cpu_cores"),
             ("ledger_ram", "MiB", granted, facts.budget_ram_mib, "ram_mib"),
@@ -950,7 +972,8 @@ def admit_first(
     first), and passing on the rest, so it holds up at most one queue. Every poll replays
     them in order, refreshing their heartbeats, until one is granted or ``wait_seconds``
     pass. ``report`` sees the firm request each time its place in the queue changes, with
-    the other devices it is waiting on under ``also_on``.
+    the other devices it is waiting on under ``also_on`` and what each could grant now
+    under ``room``.
 
     With ``hold``, each request is recorded as this process's (``AdmissionClient.hold``)
     before it is sent, so a sweep ends it should the process be killed. One whose reply
@@ -1012,12 +1035,16 @@ def admit_first(
                     break
                 pending, made = made, []
                 _withdraw_all(client, pending, unresolved)
-                raise AdmissionTimeout(document)
+                raise AdmissionTimeout({**document, "room": {
+                    item.device: documents[item.request_id].get("promotion", {}).get("room")
+                    for item in queued}})
             also_on = [item.device for item in queued if item.request_id != firm]
             place = (document["position"], document["ahead"], also_on,
                      (document.get("promotion", {}).get("blocked") or {}).get("reason"))
             if place != seen:
-                report({**document, "also_on": also_on})
+                report({**document, "also_on": also_on, "room": {
+                    item.device: documents[item.request_id].get("promotion", {}).get("room")
+                    for item in queued}})
                 seen = place
             _sleep(min(client.poll_seconds, remaining))
             kept = first_granted(queued)

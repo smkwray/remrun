@@ -1060,6 +1060,9 @@ def _admission_place(document: dict) -> dict:
         "position": document["position"], "ahead": document["ahead"],
         "head_blocked": blocked.get("reason"),
         **({"also_on": document["also_on"]} if document.get("also_on") else {}),
+        "room": {device: None if room is None else
+                 f"--cpu {room['cpu_cores']} --ram-gib {math.floor(room['ram_mib'] / 102.4) / 10:g}"
+                 for device, room in (document.get("room") or {}).items()} or None,
     }
 
 
@@ -5152,19 +5155,23 @@ def _niced(device, command: list[str]) -> list[str]:  # noqa: ANN001
 
 def _resource_use(args: argparse.Namespace, telemetry: dict | None, seconds: float) -> dict | None:
     """What a long enough command used against what it declared, when the two differ by
-    enough to act on: undeclared parallel work, or a declaration at least twice, or less
-    than three quarters of, what it averaged. An average hides short peaks, so it is
-    advice for the next launch and changes nothing."""
+    enough to act on: undeclared parallel work, cores declared at least twice, or less than
+    three quarters of, the average, or a GiB more memory than three times the peak. A
+    sampled average hides short peaks, so it is advice for the next launch and changes
+    nothing."""
     average, peak = (telemetry or {}).get("avg_cpu_pct"), (telemetry or {}).get("peak_rss_mb")
     if seconds < 30 or average is None or peak is None:
         return None
     cores, declared = average / 100, getattr(args, "cpu", None)
+    ram_mib = getattr(args, "ram_mib", None)
     need = max(1, math.ceil(cores * 1.25))
-    if (cores <= 1.5 if not declared else 0.75 * cores <= declared < 2 * need):
+    cpu_fits = 0.75 * cores <= declared < 2 * need if declared else cores <= 1.5
+    if cpu_fits and not (ram_mib and ram_mib > 3 * peak + 1024):
         return None
     ram = max(0.5, math.ceil(peak / 1024 * 1.25 * 2) / 2)
     return {"average_cores": round(cores, 1), "declared_cpu": declared,
             "peak_ram_gib": round(peak / 1024, 1),
+            "declared_ram_gib": None if ram_mib is None else round(ram_mib / 1024, 1),
             "suggest": f"--cpu {need} --ram-gib {ram:g}"}
 
 
