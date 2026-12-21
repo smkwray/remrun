@@ -17,6 +17,7 @@ import pytest
 
 import remrun.admission as admission
 import remrun.cli as cli
+import remrun.state as cli_state
 from remrun.admission import (
     AdmissionClient, AdmissionError, AdmissionLedger, AdmissionRequest, AdmissionUnavailable,
     DeviceFacts,
@@ -1513,6 +1514,36 @@ def test_local_work_is_recorded_as_the_holder_before_it_runs(at_home):
     book = at_home["state"] / "admission" / "holders.sqlite3"
     assert main(["observe", "--cpu", "3", "--", sys.executable, "-c", check, str(book),
                  str(os.getpid())]) == 0
+
+
+@pytest.mark.skipif(os.name != "nt", reason="POSIX starts nothing suspended")
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_a_windows_command_never_stays_suspended_when_remrun_dies(tmp_path, when):
+    # Left suspended, it would be alive, and so hold its grant, for ever. Once let go it
+    # is on its own, as it is when remrun is killed later.
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        "import os, subprocess, sys\n"
+        "import remrun.cli as cli\n"
+        "def own(pid):\n"
+        "    print(pid, flush=True)\n"
+        f"    if {when == 'before'}: os._exit(9)\n"
+        "cli._popen_owned([sys.executable, '-c', 'import time; time.sleep(120)'], own,\n"
+        "                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "os._exit(9)\n")
+    env = {**os.environ, "PYTHONPATH": str(Path(admission.__file__).resolve().parents[1])}
+    done = subprocess.run([sys.executable, str(driver)], env=env, capture_output=True,
+                          text=True, timeout=60)
+    pid = int(done.stdout)
+    assert done.returncode == 9, done.stderr
+    try:
+        deadline = time.monotonic() + (15 if when == "before" else 2)
+        while cli_state.pid_liveness(pid) is not False and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert cli_state.pid_liveness(pid) is (when == "after")
+    finally:
+        if when == "after":
+            os.kill(pid, signal.SIGTERM)
 
 
 def test_a_sweep_leaves_a_grant_its_command_claimed_meanwhile(admitted, monkeypatch):

@@ -5255,7 +5255,8 @@ def _popen_owned(command: list[str], own: Callable[[int], None] | None,
 
     There is no moment at which the command runs and nobody is recorded as holding its
     grant, and if ``own`` raises, it never runs. On POSIX the new process calls ``own``
-    itself before it becomes the command; on Windows it stays suspended until this one has.
+    itself before it becomes the command; on Windows it stays suspended until this one has,
+    and ends with this one if that is killed first.
     """
     env = local_command_env()
     if own is None:
@@ -5263,15 +5264,12 @@ def _popen_owned(command: list[str], own: Callable[[int], None] | None,
     if os.name == "posix":
         return subprocess.Popen(
             command, env=env, preexec_fn=lambda: own(os.getpid()), **options)
-    import ctypes
+    from ._win_telemetry import release_when
 
     create_suspended = 0x4
     proc = subprocess.Popen(command, env=env, creationflags=create_suspended, **options)
     try:
-        own(proc.pid)
-        status = ctypes.WinDLL("ntdll").NtResumeProcess(ctypes.c_void_p(int(proc._handle)))
-        if status != 0:
-            raise OSError(f"could not resume the command (NTSTATUS {status & 0xFFFFFFFF:#x})")
+        release_when(int(proc._handle), lambda: own(proc.pid))
     except BaseException:
         proc.kill()
         raise

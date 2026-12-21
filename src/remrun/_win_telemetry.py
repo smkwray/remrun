@@ -427,30 +427,49 @@ def _query_extended(h_job) -> JOBOBJECT_EXTENDED_LIMIT_INFORMATION:
     return info
 
 
-def _enable_observed_breakaway(h_job) -> None:
-    """Permit only explicitly breakaway-created descendants of this telemetry Job."""
+def _set_job_limits(h_job, flags: int, name: str) -> None:
     info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK
+    info.BasicLimitInformation.LimitFlags = flags
     if not _kernel32().SetInformationJobObject(
         h_job,
         JobObjectExtendedLimitInformation,
         ctypes.byref(info),
         ctypes.sizeof(info),
     ):
-        raise _last_error("SetInformationJobObject(ObservedBreakaway)")
+        raise _last_error(f"SetInformationJobObject({name})")
+
+
+def _enable_observed_breakaway(h_job) -> None:
+    """Permit only explicitly breakaway-created descendants of this telemetry Job."""
+    _set_job_limits(h_job, JOB_OBJECT_LIMIT_BREAKAWAY_OK, "ObservedBreakaway")
 
 
 def _enable_kill_on_close(h_job) -> None:
     """Make closing the one private job handle terminate every ordinary descendant."""
-    info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    if not _kernel32().SetInformationJobObject(
-        h_job,
-        JobObjectExtendedLimitInformation,
-        ctypes.byref(info),
-        ctypes.sizeof(info),
-    ):
-        raise _last_error("SetInformationJobObject(KillOnClose)")
+    _set_job_limits(h_job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, "KillOnClose")
+
+
+def release_when(process_handle: int, ready) -> None:
+    """Let a process created suspended run once ``ready()`` returns. Until then it shares
+    this process's fate: whatever ends this one, the other is terminated, never left
+    suspended. Afterwards it is on its own."""
+    k32 = _kernel32()
+    process = HANDLE(process_handle)
+    job = k32.CreateJobObjectW(None, None)
+    if not job:
+        raise _last_error("CreateJobObjectW")
+    try:
+        _set_job_limits(job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+                        "SharedFate")
+        if not k32.AssignProcessToJobObject(job, process):
+            raise _last_error("AssignProcessToJobObject")
+        ready()
+        status = ctypes.WinDLL("ntdll").NtResumeProcess(process)
+        if status != 0:
+            raise OSError(f"NtResumeProcess failed with NTSTATUS {status & 0xFFFFFFFF:#x}")
+        _enable_observed_breakaway(job)
+    finally:
+        k32.CloseHandle(job)
 
 
 def _wait_job_empty(h_job, timeout_s: float = JOB_DRAIN_GRACE_S) -> tuple[bool, int]:
