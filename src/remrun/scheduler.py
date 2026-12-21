@@ -92,6 +92,8 @@ def order_devices(
     project_config: dict[str, Any] | None = None,
     command: list[str] | None = None,
     scheduler_cfg: dict[str, Any] | None = None,
+    declared: bool = False,
+    private_tree: bool = False,
 ) -> list[Device]:
     """Static preference-ordered list of candidate devices.
 
@@ -100,6 +102,10 @@ def order_devices(
     then the configured ``[scheduler]`` primary and fallback, then any remaining
     enabled non-controller devices as a last resort.
     Reachability and load are evaluated later by the caller, walking this order.
+
+    A ``declared`` run also reaches devices whose ``automatic_placement`` is
+    ``"declared"``. When it works in a ``private_tree`` too, this controller joins as the
+    last candidate: admission keeps its reserve free, and no project tree is shared.
     """
     if target and target != "auto":
         device = devices.get(target)
@@ -114,7 +120,8 @@ def order_devices(
     # an explicit-only device must never become an auto candidate.
     enabled = {
         name: d for name, d in devices.items()
-        if d.enabled and getattr(d, "automatic_placement", True)
+        if d.enabled and (d.automatic_placement is True
+                          or declared and d.automatic_placement == "declared")
     }
 
     sched = scheduler_cfg or {}
@@ -145,11 +152,25 @@ def order_devices(
     # this scheduler has neither. The two roots come from separate configuration surfaces,
     # so a hostname match alone cannot establish that reconcile would operate on one tree.
     # An explicit target returned above remains allowed because naming it is deliberate.
+    # A private tree has no such overlap: the run never touches the shared project tree.
+    here = [device for device in result if is_self(device) and device.kind != "local-sim"]
     result = [device for device in result if not is_self(device)]
+    if declared and private_tree:
+        result += here
 
     if not result:
         raise SchedulingError("No safe auto-routing candidates configured")
     return result
+
+
+def rank_by_speed(devices: list[Device], estimates: dict[str, float]) -> list[Device]:
+    """``devices`` with an estimated round trip first, fastest first; the rest keep their
+    order after them. This controller, wherever it is listed, stays last."""
+    def rank(item: tuple[int, Device]) -> tuple[bool, float, int]:
+        index, device = item
+        return is_self(device), estimates.get(device.name, float("inf")), index
+
+    return [device for _, device in sorted(enumerate(devices), key=rank)]
 
 
 def choose_device(

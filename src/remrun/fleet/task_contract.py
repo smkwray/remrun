@@ -959,7 +959,7 @@ def task_routes_document(specs: Any, devices: Any) -> dict[str, Any]:
                 spec, device_name,
                 device_exists=device_config is not None,
                 device_enabled=enabled,
-                device_automatic=getattr(device_config, "automatic_placement", True),
+                device_automatic=getattr(device_config, "automatic_placement", True) is True,
             )
             value_map = accepted_closed_option_values(spec, device_name)
             routes.append({

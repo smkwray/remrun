@@ -63,8 +63,27 @@ def test_device_automatic_placement_defaults_true_and_is_closed_boolean() -> Non
     assert _device().automatic_placement is True
     assert _device(automatic_placement=False).automatic_placement is False
 
+    assert _device(automatic_placement="declared").automatic_placement == "declared"
+
     with pytest.raises(ValueError, match="automatic_placement must be a boolean"):
         _device(automatic_placement="false")
+
+
+def test_a_device_for_declared_runs_takes_no_automatic_fleet_task() -> None:
+    # "declared" is a truthy string, and fleet tasks declare nothing.
+    from remrun.fleet.probes import build_snapshot
+
+    device = _device(automatic_placement="declared", enabled=False)
+    assert build_snapshot(device, None, {}).automatic_placement is False
+
+
+@pytest.mark.parametrize("value", [-1, 20, True, "10", 1.5])
+def test_nice_is_a_bounded_posix_setting(value) -> None:
+    assert _device(nice=10).nice == 10
+    with pytest.raises(ValueError, match="nice must be"):
+        _device(nice=value)
+    with pytest.raises(ValueError, match="only to POSIX"):
+        _device(nice=10, os="windows")
 
 
 def test_load_config_rejects_non_boolean_explicit_run_flag(tmp_path: Path) -> None:

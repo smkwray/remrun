@@ -270,6 +270,60 @@ def test_auto_runs_on_the_first_candidate_that_grants(admitted, monkeypatch, cap
     assert admitted["ledger"].status(request_id)["device"] == "OTHER"
 
 
+def _learned(env: dict, seconds: dict[str, float]) -> None:
+    from remrun.profile import update_profile
+
+    for device, value in seconds.items():
+        update_profile(env["state"], "proj1", "python", device,
+                       exec_s=value, trip_s=value, now="2026-01-01T00:00:00Z")
+
+
+def test_auto_prefers_the_device_that_runs_this_command_fastest(admitted, monkeypatch, capsys):
+    # TEST is first in the configured order and idle, but this command takes three times
+    # as long there. Configuration order used to win whatever had been measured.
+    from test_durable_run import _ranked_fakes
+
+    monkeypatch.setattr(cli, "command_key", lambda _command: "python")
+    _learned(admitted, {"TEST": 900.0, "OTHER": 300.0})
+    transports = _ranked_fakes(monkeypatch)
+    assert main(["run", "--auto", "--cpu", "4", "--", sys.executable, "-c", WRITE_RAN]) \
+        == EXIT_OK
+    assert transports["OTHER"].exec_calls >= 1 and transports["TEST"].exec_calls == 0
+    assert 'placement order=["OTHER", "TEST"]' in capsys.readouterr().err
+
+
+def test_auto_moves_to_whichever_device_frees_first(admitted, monkeypatch):
+    from test_durable_run import _ranked_fakes
+
+    for device in ("TEST", "OTHER"):
+        _hold(admitted["ledger"], device)
+    transports = _ranked_fakes(monkeypatch)
+    monkeypatch.setattr(admission, "_sleep",
+                        lambda _seconds: admitted["ledger"].release("holder-OTHER"))
+    assert main(["run", "--auto", "--cpu", "4", "--admission-wait", "60",
+                 "--", sys.executable, "-c", WRITE_RAN]) == EXIT_OK
+    assert transports["OTHER"].exec_calls >= 1 and transports["TEST"].exec_calls == 0
+    assert [item["request_id"] for item in admitted["ledger"].list_requests()] == ["holder-TEST"]
+
+
+def test_a_busy_fleet_never_pushes_a_run_onto_a_device_its_owner_is_using(
+    admitted, monkeypatch,
+):
+    # OTHER is full and TEST has room, but its owner is there: wait for OTHER.
+    from remrun.presence import PresencePolicy
+    from test_durable_run import _ranked_fakes
+
+    _hold(admitted["ledger"], "OTHER")
+    transports = _ranked_fakes(monkeypatch)
+    monkeypatch.setattr(PresencePolicy, "window_end", lambda _self, name, now: (
+        now if name == "TEST" else None))
+    monkeypatch.setattr(admission, "_sleep",
+                        lambda _seconds: admitted["ledger"].release("holder-OTHER"))
+    assert main(["run", "--auto", "--cpu", "4", "--admission-wait", "60",
+                 "--", sys.executable, "-c", WRITE_RAN]) == EXIT_OK
+    assert transports["OTHER"].exec_calls >= 1 and transports["TEST"].exec_calls == 0
+
+
 class _Receiver:
     """The coordinator's end of the transport. Each forwarded `remrun admit` call runs in
     this process through the real receiving `cli.main`, with the receiver's own config,

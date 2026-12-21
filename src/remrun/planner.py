@@ -92,11 +92,13 @@ def make_run_plan(
     inputs: list[str] | tuple[str, ...] = (),
     setup_only: bool = False,
     literal_outputs: bool = False,
+    declared: bool = False,
 ) -> RunPlan:
     """Plan one run. ``setup_only`` is `remrun bootstrap`: a commit run with no command,
     so it declares no outputs. ``literal_outputs`` rebuilds a durable commit run saved
     before its output scope was: each output covers only what it names, and only a
-    ``dir/`` output is refused for what a global exclude matches inside it."""
+    ``dir/`` output is refused for what a global exclude matches inside it. ``declared``
+    says the run takes a turn from admission, which widens where ``--auto`` may go."""
     mode = _transfer_mode(config, transfer_mode)
     verify_paths = tuple(dict.fromkeys(_verify_path(path) for path in verify))
     output_paths = tuple(
@@ -150,6 +152,7 @@ def make_run_plan(
     candidates = order_devices(
         config.devices, target_name, project_config=project_config, command=command,
         scheduler_cfg=scheduler_config(config),
+        declared=declared, private_tree=mode == "commit",
     )
     if mode != "safe" and workload is not None:
         raise ValueError(

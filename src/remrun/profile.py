@@ -18,6 +18,7 @@ import math
 import os
 import re
 import shlex
+import statistics
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -516,6 +517,37 @@ def target_rss_mb(prediction: dict | None, device: str) -> float | None:
     if not prediction:
         return None
     return prediction.get("rss_by_device", {}).get(device, prediction.get("rss_mb"))
+
+
+def estimate_trips(profiles: dict, project_id: str, key: str) -> dict[str, float]:
+    """Estimated seconds a job takes on each device this project has run on.
+
+    A device that ran this command key has its own measured time. Any other is estimated
+    from how it compared with the rest on the project's other commands: its pace is the
+    median, over the commands measured on it and at least one more device, of its time
+    against that command's geometric mean. A new command has only paces, so its values
+    rank devices but are not seconds. Devices with nothing to go on are left out.
+    """
+    def times(node: str) -> dict[str, float]:
+        rows = _devmap(profiles, project_id, node)
+        found = {name: row.get("trip_s") or row.get("exec_s")
+                 for name, row in rows.items() if name != LOCAL_DEVICE}
+        return {name: float(value) for name, value in found.items() if value and value > 0}
+
+    ratios: dict[str, list[float]] = {}
+    for node in profiles.get(project_id) or {}:
+        row = times(node)
+        if len(row) > 1:
+            middle = statistics.geometric_mean(row.values())
+            for name, value in row.items():
+                ratios.setdefault(name, []).append(value / middle)
+    pace = {name: statistics.median(values) for name, values in ratios.items()}
+    measured = times(key)
+    scale = [value / pace[name] for name, value in measured.items() if name in pace]
+    unit = statistics.median(scale) if scale else 1.0
+    if measured and not scale:
+        return measured
+    return {name: value * unit for name, value in pace.items()} | measured
 
 
 def recommend_offload(profiles: dict, project_id: str, key: str, *,

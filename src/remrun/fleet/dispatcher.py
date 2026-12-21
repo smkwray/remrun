@@ -1135,7 +1135,7 @@ def _reclaim_marginal_devices(config: RemrunConfig, groups: list[dict[str, Any]]
             route_status, _route_reason = adapters.route_eligibility(
                 head, name,
                 device_enabled=dev.enabled,
-                device_automatic=getattr(dev, "automatic_placement", True),
+                device_automatic=getattr(dev, "automatic_placement", True) is True,
                 allow_explicit_only=(head.force_device == name),
             )
             if route_status != "eligible":

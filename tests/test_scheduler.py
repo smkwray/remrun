@@ -2,7 +2,8 @@
 import pytest
 
 from remrun.models import Device
-from remrun.scheduler import SchedulingError, order_devices, pick_by_load
+from remrun.profile import estimate_trips
+from remrun.scheduler import SchedulingError, order_devices, pick_by_load, rank_by_speed
 
 
 def _dev(name, **kw):
@@ -233,3 +234,60 @@ def test_pick_unknown_load_keeps_primary():
     devs = _devices()
     d, reason = pick_by_load([(devs["MACBOX"], None), (devs["WINBOX"], 5.0)], SCHED)
     assert (d.name, reason) == ("MACBOX", "auto")  # primary load unknown -> don't move
+
+
+def _named(devices):
+    return [device.name for device in devices]
+
+
+def test_a_device_for_declared_runs_only_is_offered_to_no_other_run():
+    # Nothing checks an undeclared run's memory against a shared-memory device, so it
+    # must not land there; a declared one waits until the device has room for it.
+    devices = {"WINBOX": _dev("WINBOX"),
+               "SHARED": _dev("SHARED", automatic_placement="declared")}
+    order = {"primary": "SHARED", "fallback": ["WINBOX"]}
+    assert _named(order_devices(devices, "auto", scheduler_cfg=order)) == ["WINBOX"]
+    assert _named(order_devices(devices, "auto", scheduler_cfg=order, declared=True)) == [
+        "SHARED", "WINBOX"]
+
+
+def test_this_controller_is_only_ever_the_last_resort_for_a_private_tree(monkeypatch):
+    # Its owner is using it, so it is worth having but never worth preferring. Any other
+    # transfer mode shares the project tree with the run, so it stays out.
+    monkeypatch.setattr("remrun.scheduler.socket.gethostname", lambda: "macbox.local")
+    devices = {"MACBOX": _dev("MACBOX"), "WINBOX": _dev("WINBOX")}
+
+    def order(**flags):
+        return order_devices(devices, "auto", scheduler_cfg=SCHED, **flags)
+
+    assert _named(order()) == _named(order(declared=True)) == ["WINBOX"]
+    assert _named(order(private_tree=True)) == ["WINBOX"]
+    here_last = order(declared=True, private_tree=True)
+    assert _named(here_last) == ["WINBOX", "MACBOX"]
+    # Not even when it is the fastest.
+    assert _named(rank_by_speed(here_last, {"MACBOX": 1.0, "WINBOX": 900.0})) == [
+        "WINBOX", "MACBOX"]
+
+
+def test_measured_devices_rank_by_time_and_unmeasured_keep_their_order_after_them():
+    devices = [_dev(name) for name in ("NEW-A", "SLOW", "NEW-B", "FAST")]
+    assert _named(rank_by_speed(devices, {"SLOW": 900.0, "FAST": 300.0})) == [
+        "FAST", "SLOW", "NEW-A", "NEW-B"]
+    assert _named(rank_by_speed(devices, {})) == ["NEW-A", "SLOW", "NEW-B", "FAST"]
+
+
+def test_a_new_command_is_placed_by_how_devices_compared_on_the_projects_others():
+    rows = {"FAST": 100.0, "SLOW": 300.0}
+    profiles = {"proj": {
+        "a": {name: {"trip_s": value} for name, value in rows.items()},
+        "b": {name: {"exec_s": value * 10, "trip_s": None} for name, value in rows.items()},
+        "local-only": {"LOCAL": {"trip_s": 1.0}},
+        "seen-on-slow": {"SLOW": {"trip_s": 60.0}, "LOCAL": {"trip_s": 1.0}},
+    }}
+    unseen = estimate_trips(profiles, "proj", "never-run")
+    assert set(unseen) == {"FAST", "SLOW"} and unseen["FAST"] < unseen["SLOW"]
+    # Measured somewhere: that time stands, and scales the others into seconds.
+    seen = estimate_trips(profiles, "proj", "seen-on-slow")
+    assert seen["SLOW"] == 60.0 and seen["FAST"] == pytest.approx(20.0)
+    assert estimate_trips(profiles, "proj", "a") == pytest.approx(rows)
+    assert estimate_trips({}, "proj", "a") == {}

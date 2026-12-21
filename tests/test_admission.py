@@ -33,6 +33,7 @@ from remrun.resource_envelope import (
 )
 from remrun.resource_probe import ResourceSnapshot, unavailable_snapshot
 from remrun.state import default_state_root
+from remrun.transport import ExecResult, TransportError
 
 GIB = 1024**3
 SETTLE = 60.0
@@ -573,6 +574,136 @@ def test_auto_takes_the_first_candidate_that_grants_and_withdraws_the_rest(
                          keep_waiting=True, clock=clock)
     assert (queued["request_id"], queued["state"]) == ("run-2", "waiting")
     assert ledger.status("run-3")["state"] == "cancelled"
+
+
+def test_a_passing_request_keeps_its_turn_without_holding_up_the_queue(ledger, clock) -> None:
+    # A run waiting on several devices would otherwise block the head of every queue at
+    # once: a 14-core job would idle four devices to start on one.
+    ledger.acquire(request("running", "alpha", cpu=10), facts(clock))
+    big = request("big", "beta", cpu=14, passing=True)
+    assert ledger.acquire(big, facts(clock))["state"] == "waiting"
+    small = ledger.acquire(request("small", "gamma", cpu=4), facts(clock))
+    assert small["state"] == "granted"
+    assert small["promotion"]["blocked"]["request_id"] == "big"
+
+    # It is still first in line, and replaying it firmly makes the rest wait again.
+    ledger.release("small")
+    assert ledger.acquire(replace(big, passing=False), facts(clock))["state"] == "waiting"
+    assert ledger.acquire(request("later", "delta", cpu=1), facts(clock))["state"] == "waiting"
+    ledger.release("running")
+    assert ledger.promote("macbox", facts(clock))["granted"][0] == "big"
+
+
+def test_auto_waits_on_every_device_and_takes_the_first_that_frees(
+    ledger, clock, monkeypatch,
+) -> None:
+    # The run used to pin itself to one full device while another one went idle.
+    for device in ("macbox", "winbox", "tuxbox"):
+        ledger.acquire(request(f"full-{device}", "alpha", cpu=16, device=device),
+                       facts(clock, device=device))
+    client = LedgerClient(ledger, clock)
+    seen: list[list[bool]] = []
+
+    def sleep(seconds: float) -> None:
+        clock.now += seconds
+        mine = [item for item in ledger.list_requests() if item["root_project"] == "beta"]
+        seen.append([item["passing"] for item in sorted(mine, key=lambda doc: doc["request_id"])])
+        if len(seen) == 3:
+            ledger.release("full-tuxbox")
+
+    monkeypatch.setattr(admission, "_sleep", sleep)
+    reports: list[dict] = []
+    candidates = [request(f"run-{index}", "beta", cpu=4, device=device)
+                  for index, device in enumerate(("macbox", "winbox", "tuxbox"))]
+    document = admit_first(client, candidates, wait_seconds=600, report=reports.append,
+                           unresolved=_no_unresolved, clock=clock)
+
+    assert (document["device"], document["state"]) == ("tuxbox", "granted")
+    # It holds up one queue at most: firm on its first choice, passing on the others.
+    assert seen[-1] == [False, True, True]
+    assert reports[0]["device"] == "macbox" and reports[0]["also_on"] == ["winbox", "tuxbox"]
+    assert [ledger.status(f"run-{index}")["state"] for index in (0, 1)] == ["cancelled"] * 2
+
+
+def test_auto_waits_on_where_a_job_fits_when_its_first_choice_is_too_small(
+    ledger, clock, monkeypatch,
+) -> None:
+    # A device whose whole budget is too small ends the request; the run waits elsewhere.
+    ledger.acquire(request("full", "alpha", cpu=16, device="winbox"),
+                   facts(clock, device="winbox"))
+
+    class Sized(LedgerClient):
+        def acquire(self, item):  # noqa: ANN001, ANN201
+            size = 2 if item.device == "macbox" else 16
+            return self.ledger.acquire(item, facts(clock, cpu=size, device=item.device))
+
+    def sleep(seconds: float) -> None:
+        clock.now += seconds
+        ledger.release("full")
+
+    monkeypatch.setattr(admission, "_sleep", sleep)
+    document = admit_first(
+        Sized(ledger, clock),
+        [request("run-0", "beta", cpu=4), request("run-1", "beta", cpu=4, device="winbox")],
+        wait_seconds=600, report=lambda _doc: None, unresolved=_no_unresolved, clock=clock)
+    assert (document["request_id"], document["state"]) == ("run-1", "granted")
+
+
+def test_a_shut_start_gate_grants_nothing_and_opens_by_itself(ledger, clock) -> None:
+    # An overheating device has free cores; only the gate knows not to use them.
+    hot = replace(facts(clock), gate="start gate shut: 91 is not below 85")
+    waiting = ledger.acquire(request("job", "alpha", cpu=1), hot)
+    assert waiting["state"] == "waiting"
+    assert waiting["promotion"]["blocked"]["reason"] == "start_gate"
+    assert ledger.acquire(request("job", "alpha", cpu=1), facts(clock))["state"] == "granted"
+
+
+@pytest.mark.parametrize(("code", "output", "shut"), [
+    (0, "\x1b[32mtemp_c : \x1b[0m84.9", ""),
+    (0, "temp_c : 85", "start gate shut: 85 is not below 85"),
+    (0, "sensor offline", "start gate unreadable"),
+    (3, "temp_c : 20", "start gate unreadable"),
+    (None, "", "start gate unreadable: link down"),
+])
+def test_a_start_gate_that_cannot_be_read_is_shut(code, output, shut) -> None:
+    class Target:
+        def exec_control(self, command, _cwd, *, timeout):  # noqa: ANN001, ANN202
+            assert command == ["sensors"] and timeout > 0
+            if code is None:
+                raise TransportError("link down")
+            return ExecResult(code, output, "")
+
+    gate = admission._StartGate.parse(_gated({"command": ["sensors"], "max": 85,
+                                              "pattern": r"temp_c\s*:\s*([0-9.]+)"}))
+    problem = gate.problem(Target())
+    assert problem.startswith(shut) and bool(problem) == bool(shut)
+
+
+@pytest.mark.parametrize("broken", [
+    {"command": []}, {"command": "sensors"}, {"pattern": "temp"}, {"pattern": "("},
+    {"max": "85"}, {"max": True}, {"extra": 1},
+])
+def test_a_malformed_start_gate_fails_loud(broken) -> None:
+    gate = {"command": ["sensors"], "pattern": "([0-9]+)", "max": 85, **broken}
+    with pytest.raises(AdmissionError, match="start_gate"):
+        admission._StartGate.parse(_gated(gate))
+
+
+def _gated(gate: dict) -> Device:
+    return Device.from_mapping("macbox", {"start_gate": gate})
+
+
+def test_a_ledger_from_before_passing_requests_keeps_its_grants(tmp_path, clock) -> None:
+    # Upgrading must not drop what running jobs hold, nor open a second ledger.
+    with AdmissionLedger(tmp_path, settle_seconds=SETTLE, wait_ttl_seconds=TTL,
+                         clock=clock) as old:
+        old.acquire(request("held", "alpha", cpu=16), facts(clock))
+        old._db.execute("ALTER TABLE requests DROP COLUMN passing")
+    with AdmissionLedger(tmp_path, settle_seconds=SETTLE, wait_ttl_seconds=TTL,
+                         clock=clock) as opened:
+        held = opened.status("held")
+        assert (held["state"], held["passing"]) == ("granted", False)
+        assert opened.acquire(request("next", "beta", cpu=1), facts(clock))["state"] == "waiting"
 
 
 def test_admission_settings_are_required_and_shipped(tmp_path: Path) -> None:

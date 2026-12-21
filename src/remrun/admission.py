@@ -15,12 +15,16 @@ Waiting requests on a device are ordered by:
 3. enqueue sequence.
 
 Promotion grants the head while it fits and stops at the first request that does not.
-Nothing behind a blocked head is granted, so new small jobs cannot starve it.
+Nothing behind a blocked head is granted, so new small jobs cannot starve it. The one
+exception is a *passing* request: it keeps its turn, but while it does not fit, the
+requests behind it are still considered. A run that will go to whichever device has room
+first waits firmly on one and passing on the rest, so it never holds up several at once.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -58,6 +62,8 @@ REQUEST_SCHEMA = "remrun.admission-request"
 WAIT_POLL_SECONDS = 10.0
 # A coordinator answers one `remrun admit` call, including its own probe, within this.
 REMOTE_TIMEOUT_SECONDS = 120.0
+GATE_TIMEOUT_SECONDS = 30.0
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 # Set on calls forwarded to the coordinator, which must answer them from its own ledger.
 FORWARDED_ENV = "REMRUN_ADMISSION_FORWARDED"
 _CLASSES = ("protected", "device_bound", "critical", "normal")
@@ -85,7 +91,8 @@ _SCHEMA = (
         heartbeat_at REAL NOT NULL,
         granted_at REAL,
         ended_at REAL,
-        end_reason TEXT
+        end_reason TEXT,
+        passing INTEGER NOT NULL DEFAULT 0
     )""",
     "CREATE INDEX requests_device_state ON requests(device, state)",
     # The root project's most recent grant on each device, as a ledger-wide sequence.
@@ -134,6 +141,7 @@ class DeviceFacts:
     offer_cpu_cores: int | None
     offer_ram_mib: int | None
     detail: str = ""
+    gate: str = ""  # why the device's start_gate is shut; "" when it is open or absent
 
     @property
     def known(self) -> bool:
@@ -149,6 +157,7 @@ class DeviceFacts:
             "budget": {"cpu_cores": self.budget_cpu_cores, "ram_mib": self.budget_ram_mib},
             "offer": {"cpu_cores": self.offer_cpu_cores, "ram_mib": self.offer_ram_mib},
             "detail": self.detail,
+            "gate": self.gate,
         }
 
 
@@ -185,7 +194,9 @@ def facts_from_snapshot(
 def probe_device_facts(device: Device, *, clock: Callable[[], float] = time.time) -> DeviceFacts:
     """Probe one device now. A malformed resource_policy raises; a failed probe is unknown."""
     policy = parse_device_resource_policy(device.resource_policy)
+    gate = _StartGate.parse(device) if device.start_gate else None
     observed_at = clock()
+    shut = ""
     if isinstance(policy, MissingResourcePolicy):
         snapshot = unavailable_snapshot(
             "unavailable", "device resource_policy is missing; live probe was not attempted",
@@ -195,12 +206,62 @@ def probe_device_facts(device: Device, *, clock: Callable[[], float] = time.time
         # keep it outside the arbitrary-command memory guard handshake.
         transport = make_transport(replace(device, memory_guard=None))
         snapshot = probe_target_resources(transport, device, timeout_sec=policy.probe_timeout_sec)
-    return facts_from_snapshot(device.name, snapshot, policy, observed_at=observed_at)
+        if gate is not None and snapshot.status == "ok":
+            shut = gate.problem(transport)
+    facts = facts_from_snapshot(device.name, snapshot, policy, observed_at=observed_at)
+    return replace(facts, gate=shut)
+
+
+@dataclass(frozen=True)
+class _StartGate:
+    """A device's ``start_gate``: a command there whose output carries one number that must
+    stay below ``max`` for new work to start, such as a temperature."""
+
+    command: tuple[str, ...]
+    pattern: re.Pattern[str]
+    max: float
+
+    @classmethod
+    def parse(cls, device: Device) -> _StartGate:
+        raw, where = device.start_gate, f"device {device.name!r} start_gate"
+        if set(raw) != {"command", "pattern", "max"}:
+            raise AdmissionError(f"{where} must set exactly command, pattern and max")
+        command, limit = raw["command"], raw["max"]
+        if not (isinstance(command, list) and command
+                and all(isinstance(token, str) and token for token in command)):
+            raise AdmissionError(f"{where}.command must be a list of words")
+        if isinstance(limit, bool) or not isinstance(limit, (int, float)):
+            raise AdmissionError(f"{where}.max must be a number")
+        try:
+            pattern = re.compile(raw["pattern"])
+        except (re.error, TypeError) as exc:
+            raise AdmissionError(f"{where}.pattern is not a regular expression: {exc}") from exc
+        if pattern.groups != 1:
+            raise AdmissionError(f"{where}.pattern must have exactly one group, the number")
+        return cls(tuple(command), pattern, float(limit))
+
+    def problem(self, transport: BaseTransport) -> str:
+        """Why the gate is shut, or "". A reading that cannot be had never opens it."""
+        try:
+            result = transport.exec_control(
+                list(self.command), "~", timeout=GATE_TIMEOUT_SECONDS)
+        except (TransportError, OSError) as exc:
+            return f"start gate unreadable: {exc}"
+        text = _ANSI_RE.sub("", result.stdout or "")
+        match = self.pattern.search(text)
+        try:
+            value = float(match.group(1)) if match and result.exit_code == 0 else math.nan
+        except ValueError:
+            value = math.nan
+        if math.isnan(value):
+            return f"start gate unreadable: exit {result.exit_code}, no number in its output"
+        return "" if value < self.max else f"start gate shut: {value:g} is not below {self.max:g}"
 
 
 @dataclass(frozen=True)
 class AdmissionRequest:
-    """What one caller wants on one device. Everything but ``request_id`` is its digest."""
+    """What one caller wants on one device. Its digest covers everything but
+    ``request_id`` and ``passing``, which says only how it waits and may change."""
 
     request_id: str
     device: str
@@ -213,6 +274,7 @@ class AdmissionRequest:
     keys: tuple[str, ...] = ()
     device_bound: bool = False
     critical: bool = False
+    passing: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.request_id, str) or not _REQUEST_ID_RE.fullmatch(self.request_id):
@@ -237,7 +299,7 @@ class AdmissionRequest:
         if len(set(keys)) != len(keys):
             raise AdmissionError("duplicate resource key")
         object.__setattr__(self, "keys", tuple(sorted(keys)))
-        for name in ("device_bound", "critical"):
+        for name in ("device_bound", "critical", "passing"):
             if not isinstance(getattr(self, name), bool):
                 raise AdmissionError(f"{name} must be a boolean")
 
@@ -303,7 +365,8 @@ class AdmissionLedger:
                 raise _conflict(request)
             elif row["state"] == "waiting":
                 self._db.execute(
-                    "UPDATE requests SET heartbeat_at=? WHERE seq=?", (now, row["seq"])
+                    "UPDATE requests SET heartbeat_at=?, passing=? WHERE seq=?",
+                    (now, int(request.passing), row["seq"]),
                 )
             promotion = self._promote(request.device, facts, now)
             document = self._document(self._get(request.request_id))
@@ -408,14 +471,15 @@ class AdmissionLedger:
         self._db.execute(
             "INSERT INTO requests (request_id,digest,device,root_project,logical_thread,"
             "owner_thread,label,cpu_cores,ram_mib,keys_json,device_bound,critical,state,"
-            "created_at,heartbeat_at,ended_at,end_reason) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "created_at,heartbeat_at,ended_at,end_reason,passing) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 request.request_id, request.digest, request.device, request.root_project,
                 request.logical_thread, request.owner_thread, request.label,
                 request.cpu_cores, request.ram_mib, json.dumps(list(request.keys)),
                 int(request.device_bound), int(request.critical),
                 "cancelled" if ended else "waiting", now, now, now if ended else None, ended,
+                int(request.passing),
             ),
         )
 
@@ -464,17 +528,27 @@ class AdmissionLedger:
             )
         granted: list[str] = []
         blocked = None
-        while order := self._order(device):
-            head = order[0]
-            if facts.known:
+        waiting = self._order(device)
+        while waiting:
+            head = waiting.pop(0)
+            if facts.gate:
+                reason, detail = "start_gate", facts.gate
+            elif facts.known:
                 reason, detail = self._misfit(head, self._granted(device), facts)
             else:
                 reason, detail = "facts_unknown", facts.detail
-            if reason:
-                blocked = {"request_id": head["request_id"], "reason": reason, "detail": detail}
+            if not reason:
+                self._grant(head, waiting, device, now)
+                granted.append(head["request_id"])
+                # A grant changes who was served last, and leaves less room, never more:
+                # requests already passed over stay blocked.
+                waiting = [row for row in self._order(device)
+                           if row["seq"] in {item["seq"] for item in waiting}]
+                continue
+            blocked = blocked or {"request_id": head["request_id"], "reason": reason,
+                                  "detail": detail}
+            if not head["passing"]:
                 break
-            self._grant(head, order[1:], device, now)
-            granted.append(head["request_id"])
         return {"facts": facts.document(), "granted": granted, "blocked": blocked}
 
     def _misfit(
@@ -548,6 +622,7 @@ class AdmissionLedger:
             "keys": json.loads(row["keys_json"]),
             "device_bound": bool(row["device_bound"]),
             "critical": bool(row["critical"]),
+            "passing": bool(row["passing"]),
             "class": _CLASSES[_rank(row)],
             "bypassed": row["bypassed"],
             "enqueued_seq": row["seq"],
@@ -852,6 +927,7 @@ def _request_argv(request: AdmissionRequest) -> list[str]:
         *[f"--key={key}" for key in request.keys],
         *(["--device-bound"] if request.device_bound else []),
         *(["--critical"] if request.critical else []),
+        *(["--passing"] if request.passing else []),
     ]
 
 
@@ -867,14 +943,19 @@ def admit_first(
     hold: bool = False,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """Acquire each request in order and keep the first granted at once; if none is,
-    keep the first still queued on a device whose capacity is known (else the first
-    queued) and replay it, refreshing its heartbeat, until granted or ``wait_seconds``
-    pass. ``report`` sees the kept request each time its place in the queue changes.
+    """Get one of ``requests``, which name different devices in order of preference.
 
-    Each request is recorded before its acquire is sent, so one whose reply was lost is
-    still withdrawn by its exact identity, and a late acquire then lands cancelled. A
-    request id that names someone else's request is never withdrawn. Every other request
+    Each is asked for in order, and the first granted at once is kept. If none is, the run
+    waits on all of them: firmly on the first whose device's capacity is known (else the
+    first), and passing on the rest, so it holds up at most one queue. Every poll replays
+    them in order, refreshing their heartbeats, until one is granted or ``wait_seconds``
+    pass. ``report`` sees the firm request each time its place in the queue changes, with
+    the other devices it is waiting on under ``also_on``.
+
+    With ``hold``, each request is recorded as this process's (``AdmissionClient.hold``)
+    before it is sent, so a sweep ends it should the process be killed. One whose reply
+    was lost is withdrawn by its exact identity, and a late acquire then lands cancelled.
+    A request id that names someone else's request is never withdrawn. Every other request
     made here is withdrawn, as is every one on an error or interrupt; ``unresolved`` is
     given the ids whose withdrawal could not be confirmed (see ``_withdraw_all``).
 
@@ -885,45 +966,65 @@ def admit_first(
     if not requests:
         raise AdmissionError("no admission request to make")
     made: list[AdmissionRequest] = []
-    try:
-        documents: list[dict[str, Any]] = []
-        for request in requests:
-            if hold:
-                client.hold(request)
-            made.append(request)
+    documents: dict[str, dict[str, Any]] = {}
+
+    def first_granted(batch: list[AdmissionRequest]) -> AdmissionRequest | None:
+        for request in batch:
+            if request.request_id not in documents:
+                if hold:
+                    client.hold(request)
+                made.append(request)
             try:
-                documents.append(client.acquire(request))
+                document = client.acquire(request)
             except AdmissionConflict:
-                made.pop()  # that id is someone else's request
+                made[:] = [item for item in made if item.request_id != request.request_id]
                 raise
-            if documents[-1]["state"] == "granted":
-                break
-        queued = [doc for doc in documents if doc["state"] == "waiting"]
-        known = [doc for doc in queued if doc.get("promotion", {}).get("facts", {}).get("known")]
-        document = next(
-            (doc for doc in documents if doc["state"] == "granted"),
-            (known or queued or documents)[0],
-        )
-        kept = next(item for item in made if item.request_id == document["request_id"])
-        _withdraw_all(client, [item for item in made if item is not kept], unresolved)
-        made = [kept]
+            documents[request.request_id] = document
+            if document["state"] == "granted":
+                return request
+        return None
+
+    def state(request: AdmissionRequest) -> str:
+        return documents[request.request_id]["state"]
+
+    try:
+        several = len(requests) > 1
+        kept = first_granted(
+            [replace(item, passing=True) for item in requests] if several else requests)
         deadline = clock() + wait_seconds
-        seen = None
-        while document["state"] == "waiting":
+        firm = seen = None
+        while kept is None:
+            queued = [item for item in made if state(item) == "waiting"]
+            if not queued:
+                kept = made[0]  # every device ended it, such as one too large for each
+                break
+            if firm not in {item.request_id for item in queued}:
+                known = [item for item in queued if documents[item.request_id].get(
+                    "promotion", {}).get("facts", {}).get("known")]
+                firm = (known or queued)[0].request_id
+            if several:
+                queued = [replace(item, passing=item.request_id != firm) for item in queued]
+            document = documents[firm]
             remaining = deadline - clock()
             if remaining <= 0:
                 if keep_waiting:
+                    kept = next(item for item in queued if item.request_id == firm)
                     break
-                _withdraw_all(client, [kept], unresolved)
-                made = []
+                pending, made = made, []
+                _withdraw_all(client, pending, unresolved)
                 raise AdmissionTimeout(document)
-            place = (document["position"], document["ahead"],
+            also_on = [item.device for item in queued if item.request_id != firm]
+            place = (document["position"], document["ahead"], also_on,
                      (document.get("promotion", {}).get("blocked") or {}).get("reason"))
             if place != seen:
-                report(document)
+                report({**document, "also_on": also_on})
                 seen = place
             _sleep(min(client.poll_seconds, remaining))
-            document = client.acquire(kept)
+            kept = first_granted(queued)
+        _withdraw_all(client, [item for item in made if item.request_id != kept.request_id],
+                      unresolved)
+        made = [kept]
+        document = documents[kept.request_id]
         if document["state"] == "granted" and on_grant is not None:
             # Hand the grant to its run while interrupt cleanup still owns the request.
             on_grant(kept)
@@ -1090,6 +1191,11 @@ def _connect(path: Path) -> sqlite3.Connection:
             for statement in _SCHEMA:
                 conn.execute(statement)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        elif version == SCHEMA_VERSION and "passing" not in {
+            row["name"] for row in conn.execute("PRAGMA table_info(requests)")
+        }:
+            # Added within version 1: older controllers read and write the table unchanged.
+            conn.execute("ALTER TABLE requests ADD COLUMN passing INTEGER NOT NULL DEFAULT 0")
         elif version != SCHEMA_VERSION:
             raise AdmissionError(
                 f"admission ledger schema {version} is not the supported {SCHEMA_VERSION}"

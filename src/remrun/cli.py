@@ -63,7 +63,7 @@ from .project import (
     ProjectDetectionError, detect_project, find_project_config, project_root_base,
 )
 from .profile import (
-    LOCAL_DEVICE, WorkloadObservation, command_key, device_profile, load_job_costs,
+    LOCAL_DEVICE, WorkloadObservation, command_key, device_profile, estimate_trips, load_job_costs,
     load_profiles, merge_job_costs, predict_job, profile_project_id,
     recommend_offload, target_rss_mb, update_profile, update_workload_profile,
 )
@@ -71,7 +71,7 @@ from .protocol import (
     build_capabilities_document, build_error_document, format_capabilities_human,
 )
 from .presence import PresencePolicy, load_presence, local_now
-from .scheduler import pick_by_load
+from .scheduler import pick_by_load, rank_by_speed
 from .reconcile import (
     checkout_refusal, completion_manifest, estimate_push, postrun_pullback, preflight_reconcile,
 )
@@ -713,6 +713,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="the work needs something only this device has")
         ap.add_argument("--critical", action="store_true",
                         help="the work is on a blocked critical path")
+        ap.add_argument("--passing", action="store_true",
+                        help="let requests behind this one start while it does not fit; for "
+                             "work also waiting on another device")
         ap.add_argument("--label", default="")
         ap.add_argument("--json", action="store_true")
     ap.add_argument("--request-id", required=True, help="the id the acquire used")
@@ -997,7 +1000,7 @@ def cmd_admit(args: argparse.Namespace, reporter: Reporter) -> int:
             root_project=args.project, owner_thread=args.thread,
             logical_thread=args.logical_thread, label=args.label, cpu_cores=args.cpu,
             ram_mib=args.ram_mib, keys=tuple(args.key), device_bound=args.device_bound,
-            critical=args.critical,
+            critical=args.critical, passing=args.passing,
         )
     if args.admit_command == "acquire":
         document = admit_first(
@@ -1050,12 +1053,18 @@ def _admission_place(document: dict) -> dict:
         "request_id": document["request_id"], "device": document["device"],
         "position": document["position"], "ahead": document["ahead"],
         "head_blocked": blocked.get("reason"),
+        **({"also_on": document["also_on"]} if document.get("also_on") else {}),
     }
 
 
 def _admission_line(document: dict) -> str:
     fields = [document["request_id"], document["state"], document["device"],
-              document["root_project"]]
+              document["root_project"], f"cpu={document['cpu_cores']}",
+              f"ram_gib={document['ram_mib'] / 1024:g}"]
+    if document["label"]:
+        fields.append(f"label={document['label']}")
+    since = document["granted_at"] if document["state"] == "granted" else document["created_at"]
+    fields.append(f"since={since}")
     if document["position"] is not None:
         fields.append(f"position={document['position']}")
         fields.append(f"ahead={','.join(document['ahead']) or '-'}")
@@ -1302,7 +1311,8 @@ def _plan_push_estimate(plan: RunPlan, transport) -> dict:
 def _resolve_targets(plan: RunPlan, target_name: str | None, sched: dict, reporter: Reporter,
                      prediction: dict | None = None, *, diagnostics: list[dict] | None = None,
                      check_git: bool = False, emit_events: bool = True,
-                     presence: PresencePolicy | None = None):
+                     presence: PresencePolicy | None = None,
+                     estimates: dict[str, float] | None = None):
     """Probe and rank once for both ``run`` and opt-in, read-only ``plan`` diagnostics.
 
     Returns ``[(device, transport, probe, reason), ...]``. Diagnostics only record
@@ -1311,6 +1321,12 @@ def _resolve_targets(plan: RunPlan, target_name: str | None, sched: dict, report
     A heavy job (predicted at least ``heavy_job_seconds``, or never measured) avoids a
     device inside an owner presence window whenever another reachable candidate exists;
     such a device stays a last resort, chosen with reason ``presence-fallback``.
+
+    ``estimates`` (a declared run's, from ``estimate_trips``) ranks an automatic run by
+    how long the job should take on each device instead of by load: admission probes a
+    device's live load itself and grants only what fits. All the devices returned are
+    then ones the run may wait on, so one in an owner window is among them only when
+    nothing else is reachable.
     """
     entries: dict[str, dict] = {}
     pred_dur = (prediction or {}).get("dur_s")
@@ -1390,7 +1406,7 @@ def _resolve_targets(plan: RunPlan, target_name: str | None, sched: dict, report
         return [(device, transport, probe, "explicit")]
 
     prefer_reachable = bool(sched.get("prefer_reachable_primary", True))
-    load_balance = bool(sched.get("load_balance", True))
+    load_balance = bool(sched.get("load_balance", True)) and estimates is None
     candidates = plan.candidates if prefer_reachable else plan.candidates[:1]
 
     # Job-cost-aware adjustments (advisory; only when a learned profile exists). Every
@@ -1462,6 +1478,18 @@ def _resolve_targets(plan: RunPlan, target_name: str | None, sched: dict, report
     # Owner-present devices leave the ranking while any other candidate is reachable.
     clear = [x for x in reachable if x[0].name not in owner_until]
     pool = clear or reachable
+    if estimates is not None:
+        ranked_all = rank_by_speed([x[0] for x in reachable], estimates)
+        order = [d for d in ranked_all if any(d is x[0] for x in pool)]
+        event("placement", order=[d.name for d in order],
+              estimated_s={d.name: round(estimates[d.name]) for d in order
+                           if d.name in estimates} or None)
+        reason = ("presence-fallback" if not clear
+                  else "auto" if order[0] is ranked_all[0] else "presence-avoided")
+        found = {x[0].name: x for x in pool}
+        return [(d, found[d.name][1], found[d.name][2],
+                 reason if d is order[0] or reason == "presence-fallback"
+                 else "auto-loadbalance") for d in order]
     ranked = [(d, busy) for (d, _t, _pr, busy) in pool]
     chosen_device, balance_reason = pick_by_load(ranked, sched)
     device, transport, probe, _busy = next(x for x in reachable if x[0] is chosen_device)
@@ -3210,6 +3238,7 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
         outputs=getattr(args, "output", None) or (),
         inputs=getattr(args, "input", None) or (),
         setup_only=setup_only,
+        declared=admission_fields is not None,
     )
     if setup_only and (plan.bootstrap is None or not plan.bootstrap.configured):
         raise ValueError(f"{plan.project.project_id} declares no enabled [run.bootstrap]")
@@ -3307,6 +3336,8 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
     selection = _resolve_targets(
         plan, target_name, sched, reporter, placement_prediction,
         presence=load_presence(config),
+        estimates=None if admission_fields is None else estimate_trips(
+            load_profiles(default_state_root()), profile_id, profile_key),
     )
     if getattr(args, "durable", False) and target_name == "auto":
         durable_selection = []

@@ -24,9 +24,16 @@ class Device:
     # Disabled devices remain excluded from automatic and fleet placement. This
     # opt-in only permits an explicitly named ordinary run/plan target.
     allow_explicit_run: bool = False
-    # Enabled devices may still be reserved for explicit jobs while they are
-    # being qualified or when they are unsuitable for general auto-placement.
-    automatic_placement: bool = True
+    # Whether `--auto` may choose the device: True, False, or "declared" for only the
+    # runs that declare what they need, which wait for room there (see admission).
+    automatic_placement: bool | str = True
+    # A check run on the device before admission grants anything there, as
+    # {command = [...], pattern = "regex with one number", max = N}: the number must stay
+    # below max. Raw here; admission validates it. Empty = no gate.
+    start_gate: dict[str, Any] = field(default_factory=dict)
+    # Scheduling niceness (0-19) for the commands remrun runs on a POSIX device, so its
+    # interactive user keeps priority. 0 = unchanged.
+    nice: int = 0
     # Register runs on this target in its active-job registry so `fleet jobs` can see
     # them. Declare it only after the target passes native-gates/fleet_jobs_native_gate.py.
     observe_jobs: bool = False
@@ -76,8 +83,12 @@ class Device:
     def __post_init__(self) -> None:
         if type(self.allow_explicit_run) is not bool:
             raise ValueError("allow_explicit_run must be a boolean")
-        if type(self.automatic_placement) is not bool:
-            raise ValueError("automatic_placement must be a boolean")
+        if type(self.automatic_placement) is not bool and self.automatic_placement != "declared":
+            raise ValueError('automatic_placement must be a boolean or "declared"')
+        if type(self.nice) is not int or not 0 <= self.nice <= 19:
+            raise ValueError("nice must be an integer from 0 to 19")
+        if self.nice and self.os.lower().startswith("win"):
+            raise ValueError("nice applies only to POSIX devices")
         if type(self.observe_jobs) is not bool:
             raise ValueError("observe_jobs must be a boolean")
         topology = parse_gpu_memory_topology(self.gpu_memory_topology)
@@ -101,6 +112,8 @@ class Device:
             cache_root=str(data.get("cache_root", "")),
             allow_explicit_run=data.get("allow_explicit_run", False),
             automatic_placement=data.get("automatic_placement", True),
+            start_gate=dict(data.get("start_gate", {}) or {}),
+            nice=data.get("nice", 0),
             observe_jobs=data.get("observe_jobs", False),
             tags=list(data.get("tags", [])),
             max_jobs=int(data.get("max_jobs", 1)),
