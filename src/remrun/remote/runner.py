@@ -753,6 +753,42 @@ def _nearest_existing(path: str) -> str:
     return current
 
 
+def _darwin_filesystem(path: str) -> tuple:
+    """The filesystem type of the volume holding ``path``, and whether macOS marks it local.
+
+    Asked of the kernel directly. ``diskutil`` answers through one system daemon, so many
+    remruns asking at once wait on each other, for many seconds on a busy machine.
+    """
+    import ctypes
+
+    class StatFS(ctypes.Structure):  # <sys/mount.h>, struct statfs with 64-bit inodes
+        _fields_ = [
+            ("f_bsize", ctypes.c_uint32), ("f_iosize", ctypes.c_int32),
+            ("f_blocks", ctypes.c_uint64), ("f_bfree", ctypes.c_uint64),
+            ("f_bavail", ctypes.c_uint64), ("f_files", ctypes.c_uint64),
+            ("f_ffree", ctypes.c_uint64), ("f_fsid", ctypes.c_int32 * 2),
+            ("f_owner", ctypes.c_uint32), ("f_type", ctypes.c_uint32),
+            ("f_flags", ctypes.c_uint32), ("f_fssubtype", ctypes.c_uint32),
+            ("f_fstypename", ctypes.c_char * 16), ("f_mntonname", ctypes.c_char * 1024),
+            ("f_mntfromname", ctypes.c_char * 1024), ("f_flags_ext", ctypes.c_uint32),
+            ("f_reserved", ctypes.c_uint32 * 7),
+        ]
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    # Intel keeps the 32-bit-inode call under the plain name.
+    statfs = getattr(libc, "statfs$INODE64" if os.uname().machine == "x86_64" else "statfs")
+    statfs.argtypes = [ctypes.c_char_p, ctypes.POINTER(StatFS)]
+    statfs.restype = ctypes.c_int
+    found = StatFS()
+    if statfs(os.fsencode(path), ctypes.byref(found)) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), path)
+    kind = found.f_fstypename.decode("ascii").lower()
+    if not kind:
+        raise RunnerError(f"no filesystem type for {path}")
+    return kind, bool(found.f_flags & 0x00001000)  # MNT_LOCAL
+
+
 def filesystem_probe(path: str) -> dict:
     existing = _nearest_existing(path)
     if os.name == "nt":
@@ -769,26 +805,12 @@ def filesystem_probe(path: str) -> dict:
     kind = "unknown-local"
     if sys.platform == "darwin":
         try:
-            import plistlib
-            df_lines = subprocess.check_output(
-                ["/bin/df", "-P", existing], text=True, timeout=10
-            ).splitlines()
-            if len(df_lines) < 2:
-                raise RunnerError("df returned no mounted device")
-            mounted_device = df_lines[-1].split()[0]
-            raw = subprocess.check_output(
-                ["/usr/sbin/diskutil", "info", "-plist", mounted_device], timeout=10
-            )
-            disk = plistlib.loads(raw)
-            kind = str(
-                disk.get("FilesystemType") or disk.get("FilesystemName") or "unknown"
-            ).lower()
-            network = bool(disk.get("VolumeNetworkMount", False)) \
-                or str(disk.get("BusProtocol", "")).lower() == "network"
-            return {"local": not network and kind != "unknown", "kind": kind,
-                    "path": existing}
+            kind, local = _darwin_filesystem(existing)
         except Exception:
             return {"local": False, "kind": "unknown", "path": existing}
+        # A FUSE volume may be mounted with the local flag whatever is behind it.
+        return {"local": local and kind not in NETWORK_FILESYSTEMS and "fuse" not in kind,
+                "kind": kind, "path": existing}
     elif os.path.exists("/proc/mounts"):
         best = ("", "unknown-local")
         try:

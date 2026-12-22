@@ -240,3 +240,45 @@ else:
 """
     subprocess.run([sys.executable, "-c", probe, helper, change], cwd=tmp_path, check=True,
                    env={**os.environ, "PYTHONPATH": str(tmp_path)})
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows asks for the drive type instead")
+def test_local_filesystem_check_starts_no_process(tmp_path, monkeypatch) -> None:
+    # Every admission step of every waiting run makes this check. When it ran a system tool
+    # that serves one caller at a time, a few dozen waiting runs slowed it past its own
+    # time limit: they lost their turns, and idle devices were given no work.
+    def refuse(*args, **_kwargs):
+        raise AssertionError(f"started a process: {args}")
+
+    monkeypatch.setattr(remote_runner.subprocess, "Popen", refuse)
+    probe = remote_runner.filesystem_probe(str(tmp_path / "not" / "there" / "yet"))
+    assert probe["local"], probe
+    assert probe["path"] == str(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="reads the macOS kernel's own record")
+def test_darwin_filesystem_reads_the_type_and_local_flag() -> None:
+    # A wrong structure layout would return other bytes as the type or the flag.
+    assert remote_runner._darwin_filesystem("/dev") == ("devfs", True)
+    assert remote_runner._darwin_filesystem("/System/Volumes/Data/home") == ("autofs", False)
+    with pytest.raises(FileNotFoundError):
+        remote_runner._darwin_filesystem("/no/such/path")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows asks for the drive type instead")
+@pytest.mark.parametrize(("answer", "local"), [
+    (("apfs", True), True),
+    (("smbfs", False), False),
+    (("nfs", True), False),  # a type that is never local, whatever its flag says
+    (("macfuse", True), False),  # `-o local` marks a remote volume as local
+    (OSError("no answer"), False),
+])
+def test_darwin_volume_that_may_be_remote_is_not_local(monkeypatch, answer, local) -> None:
+    def ask(_path):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(remote_runner.sys, "platform", "darwin")
+    monkeypatch.setattr(remote_runner, "_darwin_filesystem", ask)
+    assert remote_runner.filesystem_probe("/")["local"] is local
