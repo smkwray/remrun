@@ -1251,27 +1251,90 @@ def test_a_live_tree_the_sampler_cannot_see_still_refuses(
         telemetry._handle_admission_request(_request(state_root))
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="zombies keep an identity on Linux")
+def _leave_unreaped(command: list[str]) -> subprocess.Popen:
+    """A command in its own group that has exited while its parent has yet to notice."""
+    child = subprocess.Popen(command, process_group=0)
+    deadline = time.monotonic() + 10
+    while os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    return child
+
+
 def test_an_unreaped_command_never_refuses_the_next_job(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Runs started together lost jobs at setup: between a command's exit and its helper
+    noticing, Linux still lists the process and macOS still answers for its group."""
+    monkeypatch.setattr(telemetry, "_host_memory", lambda: (TOTAL, AVAILABLE_SAFE))
+    monkeypatch.setattr(telemetry, "_control_overhead_budget_bytes", lambda: CONTROL)
+    state_root = tmp_path / "state"
+    assert telemetry._handle_admission_request(_request(state_root))["status"] == "admitted"
+    child = subprocess.Popen(["sleep", "0.2"], process_group=0)
+    identity = telemetry._identity_for_pid(child.pid)
+    child.kill()
+    try:
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        _claimed_lease(
+            state_root,
+            helper_pid=os.getpid(), helper_identity=telemetry._identity_for_pid(os.getpid()),
+            root_pid=child.pid, root_identity=identity, pgid=child.pid,
+        )
+        assert telemetry._handle_admission_request(_request(state_root))["status"] == "admitted"
+    finally:
+        child.wait()
+
+
+@pytest.mark.parametrize(("error", "admitted"), [
+    (ProcessLookupError, True),  # it is exiting: its memory is already freed
+    (PermissionError, False),  # it holds memory that nobody could measure
+])
+def test_only_memory_that_exists_unmeasured_refuses_the_next_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error, admitted
 ):
     monkeypatch.setattr(telemetry, "_host_memory", lambda: (TOTAL, AVAILABLE_SAFE))
     monkeypatch.setattr(telemetry, "_control_overhead_budget_bytes", lambda: CONTROL)
     state_root = tmp_path / "state"
     assert telemetry._handle_admission_request(_request(state_root))["status"] == "admitted"
-    child = subprocess.Popen(["true"], process_group=0)
+    child = subprocess.Popen(["sleep", "30"], process_group=0)
+
+    def unread(_pid: int) -> int:
+        raise error
+
+    monkeypatch.setattr(telemetry, "_private_resident_bytes", unread)
     try:
-        while not telemetry._exited_unreaped(child.pid):
-            time.sleep(0.01)
         _claimed_lease(
             state_root,
             helper_pid=os.getpid(), helper_identity=telemetry._identity_for_pid(os.getpid()),
             root_pid=child.pid, root_identity=telemetry._identity_for_pid(child.pid),
             pgid=child.pid,
         )
-        assert telemetry._handle_admission_request(_request(state_root))["status"] == "admitted"
+        if admitted:
+            assert telemetry._handle_admission_request(
+                _request(state_root))["status"] == "admitted"
+        else:
+            with pytest.raises(RuntimeError, match="private resident accounting failed"):
+                telemetry._handle_admission_request(_request(state_root))
     finally:
+        child.kill()
         child.wait()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Linux lists an exited process instead")
+def test_a_group_has_ended_only_when_its_last_process_has():
+    # An exited leader says nothing about the processes it started, whose memory counts.
+    ended = _leave_unreaped(["true"])
+    outlived = _leave_unreaped(["sh", "-c", "sleep 30 & exit 0"])
+    live = subprocess.Popen(["sleep", "30"], process_group=0)
+    try:
+        assert telemetry._group_ended(ended.pid)
+        assert not telemetry._group_ended(outlived.pid)
+        assert not telemetry._group_ended(live.pid)
+    finally:
+        for child in (live, outlived):
+            os.killpg(child.pid, signal.SIGKILL)
+        for child in (ended, outlived, live):
+            child.wait()
 
 
 def test_the_transport_asks_for_no_job_slot_where_none_is_due(tmp_path: Path):

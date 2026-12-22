@@ -12,6 +12,7 @@ import base64
 import binascii
 import csv
 import ctypes
+import errno
 import fcntl
 import hashlib
 import io
@@ -59,6 +60,7 @@ _DARWIN_LIBSYSTEM = None
 PROC_PIDTBSDINFO = 3
 PROC_PIDTASKINFO = 4
 PROC_PIDREGIONINFO = 7
+PROC_PGRP_ONLY = 2
 
 
 class _ProcBSDInfo(ctypes.Structure):
@@ -264,7 +266,10 @@ def _ps_processes() -> dict[int, ProcessRow]:
 def _darwin_libsystem():
     global _DARWIN_LIBSYSTEM
     if _DARWIN_LIBSYSTEM is None:
-        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.proc_listpids.argtypes = (
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int)
+        lib.proc_listpids.restype = ctypes.c_int
         lib.proc_listallpids.argtypes = (ctypes.c_void_p, ctypes.c_int)
         lib.proc_listallpids.restype = ctypes.c_int
         lib.proc_pidinfo.argtypes = (
@@ -952,7 +957,7 @@ def _lease_tree_ended(lease: dict[str, object]) -> bool:
     root_identity = str(lease.get("root_identity") or "")
     if root_pid <= 0 or pgid <= 0 or not root_identity:
         return False
-    return _identity_for_pid(root_pid) != root_identity and not _group_alive(pgid)
+    return _identity_for_pid(root_pid) != root_identity and _group_ended(pgid)
 
 
 def _lease_private_snapshot(
@@ -961,7 +966,10 @@ def _lease_private_snapshot(
     """Sample additive private resident bytes for every active lease.
 
     A PID contributes only when its identity is unchanged after the physical
-    attribution read. A disappearing or changing process is left uncredited.
+    attribution read. A disappearing or changing process is left uncredited. So is one
+    that is exiting: its memory is freed, and reading it finds no such process, a moment
+    before it stops being listed as running. A process that may not be read is different:
+    it holds memory nobody measured.
     """
     rows = _processes()
     snapshots: dict[str, dict[int, tuple[str, int, int]]] = {}
@@ -969,10 +977,14 @@ def _lease_private_snapshot(
         lease_name = str(lease.get("lease_id") or "unknown")
         selected = _lease_process_rows(lease, rows)
         values: dict[int, tuple[str, int, int]] = {}
+        unreadable: list[ProcessRow] = []
         for pid, row in selected.items():
             try:
                 private_bytes = _private_resident_bytes(pid)
-            except (FileNotFoundError, PermissionError, ProcessLookupError):
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except PermissionError:
+                unreadable.append(row)
                 continue
             if private_bytes < 0:
                 raise RuntimeError("private resident accounting returned a negative value")
@@ -980,8 +992,7 @@ def _lease_private_snapshot(
                 continue
             values[pid] = (row.identity, private_bytes, max(0, row.rss_bytes))
         if not values and any(
-            _identity_for_pid(pid) == row.identity and not _exited_unreaped(pid)
-            for pid, row in selected.items()
+            _identity_for_pid(row.pid) == row.identity for row in unreadable
         ):
             raise RuntimeError("private resident accounting failed for a live guarded tree")
         snapshots[lease_name] = values
@@ -3043,19 +3054,6 @@ def _identity_for_pid(pid: int) -> str | None:
         return None
 
 
-def _exited_unreaped(pid: int) -> bool:
-    """Whether a Linux process has exited and only waits to be reaped.
-
-    It keeps its identity and its process group but holds no memory to attribute.
-    macOS already reports no identity for such a process.
-    """
-    try:
-        text = open(f"/proc/{pid}/stat", encoding="ascii").read()
-        return text[text.rfind(")") + 2:].split()[0] in {"Z", "X", "x"}
-    except (OSError, IndexError):
-        return False
-
-
 def _known_alive(known: dict[int, str]) -> list[int]:
     alive: list[int] = []
     for pid, identity in tuple(known.items()):
@@ -3072,6 +3070,34 @@ def _group_alive(pgid: int) -> bool:
         return False
     except PermissionError:
         return True
+
+
+def _group_ended(pgid: int) -> bool:
+    """Whether every process of a group has exited, reaped by its parent or not.
+
+    On macOS, signalling a group whose processes have all exited but wait to be reaped is
+    "not permitted", exactly as for a live process of another user, so ``_group_alive``
+    cannot tell them apart. There an exited process has no information to give (ESRCH),
+    and any other answer counts as alive. Linux still lists such a process, and
+    ``_lease_private_snapshot`` finds that it holds no memory.
+    """
+    if not _group_alive(pgid):
+        return True
+    if sys.platform != "darwin":
+        return False
+    lib = _darwin_libsystem()
+    pids = (ctypes.c_int * 4096)()
+    size = lib.proc_listpids(PROC_PGRP_ONLY, pgid, pids, ctypes.sizeof(pids))
+    if not 0 < size < ctypes.sizeof(pids):
+        return False
+    bsd = _ProcBSDInfo()
+    for pid in pids[: size // ctypes.sizeof(ctypes.c_int)]:
+        ctypes.set_errno(0)
+        if lib.proc_pidinfo(
+            pid, PROC_PIDTBSDINFO, 0, ctypes.byref(bsd), ctypes.sizeof(bsd),
+        ) > 0 or ctypes.get_errno() != errno.ESRCH:
+            return False
+    return True
 
 
 def _signal_guarded_tree(pgid: int, known: dict[int, str], sig: int) -> None:

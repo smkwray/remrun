@@ -1404,4 +1404,5 @@ def test_a_devices_niceness_changes_nothing_else_about_a_command(
     words = result.stdout.split()
     assert words[:1] == output
     if words:  # raised by 6, or to 6, depending on the system's renice
-        assert max(6, os.nice(0)) <= int(words[1]) <= os.nice(0) + 6
+        own = os.getpriority(os.PRIO_PROCESS, 0)
+        assert max(6, own) <= int(words[1]) <= own + 6
