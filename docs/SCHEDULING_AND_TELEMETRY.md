@@ -414,7 +414,10 @@ time its place changes, with its `position`, the ids `ahead` of it, why the head
 blocked, the other devices it is waiting on (`also_on`), and the largest request each could
 grant now (`room`); a run that asked for more than it needs can be relaunched to fit. After `--admission-wait` seconds (default `[admission] run_wait_seconds`) without
 a grant it cancels its request, emits `admission_timeout`, and exits 75 without having
-started anything. An unreachable coordinator exits 4 (`admission_unavailable`).
+started anything. An unreachable coordinator exits 4 (`admission_unavailable`). Once a
+run is in the queue, a renewal the coordinator does not answer is tried again at the next
+poll; the run gives up only when the coordinator has been silent for `[admission]
+wait_ttl_seconds`, when its place in the queue is gone.
 
 Each request is recorded before it is sent, so if an acquire's reply is lost, or the run
 stops while waiting, the run withdraws that exact request (see `withdraw` above) before it

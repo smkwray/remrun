@@ -4,6 +4,7 @@ import json
 import multiprocessing
 import os
 import signal
+import sqlite3
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -372,6 +373,7 @@ class LedgerClient:
     """The ledger behind the admission client interface, probing nothing."""
 
     poll_seconds = TTL / 3
+    wait_ttl_seconds = TTL
 
     def __init__(self, ledger: AdmissionLedger, clock: Clock, **facts_kwargs) -> None:
         self.ledger, self.clock, self.facts_kwargs = ledger, clock, facts_kwargs
@@ -547,6 +549,65 @@ def test_wait_keeps_the_request_alive_until_granted(ledger, clock, monkeypatch) 
     assert document["state"] == "granted"
     assert sum(sleeps) > TTL and max(sleeps) <= TTL / 3
     assert len(reports) == 1  # one status line while the place in the queue stays the same
+
+
+@pytest.mark.parametrize("failure", [
+    AdmissionUnavailable("the coordinator did not answer"),
+    sqlite3.OperationalError("database is locked"),
+])
+def test_a_failed_renewal_does_not_cost_a_waiting_run_its_place(
+    ledger, clock, monkeypatch, failure,
+) -> None:
+    # One unanswered call used to end the wait. The run went to the back of the queue, or
+    # its agent gave up, although the ledger still held its place.
+    ledger.acquire(request("held", "alpha", cpu=16), facts(clock))
+
+    class Flaky(LedgerClient):
+        calls = 0
+
+        def acquire(self, item):  # noqa: ANN001, ANN201
+            self.calls += 1
+            if self.calls in (2, 3):
+                raise failure
+            return super().acquire(item)
+
+    client = Flaky(ledger, clock)
+
+    def sleep(seconds: float) -> None:
+        clock.now += seconds
+        if client.calls == 1:
+            ledger.acquire(request("behind", "gamma", cpu=16), facts(clock))
+        if client.calls == 3:
+            ledger.release("held")
+
+    client.poll_seconds = TTL / 10
+    monkeypatch.setattr(admission, "_sleep", sleep)
+    document = admit_first(client, [request("next", "beta", cpu=16)], wait_seconds=3600,
+                           report=lambda _doc: None, unresolved=_no_unresolved, clock=clock)
+    assert (document["request_id"], document["state"]) == ("next", "granted")
+    assert ledger.status("behind")["state"] == "waiting"
+
+
+def test_a_run_stops_waiting_once_an_outage_has_cost_it_its_place(
+    ledger, clock, monkeypatch,
+) -> None:
+    # Past the heartbeat limit the ledger drops the request, so waiting on is pointless.
+    ledger.acquire(request("held", "alpha", cpu=16), facts(clock))
+    started = clock.now
+
+    class Down(LedgerClient):
+        def acquire(self, item):  # noqa: ANN001, ANN201
+            if clock.now > started:
+                raise AdmissionUnavailable("the coordinator is down")
+            return super().acquire(item)
+
+    monkeypatch.setattr(admission, "_sleep", lambda seconds: setattr(
+        clock, "now", clock.now + seconds))
+    with pytest.raises(AdmissionUnavailable):
+        admit_first(Down(ledger, clock), [request("next", "beta", cpu=4)], wait_seconds=36000,
+                    report=lambda _doc: None, unresolved=_no_unresolved, clock=clock)
+    assert TTL <= clock.now - started <= 2 * TTL
+    assert ledger.status("next")["state"] == "cancelled"
 
 
 def test_auto_takes_the_first_candidate_that_grants_and_withdraws_the_rest(

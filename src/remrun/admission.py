@@ -709,7 +709,8 @@ class AdmissionClient:
         self.config = config
         self.coordinator = coordinator
         self._settings = admission_settings(config)
-        self.poll_seconds = min(WAIT_POLL_SECONDS, self._settings["wait_ttl_seconds"] / 3)
+        self.wait_ttl_seconds = self._settings["wait_ttl_seconds"]
+        self.poll_seconds = min(WAIT_POLL_SECONDS, self.wait_ttl_seconds / 3)
         here = local_device(config)
         here_name = here.name if here is not None else None
         expected = os.environ.get(FORWARDED_ENV)
@@ -905,9 +906,10 @@ class AdmissionClient:
         error = _last_json_object(result.stderr) or {}
         detail = str(error.get("message") or result.stderr.strip()[-300:]
                      or f"exit {result.exit_code}")
-        if result.exit_code == 1 and error.get("message"):
-            raise (AdmissionConflict if error.get("type") == "AdmissionConflict"
-                   else AdmissionError)(f"admission coordinator {device.name}: {detail}")
+        refusal = {"AdmissionConflict": AdmissionConflict, "AdmissionError": AdmissionError}.get(
+            error.get("type"))
+        if result.exit_code == 1 and refusal is not None and error.get("message"):
+            raise refusal(f"admission coordinator {device.name}: {detail}")
         raise AdmissionUnavailable(
             f"admission coordinator {device.name} could not run `remrun admit` "
             f"(exit {result.exit_code}): {detail}"
@@ -1092,7 +1094,9 @@ def admit_first(
     (else the first), and passing on the rest, so it holds up at most one queue. The firm
     place moves when its device can no longer grant and another can. Every poll replays
     them in order, refreshing their heartbeats, until one is granted or ``wait_seconds``
-    pass. ``report`` sees the firm request each time its place in the queue changes, with
+    pass. A poll the ledger does not answer is made again: the requests keep their places,
+    and any grant, until a heartbeat runs out, and only then is the error raised.
+    ``report`` sees the firm request each time its place in the queue changes, with
     the other devices it is waiting on under ``also_on`` and what each could grant now
     under ``room``.
 
@@ -1138,6 +1142,7 @@ def admit_first(
 
     try:
         several = len(requests) > 1
+        answered = clock()  # when the last fully answered round of requests set out
         kept = first_granted(
             [replace(item, passing=True) for item in requests] if several else requests)
         deadline = clock() + wait_seconds
@@ -1174,7 +1179,13 @@ def admit_first(
                     for item in queued}})
                 seen = place
             _sleep(min(client.poll_seconds, remaining))
-            kept = first_granted(queued)
+            asked = clock()
+            try:
+                kept = first_granted(queued)
+                answered = asked
+            except (AdmissionUnavailable, sqlite3.OperationalError):
+                if clock() - answered >= client.wait_ttl_seconds:
+                    raise
         _withdraw_all(client, [item for item in made if item.request_id != kept.request_id],
                       unresolved)
         made = [kept]

@@ -736,6 +736,24 @@ def test_forwarded_reply_must_answer_the_call_that_was_made(admitted, monkeypatc
         AdmissionClient(load_config(), "OTHER").release("mine")
 
 
+@pytest.mark.parametrize(("kind", "refused"), [
+    ("AdmissionError", True), ("OperationalError", False),
+])
+def test_only_the_ledgers_own_refusal_ends_a_forwarded_wait(admitted, monkeypatch, kind, refused):
+    # A coordinator too busy to open its ledger has not judged the request. Taken for a
+    # refusal, that ended the wait of every run on another machine.
+    class Fails(_Answers):
+        def exec_control(self, command, cwd, **_kwargs):  # noqa: ANN001, ANN003
+            return ExecResult(1, "", json.dumps(self.document) + "\n")
+
+    _coordinated(admitted, monkeypatch)
+    monkeypatch.setattr(admission, "make_transport", lambda _device: Fails(
+        {"event": "error", "type": kind, "message": "why"}))
+    with pytest.raises(AdmissionError, match="why") as raised:
+        AdmissionClient(load_config(), "OTHER").release("mine")
+    assert isinstance(raised.value, AdmissionUnavailable) is not refused
+
+
 def test_forwarded_list_without_its_requests_is_not_an_empty_ledger(admitted, monkeypatch):
     _coordinated(admitted, monkeypatch)
     monkeypatch.setattr(admission, "make_transport", lambda _device: _Answers(
