@@ -4235,6 +4235,23 @@ def _remove_tree_by_path(path: str) -> None:
     raise OSError(f"{path} remains after removal{detail}")
 
 
+def _mark_again(marker: str, owner, dir_fd=None) -> None:
+    """After a removal that failed part way, put back the owner marker it may have
+    removed: without one, every later attempt would be refused as another run's tree."""
+    if not isinstance(owner, str) or not owner:
+        return
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(marker, flags, 0o600, dir_fd=dir_fd)
+    except OSError:
+        return  # still there, or the directory is gone
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            handle.write(owner)
+    except OSError:  # an empty marker would name another run's tree
+        os.unlink(marker, dir_fd=dir_fd)
+
+
 def _owned(found, owner, unmarked: bool) -> bool:
     """Whether the tree is the record's: its marker is ``owner``. A tree without a marker
     was seeded before markers existed (or by an older controller) and is the record's
@@ -4305,7 +4322,11 @@ def work_tree(request: dict) -> dict:
                 if action == "size" or not owned:
                     size = _freed_bytes(tree_fd, _BelowFd)
                     return {"status": "measured" if owned else "unmarked", "bytes": size}
-                _remove_tree(work_fd, work_id, tree_fd)
+                try:
+                    _remove_tree(work_fd, work_id, tree_fd)
+                except OSError:
+                    _mark_again("owner", owner, tree_fd)
+                    raise
                 return {"status": "removed"}
             finally:
                 os.close(tree_fd)
@@ -4320,7 +4341,11 @@ def work_tree(request: dict) -> dict:
         # after this check can still redirect the removal.
         if _tree_by_path(root, work_id) is None:
             return {"status": "absent"}
-        _remove_tree_by_path(path)
+        try:
+            _remove_tree_by_path(path)
+        except OSError:
+            _mark_again(os.path.join(path, "owner"), owner)
+            raise
         return {"status": "removed"}
     except _Refused as exc:
         return {"status": "refused", "reason": str(exc)}
@@ -4791,6 +4816,115 @@ def input_cache(request: dict) -> dict:
     return {"status": "refused", "reason": f"unknown action {action!r}"}
 
 
+# The target's git caches: one bare repository per project (a linked worktree is a project
+# of its own), ``<state_root>/work/git/<hash>.git``. A run's tree is a local clone, which
+# hard-links or copies the objects, so removing a cache never affects a tree; the next run
+# from that project sends its history again. A run touches its cache before it uses it. A
+# removal renames the cache first and judges it again, so one touched meanwhile goes back.
+GIT_CACHE = "git"
+_GIT_CACHE_NAME = re.compile(r"[0-9a-f]{16}\.git")
+_GIT_CACHE_GOING = ".removing"
+
+
+def _cache_used(caches, name: str) -> float:
+    """When a run last used the cache: its touch, or for a run by a remrun that did not
+    touch it, the last commit it stored."""
+    path, dir_fd = _at(caches, name)
+    used = os.stat(path, dir_fd=dir_fd, follow_symlinks=False).st_mtime
+    try:
+        return max(used, os.stat(os.path.join(path, "refs", "remrun", "runs"),
+                                 dir_fd=dir_fd).st_mtime)
+    except OSError:
+        return used
+
+
+def git_caches(request: dict) -> dict:
+    """Remove, or with ``dry_run`` list with the bytes that would be freed, the git caches
+    no run has used for ``max_idle_seconds``, oldest first and at most ``limit`` of them.
+    ``keep`` names the cache the caller is about to use: it is touched and stays. What a
+    stopped removal left is removed too. One that cannot be removed is ``failed``."""
+    root, keep = request.get("state_root"), request.get("keep")
+    idle, limit = request.get("max_idle_seconds"), request.get("limit")
+    if not isinstance(root, str) or not os.path.isabs(root):
+        return {"status": "refused", "reason": f"state root {root!r} is not absolute"}
+    if isinstance(idle, bool) or not isinstance(idle, int) or idle < 0 or not (
+            limit is None or type(limit) is int and limit >= 0):
+        return {"status": "refused", "reason": "no retention to prune the git caches by"}
+    answer = {"status": "pruned", "removed": [], "kept": 0, "failed": []}
+    handles: list = []
+    try:
+        opened = _work_child(root, GIT_CACHE)
+        if opened is None:
+            return answer
+        handles.extend(opened)
+        caches = opened[1]
+        below = _BelowFd if isinstance(caches, int) else _BelowPath
+
+        def is_cache(name) -> bool:
+            path, dir_fd = _at(caches, name)
+            info = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+            return not _linked(info) and stat.S_ISDIR(info.st_mode)
+
+        # First of all, so that no other controller judges it idle from here on.
+        if isinstance(keep, str) and _GIT_CACHE_NAME.fullmatch(keep):
+            try:
+                if is_cache(keep):
+                    path, dir_fd = _at(caches, keep)
+                    os.utime(path, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+        due = []
+        for name in os.listdir(caches):
+            plain = name[:-len(_GIT_CACHE_GOING)] if name.endswith(_GIT_CACHE_GOING) else name
+            try:
+                if not _GIT_CACHE_NAME.fullmatch(plain) or not is_cache(name):
+                    continue
+                used = _cache_used(caches, name)
+            except FileNotFoundError:
+                continue  # another controller is removing it
+            if name == keep or used > time.time() - idle:
+                answer["kept"] += 1
+            else:
+                due.append((used, name, plain))
+        due.sort()
+        for used, name, plain in due if limit is None else due[:limit]:
+            try:
+                if request.get("dry_run"):
+                    with below(caches, name) as cache:
+                        answer["removed"].append(
+                            {"cache": plain, "bytes": _freed_bytes(cache, below)})
+                    continue
+                going = plain + _GIT_CACHE_GOING
+                (old, dir_fd), (new, _fd) = _at(caches, name), _at(caches, going)
+                if name != going:
+                    if _cache_used(caches, name) > used:  # while earlier ones were removed
+                        answer["kept"] += 1
+                        continue
+                    os.rename(old, new, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    if _cache_used(caches, going) > used:
+                        os.rename(new, old, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                        answer["kept"] += 1
+                        continue
+                if isinstance(caches, int):
+                    with below(caches, going) as cache:
+                        _clear(cache)
+                    os.rmdir(going, dir_fd=caches)
+                else:
+                    if _tree_by_path(root, GIT_CACHE) is None:
+                        raise _Refused("the git cache folder vanished")
+                    _remove_tree_by_path(new)
+                answer["removed"].append({"cache": plain})
+            except FileNotFoundError:
+                continue  # another controller is removing it
+            except OSError as exc:
+                answer["failed"].append({"cache": plain, "reason": str(exc)})
+        return answer
+    except (_Refused, OSError) as exc:  # the caller's own run does not depend on this
+        return {"status": "refused", "reason": str(exc)}
+    finally:
+        _close(*handles)
+
+
 def legacy_main(argv=()) -> int:
     # A controller from before requests rode in the program passes the request as the
     # first argument instead. File sync delivers a new checkout file by file, so for a
@@ -4821,7 +4955,12 @@ def legacy_main(argv=()) -> int:
         sys.stdout.write(json.dumps(observed_sha256(request["path"])))
         return 0
     if operation == "work_probe":
-        sys.stdout.write(json.dumps(work_probe(request["path"])))
+        # The caches are pruned first, so that the measurement counts what that frees.
+        caches = request.get("caches")
+        pruned = git_caches(caches) if caches is not None else None
+        answer = work_probe(request["path"])
+        sys.stdout.write(json.dumps(
+            answer if pruned is None else {**answer, "caches": pruned}))
         return 0
     if operation == "nonregular":
         sys.stdout.write(json.dumps({"paths": nonregular_paths(request["root"], request["paths"])}))

@@ -272,6 +272,58 @@ def test_auto_runs_on_the_first_candidate_that_grants(admitted, monkeypatch, cap
     assert admitted["ledger"].status(request_id)["device"] == "OTHER"
 
 
+@pytest.mark.parametrize("full", [{"TEST"}, {"TEST", "OTHER"}], ids=["one", "every"])
+def test_auto_moves_on_from_a_device_whose_disk_is_full(admitted, monkeypatch, capsys, full):
+    # The device had cores to spare, so it kept granting turns to runs it then refused:
+    # each ended there, with other devices free, and so did every run sent after it.
+    from test_durable_run import _ranked_fakes
+
+    _prepare_commit(admitted)
+    transports = _ranked_fakes(monkeypatch)
+    real = _FakeDurableTransport.work_probe
+
+    def probe(self, path, caches=None):  # noqa: ANN001
+        answer = real(self, path, caches)
+        return {**answer, "free_bytes": 0} if self.device.name in full else answer
+
+    monkeypatch.setattr(_FakeDurableTransport, "work_probe", probe)
+    defaults = _config_path(admitted, "defaults.toml")
+    defaults.write_text(defaults.read_text().replace(
+        "work_min_free_fraction = 0.0", "work_min_free_fraction = 0.000001"))
+    code = main(["run", "--auto", "--cpu", "4", "--transfer", "commit", "--output", "ran.txt",
+                 "--", sys.executable, "-c", WRITE_RAN])
+    err = capsys.readouterr().err
+    assert "disk-floor" in err and "candidate_skipped" in err
+    assert transports["TEST"].exec_calls == 0
+    if full == {"TEST"}:
+        assert code == EXIT_OK and (admitted["project"] / "ran.txt").read_text() == "ran"
+    else:
+        assert code == cli.EXIT_CONFLICT and not (admitted["project"] / "ran.txt").exists()
+    for device in ("TEST", "OTHER"):  # every turn it was given has gone back
+        assert admitted["ledger"].list_requests(device) == []
+
+
+def test_a_declared_run_moves_on_under_the_fallback_rules(admitted, monkeypatch):
+    # After one device's copy conflicts, the next may receive local files but must not
+    # change them: the local tree is the one the conflict was found against.
+    from test_durable_run import _ranked_fakes
+
+    _ranked_fakes(monkeypatch)
+    seen, real = [], cli.preflight_reconcile
+
+    def reconcile(**kwargs):  # noqa: ANN003
+        seen.append(kwargs["is_fallback"])
+        if len(seen) == 1:
+            raise cli._PreflightConflict(exit_code=cli.EXIT_CONFLICT, detail="differs",
+                                         conflict_dir=admitted["state"], retryable=True)
+        return real(**kwargs)
+
+    monkeypatch.setattr(cli, "preflight_reconcile", reconcile)
+    assert main(["run", "--auto", "--cpu", "4", "--", sys.executable, "-c", WRITE_RAN]) \
+        == EXIT_OK
+    assert seen == [False, True]
+
+
 def _learned(env: dict, seconds: dict[str, float]) -> None:
     from remrun.profile import update_profile
 

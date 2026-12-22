@@ -400,7 +400,9 @@ controller and process), and `--logical-thread` names the work stream when it di
   first device that grants at once. If none does, it waits on all of them, takes whichever
   has room first, and cancels its other requests. Its place is firm on the first device that
   is measured with its start gate open, and passing on the rest. Once granted, the run is
-  bound to that device and does not fail over. A device in an [owner
+  bound to that device and does not fail over, except when that device's disk is too full
+  or its copy of the project conflicts with yours: nothing has started there, so the run
+  gives its grant back and waits for a turn on the others. A device in an [owner
   presence](#owner-presence) window is a candidate only when no other is reachable. A
   `--transfer commit` run, which works in a private tree, may also run on this controller,
   ranked like any other device. Its `resource_policy` reserve is what keeps it usable; set

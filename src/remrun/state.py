@@ -1232,6 +1232,7 @@ class RetentionPolicy:
     backup_days: int = 3                           # delete conflict/backup dirs older than this
     max_backup_bytes: int = 1024 * 1024 * 1024     # hard size budget for conflicts/ (0=unlimited)
     abandon_unresolved_days: int = 7   # abandon a run whose completion stayed unknown this long
+    git_cache_idle_days: int = 1       # a target's copy of a project's history nothing used
 
 
 @dataclass

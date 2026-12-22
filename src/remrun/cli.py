@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -2225,7 +2225,6 @@ def cmd_bootstrap(args: argparse.Namespace, reporter: Reporter) -> int:
 
 def cmd_run(args: argparse.Namespace, reporter: Reporter) -> int:
     fields = _declared_admission(args)
-    held: dict = {}
     with ExitStack() as handlers:
         if fields is not None and threading.current_thread() is threading.main_thread():
             from .admission import DeclaredRunInterrupt
@@ -2238,19 +2237,27 @@ def cmd_run(args: argparse.Namespace, reporter: Reporter) -> int:
                 if sig != signal.SIGINT or previous is signal.default_int_handler:
                     handlers.callback(signal.signal, sig, previous)
                     signal.signal(sig, interrupt)
-        try:
-            return _cmd_run(args, reporter, held, fields)
-        finally:
-            if "admission" in held:
-                release = partial(_release_admission, held["admission"], held["project_id"],
-                                  sorted(held["run_ids"]), reporter, held["config"],
-                                  target=held["target"])
-                try:
-                    release()
-                except KeyboardInterrupt:
-                    # A signal during release can lose its reply as well.
-                    release()
-                    raise
+        refused: set[str] = set()
+        while True:
+            held: dict = {}
+            try:
+                code = _cmd_run(args, reporter, held, fields, refused)
+            finally:
+                if "admission" in held:
+                    release = partial(_release_admission, held["admission"], held["project_id"],
+                                      sorted(held["run_ids"]), reporter, held["config"],
+                                      target=held["target"])
+                    try:
+                        release()
+                    except KeyboardInterrupt:
+                        # A signal during release can lose its reply as well.
+                        release()
+                        raise
+            if "refused_by" not in held:
+                return code
+            # The device that granted a turn could not take the run, and nothing was
+            # started there. With its grant returned, wait for a turn on the others.
+            refused.add(held["refused_by"])
 
 
 def _command_end_proven(code: object, started: object, guard: object) -> bool:
@@ -3277,7 +3284,7 @@ def _take_turn(
 
 
 def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
-             admission_fields: dict | None) -> int:
+             admission_fields: dict | None, refused: Collection[str] = ()) -> int:
     config = load_config()
     policy = load_retention(config)
     telemetry_default = bool(config.defaults.get("telemetry", {}).get("enabled", True))
@@ -3409,6 +3416,9 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
     placement_prediction = prediction
     if memory_limit_mib is not None and prediction is not None:
         placement_prediction = {"dur_s": prediction.get("dur_s")}
+    if refused:
+        plan = replace(plan, candidates=[
+            device for device in plan.candidates if device.name not in refused])
     selection = _resolve_targets(
         plan, target_name, sched, reporter, placement_prediction,
         presence=load_presence(config),
@@ -3439,9 +3449,11 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
                    {"run_id": run_id, "error": error, "plan": plan.as_dict()})
         return EXIT_INFRA
 
+    elsewhere = False  # whether a declared run may still take its turn on another device
     if admission_fields is not None:
         # A declared run takes its turn before anything that could start user code, keeps
-        # the candidate order, and is then bound to the device that granted it.
+        # the candidate order, and is then bound to the device that granted it, unless
+        # that device refuses it before anything starts (``cmd_run``).
         from .admission import AdmissionClient, AdmissionRequest, bind_holder
 
         client = AdmissionClient.for_config(config)
@@ -3464,6 +3476,7 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
         if isinstance(document, int):
             return document
         plan = replace(plan, admission=held["admission"])
+        elsewhere = len(selection) > 1
         selection = [selection[[item.request_id for item in requests].index(
             document["request_id"])]]
         reporter.event("admission_granted", request_id=document["request_id"],
@@ -3685,7 +3698,8 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
         try:
             return _run_locked(args, reporter, plan, transport, remote_root, remote_cwd,
                                run_id, rdir, summary_path, started_at, t0, policy,
-                               telemetry_default, attempt > 0, attempted_run_ids,
+                               telemetry_default, attempt > 0 or bool(refused),
+                               attempted_run_ids,
                                resource_policy, reservation, begin_dispatch,
                                memory_limit_mib=memory_limit_mib,
                                predicted_rss_mb=predicted_rss_mb,
@@ -3694,11 +3708,15 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
         except _PreflightConflict as exc:
             last_conflict_exit = exc.exit_code
             # A non-retryable conflict (e.g. local-vanished) is global: stop the whole run.
-            if not exc.retryable or not remaining:
+            if not exc.retryable or not remaining and not elsewhere:
                 return exc.exit_code
+            if elsewhere:
+                held["refused_by"] = plan.target.name
             reporter.event("candidate_skipped", name=plan.target.name,
                            reason="preflight_conflict", detail=exc.detail,
                            conflict_state=str(exc.conflict_dir))
+            if elsewhere:
+                return exc.exit_code  # its grant goes back before it waits for another
         except KeyboardInterrupt:
             checkpoint = read_json(summary_path) or {"run_id": run_id}
             checkpoint.update({

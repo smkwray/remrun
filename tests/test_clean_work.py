@@ -86,7 +86,8 @@ def _kept_tree(root: Path, target: str, *, expired: bool = True) -> str:
                  sys.executable, "-c", "raise SystemExit(3)"]) == 3
     (work_id,) = set(_records(root, target)) - before
     if expired:
-        _edit_record(root, target, work_id, created_at="2000-01-01T00:00:00Z")
+        _edit_record(root, target, work_id, created_at="2000-01-01T00:00:00Z",
+                     updated_at="2000-01-01T00:00:00Z")
     return work_id
 
 
@@ -148,6 +149,45 @@ def _launch_prunes(target: str) -> None:
 
 
 # --- what clean --work removes ------------------------------------------------------
+
+def test_a_kept_tree_ages_from_the_end_of_its_run(fleet, capsys):
+    # Counted from its start, a run longer than the limit lost its evidence, and any
+    # output not yet delivered, minutes after it failed.
+    target = TARGETS[0]
+    work_id = _kept_tree(fleet, target, expired=False)
+    _edit_record(fleet, target, work_id, created_at="2000-01-01T00:00:00Z")
+    assert _clean(capsys, "--target", target)[0] == EXIT_OK
+    assert _trees(fleet, target) == {work_id}
+
+
+def test_clean_work_reaches_a_target_where_every_run_succeeded(fleet, capsys):
+    # Nothing is recorded for it any more, but the git caches it left are still there.
+    target = TARGETS[0]
+    assert main(["run", target, "--transfer", "commit", "--output", "out/", "--",
+                 sys.executable, "-c", "print(1)"]) == EXIT_OK
+    assert _records(fleet, target) == {}
+    (cache,) = (fleet / target / "work" / "git").iterdir()
+    for path in (cache / "refs" / "remrun" / "runs", cache):
+        os.utime(path, (1, 1))
+    code, events = _clean(capsys, "--target", target)
+    assert code == EXIT_OK and not cache.exists()
+
+
+def test_clean_work_removes_idle_git_caches(fleet, capsys):
+    # A target nobody launches on any more would otherwise keep them all.
+    target = TARGETS[0]
+    _kept_tree(fleet, target, expired=False)
+    (used,) = (fleet / target / "work" / "git").iterdir()
+    idle = used.with_name(f"{1:016x}.git")
+    (idle / "refs").mkdir(parents=True)
+    os.utime(idle, (1, 1))
+    code, events = _clean(capsys, "--target", target, "--dry-run")
+    assert code == EXIT_OK and idle.exists()
+    assert [event["count"] for event in _named(events, "git_caches_prunable")] == [1]
+    code, events = _clean(capsys, "--target", target)
+    assert code == EXIT_OK and used.exists() and not idle.exists()
+    assert [event["count"] for event in _named(events, "git_caches_pruned")] == [1]
+
 
 
 def test_expired_trees_are_pruned_on_every_target_this_controller_seeded(fleet, capsys):
@@ -665,7 +705,7 @@ def test_records_are_matched_to_devices_by_folder_identity(fleet, capsys):
     })
     old = _kept_tree(fleet, "winbox", expired=False)
     young = _kept_tree(fleet, "winbox", expired=False)
-    _edit_record(fleet, "winbox", old, created_at="2000-01-01T00:00:00Z")
+    _edit_record(fleet, "winbox", old, updated_at="2000-01-01T00:00:00Z")
     _clean(capsys)
     assert _trees(fleet, "winbox") == {young} and old not in _records(fleet, "winbox")
 
@@ -746,7 +786,7 @@ def test_cached_inputs_are_pruned_once_no_tree_names_them_and_they_go_unused(fle
     assert (summary["inputs_removed"], summary["input_bytes"]) == (2, sum(s for *_, s in due))
 
     (work_id,) = _records(fleet, "sim_a")
-    _edit_record(fleet, "sim_a", work_id, created_at="2000-01-01T00:00:00Z")
+    _edit_record(fleet, "sim_a", work_id, updated_at="2000-01-01T00:00:00Z")
     code, events = _clean(capsys, "--dry-run")  # lists the input with the tree naming it
     assert code == EXIT_OK and _inputs(fleet, "sim_a") == {kept_by_tree}
     assert [e["work_id"] for e in _named(events, "work_prunable")] == [work_id]

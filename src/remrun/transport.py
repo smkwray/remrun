@@ -160,7 +160,20 @@ def _work_probe_result(proc: subprocess.CompletedProcess) -> dict[str, Any]:
         data.get("git") is None or isinstance(data["git"], str)
     ):
         raise TransportError("target work probe returned no usable disk measurement")
+    if (caches := data.get("caches")) is not None and not (
+        isinstance(caches, dict) and (
+            caches.get("status") == "refused" and isinstance(caches.get("reason"), str)
+            or caches.get("status") == "pruned" and type(caches.get("kept")) is int
+            and isinstance(caches.get("removed"), list) and isinstance(caches.get("failed"), list)
+        )
+    ):
+        raise TransportError("target work probe returned a malformed git cache answer")
     return data
+
+
+def _work_probe_request(remote_path: str, caches: dict[str, Any] | None) -> dict[str, Any]:
+    return {"op": "work_probe", "path": remote_path,
+            **({} if caches is None else {"caches": caches})}
 
 
 def _work_tree_request(
@@ -2732,10 +2745,13 @@ print(planned_delete(**header(), origin_absent=origin_absent))
         hashed, so the hash can be bound to a listing of that file."""
         raise NotImplementedError
 
-    def work_probe(self, remote_path: str) -> dict[str, Any]:
+    def work_probe(
+        self, remote_path: str, caches: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Whether ``remote_path`` exists, free/total bytes of the filesystem that holds
         or would hold it, and the git executable the target resolves (``None`` when
-        absent). Read-only."""
+        absent). Read-only, unless ``caches`` asks for idle git caches to be removed
+        first (the runner's ``git_caches``), whose answer is then under ``caches``."""
         raise NotImplementedError
 
     def nonregular_paths(self, remote_root: str, paths: Iterable[str]) -> list[str]:
@@ -3279,11 +3295,13 @@ class LocalSimTransport(BaseTransport):
         )
         return _hash_entry_result(remote_path, proc)
 
-    def work_probe(self, remote_path: str) -> dict[str, Any]:
+    def work_probe(
+        self, remote_path: str, caches: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         # The same runner op the SSH backends pipe to the target's python.
         proc = subprocess.run(
             [sys.executable, "-"],
-            input=_runner_program({"op": "work_probe", "path": remote_path}),
+            input=_runner_program(_work_probe_request(remote_path, caches)),
             capture_output=True, check=False,
             creationflags=_NO_WINDOW,
         )
@@ -5735,8 +5753,10 @@ class SSHPosixTransport(_SSHCommon):
     def hash_entry(self, remote_path: str) -> FileEntry:
         return _hash_entry_result(remote_path, self._runner({"op": "hash_file", "path": remote_path}))
 
-    def work_probe(self, remote_path: str) -> dict[str, Any]:
-        return _work_probe_result(self._runner({"op": "work_probe", "path": remote_path}))
+    def work_probe(
+        self, remote_path: str, caches: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return _work_probe_result(self._runner(_work_probe_request(remote_path, caches)))
 
     def nonregular_paths(self, remote_root: str, paths: Iterable[str]) -> list[str]:
         return _nonregular_result(self._runner(
@@ -6857,8 +6877,10 @@ class SSHPowerShellTransport(_SSHCommon):
     def hash_entry(self, remote_path: str) -> FileEntry:
         return _hash_entry_result(remote_path, self._runner({"op": "hash_file", "path": remote_path}))
 
-    def work_probe(self, remote_path: str) -> dict[str, Any]:
-        return _work_probe_result(self._runner({"op": "work_probe", "path": remote_path}))
+    def work_probe(
+        self, remote_path: str, caches: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return _work_probe_result(self._runner(_work_probe_request(remote_path, caches)))
 
     def nonregular_paths(self, remote_root: str, paths: Iterable[str]) -> list[str]:
         return _nonregular_result(self._runner(

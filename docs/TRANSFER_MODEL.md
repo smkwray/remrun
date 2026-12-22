@@ -216,6 +216,19 @@ links. Windows has no such calls, so there the checks are made by path and repea
 before the removal; a process running as the same user with write access to the state root
 could still redirect a removal between them.
 
+The Git cache holds one bare repository per project, and a linked worktree is a project of
+its own. A commit run marks its own cache as used, then removes up to four that no run has
+used for `[logging] git_cache_idle_days`; `remrun clean --work` removes all such caches on
+every target it cleans. A
+run's tree is a local clone with its own links to the objects or copies of them, so removing
+a cache never affects a tree. The next run from that project sends its history again.
+
+A run that would leave a target below `work_min_free_fraction` first drops what earlier runs
+left there: this controller's trees kept for more than a day since their run ended, its
+cached inputs unused for a day, and every idle Git cache. Trees that are fenced or still
+being seeded stay. The disk is then
+measured again, and the target is refused only if it is still short.
+
 Each `--input` is kept on the target in an input cache shared by every commit run there:
 one file per content, at `<state_root>/work/inputs/<sha256>`. A rerun with the same input,
 from any controller, sends nothing; the target copies the cached file into the run's tree.

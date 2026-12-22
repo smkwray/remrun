@@ -178,6 +178,10 @@ coordinator = ""
 full_log_retention_days = 3     # ok runs: strip logs+manifests after this, keep summary.json
 failed_log_retention_days = 7   # failed/aborted runs: keep heavy artifacts this long (debug)
 summary_retention_days = 7      # delete the whole run dir (tiny summary.json) after this
+# Each target keeps a copy of the Git history of every project that sent it a commit run,
+# one per linked worktree. Remove one that no run has used for this many days (a positive
+# integer); the next run from that project sends its history again.
+git_cache_idle_days = 1
 max_full_log_mb = 100           # cap a single stdout/stderr log (head+tail kept)
 # Rollback/backup area (conflicts/<id>/backup — full file copies, the main growth risk):
 backup_below_mb = 50            # don't snapshot files larger than this (regenerable; 0 = unlimited)

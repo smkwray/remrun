@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -68,6 +68,9 @@ from .transport import BaseTransport, TransportError, make_transport
 # Commit-cache refs, one per seeded run; the newest few stay as incremental bases.
 _CACHE_REFS = "refs/remrun/runs/"
 _CACHE_REFS_KEPT = 16
+# A launch removes at most this many idle git caches, so that none is held up for long by
+# what earlier ones left; `clean --work`, and a launch short of disk, remove them all.
+_CACHES_PER_LAUNCH = 4
 # Lists in summaries and events stay bounded; the count is always exact.
 _LISTED_PATHS = 200
 # The work ids work_paths allocates; nothing else is ever removed as a work tree.
@@ -506,13 +509,14 @@ def _verdict(
     if read_unknown_completion_hazard(record["project_id"], run_id=record["run_id"]):
         return record, "fenced"
     if record.get("state") != "remove_failed":
+        # A kept tree ages from when its run ended, not from when a long run began.
+        since = record.get("updated_at" if record.get("state") == "retained" else "created_at")
         try:
-            created = datetime.strptime(
-                str(record.get("created_at")), "%Y-%m-%dT%H:%M:%SZ"
-            ).replace(tzinfo=timezone.utc)
+            since = datetime.strptime(
+                str(since), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
         except ValueError:
             return None, None
-        if created > cutoff:
+        if since > cutoff:
             return record, "retention"
     return record, None
 
@@ -597,6 +601,30 @@ def prune_input_cache(
     return answer
 
 
+def _probe_work(
+    transport: BaseTransport, path: str, policy: RetentionPolicy, report: Callable[..., None],
+    *, keep: str | None = None, limit: int | None = None, dry_run: bool = False,
+) -> dict[str, Any]:
+    """``transport.work_probe(path)`` after the target removed (or, in a dry run, listed)
+    the git caches no run has used for ``[logging] git_cache_idle_days``. ``keep`` names
+    the cache about to be used. A cache that cannot be removed is reported and never
+    fails the caller."""
+    probe = transport.work_probe(path, {
+        "state_root": _state_root(transport), "keep": keep, "limit": limit,
+        "max_idle_seconds": policy.git_cache_idle_days * 86400, "dry_run": dry_run,
+    })
+    answer = probe.get("caches") or {}
+    if answer.get("removed"):
+        sizes = [item["bytes"] for item in answer["removed"] if "bytes" in item]
+        report("git_caches_prunable" if dry_run else "git_caches_pruned",
+               count=len(answer["removed"]), kept=answer["kept"],
+               **({"bytes": sum(sizes)} if dry_run else {}))
+    if answer.get("failed") or answer.get("status") == "refused":
+        report("git_caches_failed", detail=answer.get("reason") or "; ".join(
+            f"{item['cache']}: {item['reason']}" for item in answer["failed"][:3]))
+    return probe
+
+
 def _reach(device: Device) -> tuple[BaseTransport | None, str | None]:
     """A transport to ``device`` with its state root resolved, or why there is none."""
     try:
@@ -667,10 +695,10 @@ def clean_work_trees(
     failed_targets: list[str] = []
     for folder, ids in folders.items():
         cached = (folder / _INPUT_CACHE_MARK).exists()
-        if not ids and not cached:
-            continue
         tell = partial(report, target=folder.name)
         owners = sorted(name for name in devices if _keeps_records_in(name, folder))
+        if not ids and not cached and len(owners) != 1:
+            continue  # nothing recorded there, and no device to ask about its git caches
         if len(owners) != 1:
             tell("work_target_failed", work_ids=ids, detail=(
                 f"devices {', '.join(owners)} share this controller's record folder"
@@ -697,8 +725,6 @@ def clean_work_trees(
                 kept += 1
             else:
                 due.append(path)
-        if not due and not cached:
-            continue
         removing: list[str] = []  # in a dry run, the trees it lists as prunable
         transport, detail = _reach(devices[name])
         if transport is None:
@@ -757,6 +783,13 @@ def clean_work_trees(
                 tell("work_failed", work_id=path.stem, detail=str(exc))
                 failed += 1
         else:
+            try:
+                _probe_work(transport, transport.native_join(_state_root(transport), "work"),
+                            policy, tell, dry_run=dry_run)
+            except (ValueError, TransportError, OSError) as exc:
+                tell("git_caches_failed", detail=str(exc))
+                failed_targets.append(folder.name)
+                continue
             if not cached:
                 continue
             try:
@@ -972,8 +1005,10 @@ def seed_commit_tree(
         meta = _bounded_metadata_transport(transport, limit)
     except GitSyncError as exc:
         raise CandidateRefusal("git-memory-limit-missing", str(exc)) from exc
+    keep = re.split(r"[\\/]", work.cache)[-1]
     try:
-        probe = transport.work_probe(work.cache)
+        probe = _probe_work(transport, work.cache, policy, report, keep=keep,
+                            limit=_CACHES_PER_LAUNCH)
     except (TransportError, NotImplementedError, OSError) as exc:
         raise CandidateRefusal(
             "disk-unmeasured", f"cannot measure free space under {work.root}: {exc}"
@@ -1009,6 +1044,11 @@ def seed_commit_tree(
         report("work_disk", free_bytes=free, total_bytes=total, needed_bytes=needed,
                min_free_fraction=floor, bundle="incremental" if prerequisites and has_bundle
                else "full" if has_bundle else "cached")
+        if free - needed < floor * total:
+            # Make room out of what earlier runs left before turning this one away.
+            free, total = _make_room(transport, plan, policy, work, keep, wanted, report)
+            report("work_disk", free_bytes=free, total_bytes=total, needed_bytes=needed,
+                   min_free_fraction=floor, phase="after-cleanup")
         if free - needed < floor * total:
             raise CandidateRefusal(
                 "disk-floor",
@@ -1071,6 +1111,26 @@ def seed_commit_tree(
         local_root, plan.tree_excludes, hash_below_bytes=plan.hash_below_bytes or None,
         include_paths=outputs, within=outputs,
     ))
+
+
+def _make_room(
+    transport: BaseTransport, plan: RunPlan, policy: RetentionPolicy, work: CommitWork,
+    keep: str, wanted: dict[str, int], report: Callable[..., None],
+) -> tuple[int, int]:
+    """On a target short of disk, keep what finished runs left for one day only: their
+    trees and cached inputs, and every idle git cache. Trees whose run may still be going,
+    or still holds its lease, stay as always. Returns the free and total bytes then."""
+    short = replace(policy, failed_log_days=min(policy.failed_log_days, 1))
+    prune_work_trees(transport, plan, short, report)
+    try:
+        if wanted or _input_cache_mark(plan.target.name).exists():
+            prune_input_cache(transport, plan.target.name, short, report, keep=sorted(wanted))
+        probe = _probe_work(transport, work.cache, short, report, keep=keep)
+    except (ValueError, TransportError, NotImplementedError, OSError) as exc:
+        raise CandidateRefusal(
+            "disk-unmeasured", f"cannot measure free space under {work.root}: {exc}"
+        ) from exc
+    return int(probe["free_bytes"]), int(probe["total_bytes"])
 
 
 def _init_cache(git: BaseTransport, work: CommitWork) -> None:

@@ -437,6 +437,10 @@ def load_retention(config: RemrunConfig):
             "defaults.toml [logging] abandon_unresolved_after_days must be a positive "
             f"integer, got {abandon_days!r}"
         )
+    cache_days = lg.get("git_cache_idle_days", 1)
+    if isinstance(cache_days, bool) or not isinstance(cache_days, int) or cache_days <= 0:
+        raise ValueError("defaults.toml [logging] git_cache_idle_days must be a positive "
+                         f"integer, got {cache_days!r}")
     return RetentionPolicy(
         full_log_days=int(lg.get("full_log_retention_days", 3)),
         failed_log_days=int(lg.get("failed_log_retention_days", 7)),
@@ -446,6 +450,7 @@ def load_retention(config: RemrunConfig):
         backup_days=int(lg.get("backup_retention_days", 3)),
         max_backup_bytes=_mb("max_backup_mb", 1024),
         abandon_unresolved_days=abandon_days,
+        git_cache_idle_days=cache_days,
     )
 
 

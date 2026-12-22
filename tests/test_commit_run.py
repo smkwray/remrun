@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -813,7 +814,7 @@ def test_symlinks_the_command_leaves_under_an_output_are_held_never_dropped(comm
     ]) == (EXIT_CONFLICT, None)
     (record_path,) = (env["state"] / "commit-work").glob("*/*.json")
     record = json.loads(record_path.read_text())
-    record_path.write_text(json.dumps({**record, "created_at": "2000-01-01T00:00:00Z"}))
+    record_path.write_text(json.dumps({**record, "updated_at": "2000-01-01T00:00:00Z"}))
     disjoint = ["run", "LOCAL_SIM", "--transfer", "commit", "--output", "other/", "--",
                 *_py("print(1)")]
     assert main(disjoint) == EXIT_OK
@@ -1240,7 +1241,7 @@ def test_an_expired_kept_lease_is_abandoned_and_the_overlapping_run_proceeds(
     monkeypatch.setattr(LocalSimTransport, "pull_files", real_pull)
     (fence,) = (env["state"] / "hazards" / "project").glob("*/runs/*.json")
     record = json.loads(fence.read_text(encoding="utf-8"))
-    record["created_at"] = "2026-01-01T00:00:00Z"
+    record["created_at"] = record["updated_at"] = "2026-01-01T00:00:00Z"
     fence.write_text(json.dumps(record), encoding="utf-8")
     capsys.readouterr()
 
@@ -1277,7 +1278,7 @@ def test_a_live_commit_runs_expired_lease_is_kept(commit_env, monkeypatch, capsy
             asked.append(1)
             (fence,) = fences
             record = json.loads(fence.read_text(encoding="utf-8"))
-            record["created_at"] = "2026-01-01T00:00:00Z"
+            record["created_at"] = record["updated_at"] = "2026-01-01T00:00:00Z"
             fence.write_text(json.dumps(record), encoding="utf-8")
             seen.append(_overlapping_refusal(env, capsys))
         return real_exec(self, *args, **kwargs)
@@ -1416,7 +1417,7 @@ def test_retained_trees_are_pruned_after_the_failed_log_retention(commit_env):
     assert status == 3
     (record_path,) = (env["state"] / "commit-work").glob("*/*.json")
     record = json.loads(record_path.read_text())
-    record["created_at"] = "2000-01-01T00:00:00Z"
+    record["created_at"] = record["updated_at"] = "2000-01-01T00:00:00Z"
     record_path.write_text(json.dumps(record))
     assert main(["run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
                  *_py("print(1)")]) == EXIT_OK
@@ -1441,7 +1442,8 @@ def test_pruning_removes_only_the_work_directory_a_record_names_for_its_own_id(
     assert status == 3
     (record_path,) = (env["state"] / "commit-work").glob("*/*.json")
     record = json.loads(record_path.read_text())
-    record.update(created_at="2000-01-01T00:00:00Z", path=str(victim))
+    record.update(created_at="2000-01-01T00:00:00Z",
+                  updated_at="2000-01-01T00:00:00Z", path=str(victim))
     record_path.write_text(json.dumps(record))
     misnamed = record_path.with_name("0123456789.json")
     misnamed.write_text(json.dumps(record))
@@ -1607,7 +1609,7 @@ def test_disk_floor_refuses_before_any_target_write(commit_env, capsys, monkeypa
         "work_min_free_fraction = 0.9999999", "work_min_free_fraction = 0.0"
     ))
 
-    def unmeasured(self, remote_path):  # noqa: ANN001
+    def unmeasured(self, remote_path, caches=None):  # noqa: ANN001
         raise TransportError("probe failed")
 
     monkeypatch.setattr(LocalSimTransport, "work_probe", unmeasured)
@@ -1615,7 +1617,7 @@ def test_disk_floor_refuses_before_any_target_write(commit_env, capsys, monkeypa
     assert "disk-unmeasured" in capsys.readouterr().err
     assert not marker.exists() and not (env["target_state"] / "work").exists()
 
-    monkeypatch.setattr(LocalSimTransport, "work_probe", lambda self, path: {
+    monkeypatch.setattr(LocalSimTransport, "work_probe", lambda self, path, caches=None: {
         "path": path, "exists": False, "free_bytes": 10**12, "total_bytes": 10**12,
         "git": None,
     })
@@ -2528,8 +2530,8 @@ def test_an_input_pruned_after_the_launch_counted_it_is_sent_only_within_the_flo
     ))
     total, real_probe = 10**12, LocalSimTransport.work_probe
 
-    def probe(self, path):  # noqa: ANN001
-        answer = real_probe(self, path)
+    def probe(self, path, caches=None):  # noqa: ANN001
+        answer = real_probe(self, path, caches)
         if entry.exists():
             entry.unlink()  # another controller's prune, after this launch's inventory
         # Room above the floor for one copy of the input, not for two.
@@ -3354,7 +3356,7 @@ def test_windows_seeding_uses_native_paths_and_long_path_git(commit_env, monkeyp
         execs.append((list(command), cwd))
         return ExecResult(0, "", "", None)
 
-    monkeypatch.setattr(t, "work_probe", lambda path: {
+    monkeypatch.setattr(t, "work_probe", lambda path, caches=None: {
         "path": path, "exists": False, "free_bytes": 10**12, "total_bytes": 10**12,
         "git": "C:\\Program Files\\Git\\cmd\\git.exe",
     })
@@ -3444,7 +3446,7 @@ def test_a_windows_target_places_inputs_from_its_cache_by_native_paths(commit_en
 
     monkeypatch.setattr(t, "_remote", target)
     monkeypatch.setattr(t, "materialize_input", upload)
-    monkeypatch.setattr(t, "work_probe", lambda path: {
+    monkeypatch.setattr(t, "work_probe", lambda path, caches=None: {
         "path": path, "exists": False, "free_bytes": 10**12, "total_bytes": 10**12,
         "git": "C:\\Program Files\\Git\\cmd\\git.exe",
     })
@@ -3579,3 +3581,181 @@ def test_a_half_made_cache_is_finished_rather_than_fatal(commit_env):
                                    *_py(_write("out/a.txt", "two"))])
     assert code == 0, _summary(state, run_id)
     assert (commit_env["project"] / "out" / "a.txt").read_text() == "two"
+
+
+# --- idle git caches and a target short of disk --------------------------------------
+
+_DAY = 86400
+
+
+def _git_cache(state_root: Path, name: str, idle_days: float) -> Path:
+    """A cache another project's run left on the target, last used ``idle_days`` ago."""
+    cache = state_root / "work" / "git" / name
+    refs = cache / "refs" / "remrun" / "runs"
+    refs.mkdir(parents=True)
+    (cache / "objects").mkdir()
+    blob = cache / "objects" / "pack"
+    blob.write_bytes(b"x" * 1000)
+    blob.chmod(0o444)  # as git leaves its object files
+    then = time.time() - idle_days * _DAY
+    for path in (refs, cache):
+        os.utime(path, (then, then))
+    return cache
+
+
+def _prune_caches(root: Path, **request) -> dict:  # noqa: ANN003
+    from remrun.remote import runner
+
+    return runner.git_caches({"state_root": str(root), "max_idle_seconds": _DAY, **request})
+
+
+@pytest.fixture(params=[True, False], ids=["by-handle", "by-path"])
+def either_way(request, monkeypatch):
+    """The removal through directory handles, and by path as on Windows."""
+    from remrun.remote import runner
+
+    if request.param and not runner._PINNED:
+        pytest.skip("no directory handles here")
+    monkeypatch.setattr(runner, "_PINNED", request.param)
+    return runner
+
+
+def test_idle_git_caches_go_and_nothing_else_does(tmp_path, either_way):
+    # One cache per worktree, never removed, filled a target's disk until it refused work.
+    names = [f"{index:016x}.git" for index in range(5)]
+    oldest, older, fresh, mine, stopped = (
+        _git_cache(tmp_path, name, days) for name, days in zip(names, (9, 3, 0.5, 30, 0.1)))
+    stopped = stopped.rename(stopped.with_name(stopped.name + ".removing"))
+    os.utime(stopped, (1, 1))
+    os.utime(stopped / "refs" / "remrun" / "runs", (1, 1))
+    strange = _git_cache(tmp_path, "notes.git", 30)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    link = tmp_path / "work" / "git" / f"{9:016x}.git"
+    link.symlink_to(outside, target_is_directory=True)
+
+    listed = _prune_caches(tmp_path, keep=mine.name, dry_run=True)
+    assert [item["cache"] for item in listed["removed"]] == [stopped.name[:-9], names[0], names[1]]
+    assert [item["bytes"] for item in listed["removed"]] == [1000] * 3
+    assert oldest.exists() and stopped.exists()
+
+    first = _prune_caches(tmp_path, keep=mine.name, limit=2)
+    assert [item["cache"] for item in first["removed"]] == [stopped.name[:-9], names[0]]
+    assert older.exists()  # the limit keeps one launch from doing all the work
+
+    second = _prune_caches(tmp_path, keep=mine.name)
+    assert second["removed"] == [{"cache": names[1]}] and second["failed"] == []
+    assert not any(path.exists() for path in (stopped, oldest, older))
+    assert fresh.exists() and mine.exists() and strange.exists()
+    assert (outside / "keep.txt").read_text() == "keep"
+    # Named as about to be used, it now counts as used: another launch leaves it.
+    assert _prune_caches(tmp_path)["removed"] == [] and mine.exists()
+
+
+def test_a_git_cache_used_just_as_it_is_removed_is_put_back(tmp_path, either_way, monkeypatch):
+    cache = _git_cache(tmp_path, f"{1:016x}.git", 5)
+    real = os.rename
+
+    def rename(old, new, **where):  # noqa: ANN001, ANN003
+        if str(new).endswith(".removing"):
+            os.utime(cache)  # another controller's run, after this one judged it idle
+        return real(old, new, **where)
+
+    monkeypatch.setattr(either_way.os, "rename", rename)
+    answer = _prune_caches(tmp_path)
+    assert (answer["removed"], answer["kept"]) == ([], 1)
+    assert (cache / "objects" / "pack").read_bytes() == b"x" * 1000
+
+
+def test_a_git_cache_used_while_others_are_removed_is_never_moved(
+    tmp_path, either_way, monkeypatch,
+):
+    # Removing many takes minutes. A run that starts meanwhile must find its cache in
+    # place at every moment, not only have it put back.
+    first = _git_cache(tmp_path, f"{1:016x}.git", 9)
+    second = _git_cache(tmp_path, f"{2:016x}.git", 5)
+    real, moved = os.rename, []
+
+    def rename(old, new, **where):  # noqa: ANN001, ANN003
+        moved.append(Path(old).name)
+        os.utime(second)  # its run starts while the first is being removed
+        return real(old, new, **where)
+
+    monkeypatch.setattr(either_way.os, "rename", rename)
+    answer = _prune_caches(tmp_path)
+    assert answer["removed"] == [{"cache": first.name}] and answer["kept"] == 1
+    assert moved == [first.name]
+
+
+def test_a_launch_removes_idle_caches_and_kept_trees_still_work(commit_env):
+    """A kept tree is a failed run's evidence. It must stay a whole checkout once the
+    cache it was cloned from has gone."""
+    env = commit_env
+    assert main(["run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+                 *_py("raise SystemExit(3)")]) == 3
+    (work_id,) = _work_dirs(env)
+    (own,) = (env["target_state"] / "work" / "git").iterdir()
+    gone = own.rename(own.with_name(f"{1:016x}.git"))  # as if from another worktree
+    for path in (gone / "refs" / "remrun" / "runs", gone):
+        os.utime(path, (1, 1))
+    assert main(["run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+                 *_py("print(1)")]) == EXIT_OK
+    assert not gone.exists() and own.exists()
+    tree = env["target_state"] / "work" / work_id / "tree"
+    assert "dangling" not in _git(tree, "fsck", "--full") and _git(tree, "status", "--short") == ""
+
+
+def test_a_target_short_of_disk_first_drops_what_old_runs_left(commit_env, monkeypatch, capsys):
+    """A full target used to refuse every run while remrun's own leftovers filled it.
+    They go first; the last day's failed runs stay, since someone may be reading them."""
+    env = commit_env
+    fail = ["run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+            *_py("raise SystemExit(3)")]
+    assert main(fail) == 3
+    (old,) = _work_dirs(env)
+    record = next((env["state"] / "commit-work").glob(f"*/{old}.json"))
+    then = datetime.now(timezone.utc) - timedelta(days=2)
+    record.write_text(json.dumps({**json.loads(record.read_text()),
+                                  "updated_at": then.strftime("%Y-%m-%dT%H:%M:%SZ")}))
+    assert main(fail) == 3
+    (recent,) = _work_dirs(env) - {old}
+    caches = [_git_cache(env["target_state"], f"{index:016x}.git", 2) for index in range(6)]
+    env["defaults"].write_text(env["defaults"].read_text().replace(
+        "work_min_free_fraction = 0.0", "work_min_free_fraction = 0.5"))
+    real = LocalSimTransport.work_probe
+    total = 10**12
+
+    def probe(self, path, caches_request=None):  # noqa: ANN001
+        answer = real(self, path, caches_request)
+        full = old in _work_dirs(env) or any(cache.exists() for cache in caches)
+        return {**answer, "total_bytes": total,
+                "free_bytes": total // 2 + (0 if full else 10**9)}
+
+    monkeypatch.setattr(LocalSimTransport, "work_probe", probe)
+    capsys.readouterr()
+    assert main(["run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+                 *_py("print(1)")]) == EXIT_OK
+    assert _work_dirs(env) == {recent}
+
+
+def test_a_removal_that_stopped_half_way_can_be_finished_later(tmp_path, either_way, monkeypatch):
+    # Another program held one file open. The first attempt had already deleted the owner
+    # marker, so every later one was refused as another run's tree and it stayed forever.
+    runner = either_way
+    _mark_runs(runner, tmp_path, "0123456789")
+    tree = tmp_path / "work" / "0123456789"
+    (tree / "held.png").write_text("x")
+    request = {"action": "remove", "state_root": str(tmp_path), "work_id": "0123456789",
+               "owner": "o0"}
+
+    def interrupted(*_args):
+        (tree / "owner").unlink()
+        raise PermissionError("held.png is open in another program")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(runner, "_remove_tree", interrupted)
+        patched.setattr(runner, "_remove_tree_by_path", interrupted)
+        with pytest.raises(PermissionError):
+            runner.work_tree(request)
+    assert runner.work_tree(request) == {"status": "removed"} and not tree.exists()
