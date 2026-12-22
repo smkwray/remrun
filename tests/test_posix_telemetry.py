@@ -612,6 +612,69 @@ def test_detailed_private_profile_marks_stable_read_failure_incomplete(
     assert samples.peak_private_resident_bytes is None
 
 
+def _tree(rss: int) -> list[telemetry.ProcessRow]:
+    return [telemetry.ProcessRow(pid=123, ppid=1, rss_bytes=rss, cpu_sec=0.0,
+                                 identity="123:start")]
+
+
+def test_private_memory_is_read_rarely_but_never_misses_growth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Reading private memory walks every page the command has mapped. Done at every
+    # sample, it cost up to half a core per guarded command on machines short of cores.
+    # The learned peak must stay right all the same: a run that needs more than it
+    # learned is refused, or admitted beside work it has no room for.
+    clock = [100.0]
+    monkeypatch.setattr(telemetry.time, "monotonic", lambda: clock[0])
+    reads: list[int] = []
+
+    def private_sum(tree: list[telemetry.ProcessRow]) -> int:
+        reads.append(tree[0].rss_bytes)
+        return tree[0].rss_bytes // 2
+
+    monkeypatch.setattr(telemetry, "_private_resident_sum", private_sum)
+    samples = telemetry.Samples()
+
+    def sample(rss: int, times: int) -> None:
+        for _ in range(times):
+            samples.record_private_tree(_tree(rss))
+            clock[0] += telemetry.SAMPLE_INTERVAL_S
+
+    sample(1000, 2)
+    assert len(reads) == 2  # a command that ends within a second is still profiled
+    sample(1000, 150)
+    assert len(reads) <= 2 + 31 / telemetry.PRIVATE_SAMPLE_INTERVAL_S
+
+    # A spike that lasts one sample, between two regular reads.
+    clock[0] += 0.01
+    samples.record_private_tree(_tree(1000))
+    before = len(reads)
+    sample(4000, 1)
+    sample(1000, 3)
+    assert reads[before:before + 1] == [4000]
+    assert samples.peak_private_resident_bytes == 2000
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_linux_scan_sees_a_process_whose_name_is_not_ascii() -> None:
+    # A process may name itself anything. One the scan skipped was outside its guard's
+    # memory limit and was not stopped with the rest of its command.
+    child = subprocess.Popen(
+        [sys.executable, "-c",
+         "import time; open('/proc/self/comm', 'wb').write('caf\u00e9) 1 x'.encode()); "
+         "print('ready', flush=True); time.sleep(60)"],
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert child.stdout is not None and child.stdout.readline() == b"ready\n"
+        row = telemetry._processes()[child.pid]
+        assert (row.ppid, row.rss_bytes > 0) == (os.getpid(), True)
+        assert telemetry._identity_for_pid(child.pid) == row.identity
+    finally:
+        child.kill()
+        child.wait()
+
+
 def _guarded_helper_argv(
     payload: dict[str, object],
     *,

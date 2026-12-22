@@ -36,6 +36,11 @@ TELEMETRY_MARKER = "\n__REMRUN_TELEMETRY__ "
 MEMORY_ADMISSION_MARKER = "__REMRUN_MEMORY_ADMISSION__ "
 SAMPLE_INTERVAL_S = 0.2
 PRESSURE_SAMPLE_INTERVAL_S = 1.0
+# Private memory is read only to learn what a command needs, never to stop one, and one
+# read costs far more than the whole process table: the kernel walks every page the tree
+# has mapped. Between these reads, growth in the tree's RSS asks for one at once.
+PRIVATE_SAMPLE_INTERVAL_S = 2.0
+PRIVATE_SAMPLE_GROWTH = 1.05
 GPU_SAMPLE_INTERVAL_S = 5.0 if sys.platform == "darwin" else 1.0
 DESCENDANT_GRACE_S = 1.0
 MIB = 1024 * 1024
@@ -185,6 +190,20 @@ class _CommandNotStarted(RuntimeError):
     """The detailed wrapper failed before the user command was launched."""
 
 
+def _linux_stat_fields(pid: int | str) -> list[bytes]:
+    """The fields of ``/proc/<pid>/stat`` after the process name, up to its RSS.
+
+    Neither buffered nor decoded: a guard reads this for every process, five times a
+    second, and a process may give itself a name in any encoding.
+    """
+    fd = os.open(f"/proc/{pid}/stat", os.O_RDONLY)
+    try:
+        raw = os.read(fd, 4096)
+    finally:
+        os.close(fd)
+    return raw[raw.rfind(b")") + 2:].split(None, 22)
+
+
 def _linux_processes() -> dict[int, ProcessRow]:
     rows: dict[int, ProcessRow] = {}
     page_size = int(os.sysconf("SC_PAGE_SIZE"))
@@ -193,13 +212,11 @@ def _linux_processes() -> dict[int, ProcessRow]:
         if not name.isdigit():
             continue
         try:
-            text = open(f"/proc/{name}/stat", encoding="ascii").read()
-            end = text.rfind(")")
-            fields = text[end + 2:].split()
+            fields = _linux_stat_fields(name)
             pid = int(name)
             ppid = int(fields[1])
             cpu_sec = (int(fields[11]) + int(fields[12])) / ticks
-            start_ticks = fields[19]
+            start_ticks = fields[19].decode("ascii")
             rss_bytes = max(0, int(fields[21])) * page_size
             rows[pid] = ProcessRow(
                 pid=pid,
@@ -2314,6 +2331,32 @@ def _gpu_reading() -> tuple[str, str, list[dict[str, object]]]:
     return "unknown", "unavailable", []
 
 
+class _PrivateSchedule:
+    """When a command's private memory is worth reading again.
+
+    A peak can only pass the last one if the tree's memory grew, which its RSS shows at
+    every sample, or if shared pages turned private, which the regular reads catch. The
+    first two reads are not spaced out, so a short command still gets both.
+    """
+
+    def __init__(self) -> None:
+        self._reads = 0
+        self._next_at = 0.0
+        self._rss_read = 0
+
+    def due(self, tree: list[ProcessRow], now: float) -> bool:
+        return (
+            self._reads < 2
+            or now >= self._next_at
+            or sum(row.rss_bytes for row in tree) > self._rss_read * PRIVATE_SAMPLE_GROWTH
+        )
+
+    def done(self, tree: list[ProcessRow], now: float) -> None:
+        self._reads += 1
+        self._next_at = now + PRIVATE_SAMPLE_INTERVAL_S
+        self._rss_read = max(self._rss_read, sum(row.rss_bytes for row in tree))
+
+
 class Samples:
     def __init__(self) -> None:
         self.known: dict[int, str] = {}
@@ -2325,6 +2368,7 @@ class Samples:
         self.private_sample_count = 0
         self.private_sampling_complete = True
         self.private_sampling_errors: list[str] = []
+        self._private_schedule = _PrivateSchedule()
         self.errors: list[str] = []
         self._host_cpu_prior: tuple[int, int] | None = None
         self._host_busy: list[float] = []
@@ -2371,7 +2415,10 @@ class Samples:
         return active
 
     def record_private_tree(self, tree: list[ProcessRow]) -> None:
-        if not tree:
+        now = time.monotonic()
+        # One failed read already makes the profile unusable: more would cost and add nothing.
+        if not tree or not self.private_sampling_complete \
+                or not self._private_schedule.due(tree, now):
             return
         try:
             private_bytes = _private_resident_sum(tree)
@@ -2383,6 +2430,7 @@ class Samples:
                 f"private memory: {type(exc).__name__}"
             )
             return
+        self._private_schedule.done(tree, now)
         self.private_sample_count += 1
         self.peak_private_resident_bytes = max(
             self.peak_private_resident_bytes or 0, private_bytes
@@ -3026,10 +3074,7 @@ def _identity_for_pid(pid: int) -> str | None:
         return None
     if sys.platform.startswith("linux") and os.path.exists("/proc/self/stat"):
         try:
-            text = open(f"/proc/{pid}/stat", encoding="ascii").read()
-            end = text.rfind(")")
-            fields = text[end + 2:].split()
-            return f"{pid}:{fields[19]}"
+            return f"{pid}:{_linux_stat_fields(pid)[19].decode('ascii')}"
         except (FileNotFoundError, PermissionError, ProcessLookupError, IndexError):
             return None
     if sys.platform == "darwin":
@@ -3519,6 +3564,7 @@ def _guarded_run(
     direct_rc: int | None = None
     started = time.monotonic()
     samples = Samples() if detailed else None
+    private_schedule = _PrivateSchedule()
     old_handlers: dict[int, object] = {}
     gate_write: int | None = None
     exec_status_fd: int | None = None
@@ -3528,13 +3574,15 @@ def _guarded_run(
 
     def record_profile_tree(tree: list[ProcessRow]) -> None:
         nonlocal profile_peak_bytes, profile_sample_count, profile_sampling_complete
-        if not tree:
+        now = time.monotonic()
+        if not tree or not profile_sampling_complete or not private_schedule.due(tree, now):
             return
         try:
             private_bytes = _private_resident_sum(tree)
         except Exception:
             profile_sampling_complete = False
             return
+        private_schedule.done(tree, now)
         profile_sample_count += 1
         profile_peak_bytes = max(profile_peak_bytes or 0, private_bytes)
 
