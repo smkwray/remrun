@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -1433,15 +1434,74 @@ def test_a_dead_holders_grant_returns_once_the_registry_shows_its_job_gone(
     assert "admission_release_failed" not in capsys.readouterr().err
 
 
+def _unclear_row(run_id: str) -> dict:
+    """A registry row whose job the target can no longer tell is running or not."""
+    return {"job_id": run_id, "project": "proj1", "target": "TEST", "state": "UNKNOWN",
+            "source_controller": cli.controller_label()}
+
+
+def test_another_jobs_unclear_row_does_not_hold_a_dead_runs_grant(admitted, monkeypatch):
+    # One leftover row can stay unclear until its target restarts. It made the registry
+    # answer "partial", and no dead run on that device got its cores back for days.
+    run_id, request_id = _lost_run(admitted, monkeypatch)
+    monkeypatch.setattr(_Registry, "answer", {
+        "status": "partial", "errors": [], "jobs": [_unclear_row("some-other-run")]})
+    assert main(["admit", "list"]) == EXIT_OK
+    assert admitted["ledger"].status(request_id)["state"] == "released"
+    assert cli.read_unknown_completion_hazard("proj1")["run_id"] == run_id
+
+
+def test_a_dead_runs_grant_returns_although_its_journal_folder_was_deleted(
+    admitted, monkeypatch, capsys,
+):
+    # State is safe to delete, and a disk cleanup deleted these folders: without a
+    # summary nothing ever asked the target, so the cores stayed taken for good.
+    run_id, request_id = _lost_run(admitted, monkeypatch)
+    shutil.rmtree(admitted["state"] / "runs" / run_id)
+    monkeypatch.setattr(_Registry, "answer", {"status": "ok", "errors": [], "jobs": []})
+    # Its records can no longer say it was past environment setup, which registers no
+    # job, so it waits out the longest setup allowed.
+    _age_fences(admitted["state"], minutes=23 * 60)
+    assert main(["admit", "list"]) == EXIT_OK
+    assert admitted["ledger"].status(request_id)["state"] == "granted"
+    monkeypatch.setattr(cli, "_REGISTRY_RECHECK_SECONDS", 0.0)
+    _age_fences(admitted["state"], minutes=25 * 60)
+    assert main(["admit", "list"]) == EXIT_OK
+    assert admitted["ledger"].status(request_id)["state"] == "released"
+    assert cli.read_unknown_completion_hazard("proj1")["run_id"] == run_id
+
+
+def test_an_ended_run_can_be_resolved_after_its_journal_folder_was_deleted(
+    admitted, monkeypatch, capsys,
+):
+    # The command remrun's own guidance names must not need the records that are gone,
+    # or the project stays fenced and the device short of cores with no way out.
+    run_id, request_id = _lost_run(admitted, monkeypatch)
+    shutil.rmtree(admitted["state"] / "runs" / run_id)
+    assert main(["resolve-unknown", run_id, "--confirmed-ended"]) == EXIT_OK
+    assert cli.read_unknown_completion_hazard("proj1") is None
+    assert admitted["ledger"].status(request_id)["state"] == "released"
+    summary = json.loads(
+        (admitted["state"] / "runs" / run_id / "summary.json").read_text())
+    assert summary["unknown_resolution"]["action"] == "confirmed-ended"
+    # A run no fence names is still refused: there is nothing to resolve.
+    assert main(["resolve-unknown", run_id[:-6] + "ffffff", "--confirmed-ended"]) != EXIT_OK
+
+
 @pytest.mark.parametrize("why", [
-    "running", "unreadable", "partial", "just launched", "alive", "setup", "unobserved"])
+    "running", "unreadable", "partial", "bad row", "unclear", "just launched", "alive",
+    "setup", "unobserved"])
 def test_a_grant_stays_while_its_command_may_be_running(admitted, monkeypatch, why):
     run_id, request_id = _lost_run(admitted, monkeypatch)
     gone = {"status": "ok", "jobs": []}
     job = {"job_id": run_id, "project": "proj1", "target": "TEST", "state": "RUNNING",
            "source_controller": cli.controller_label()}
     answer = {"running": {"status": "ok", "jobs": [job]}, "unreadable": {},
-              "partial": {"status": "partial", "jobs": []}}.get(why, gone)
+              "partial": {"status": "partial", "jobs": []},
+              # A row that could not be read may be this run's.
+              "bad row": {"status": "partial", "errors": [{"kind": "invalid"}], "jobs": []},
+              "unclear": {"status": "partial", "errors": [],
+                          "jobs": [_unclear_row(run_id)]}}.get(why, gone)
     monkeypatch.setattr(_Registry, "answer", answer)
     if why == "just launched":  # it may not have registered yet
         _age_fences(admitted["state"], minutes=0)

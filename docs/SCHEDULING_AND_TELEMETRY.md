@@ -458,9 +458,12 @@ An unreadable run record or a run still in preflight keeps its grant.
 A process that is killed releases nothing. Each declared run and `observe` therefore records
 itself as the holder of its requests, and before this controller next talks to admission
 it ends those of holders that have exited: at once when nothing was launched, otherwise once
-the target's job registry, read in full, shows the job is not running. A job that is running, a
-registry that cannot be read, a job launched in the last two minutes, environment setup, and a
-run on a target that does not observe its jobs all keep the grant. Once an `observe` command
+the target's job registry, read in full, shows the job is not running. A job that is running or
+whose own row is unclear, a registry that cannot be read, a job launched in the last two minutes,
+environment setup, and a run on a target that does not observe its jobs all keep the grant.
+Another job's unclear row does not. If the run's journal folder was deleted, nothing says whether
+it was still in environment setup, so its grant returns a little over 24 hours after its fence was
+written, once setup must have timed out. Once an `observe` command
 has started it is the holder itself, so its grant lasts as long as it does. Only the grant is ended. The run's fence, which
 protects its files, follows the slower rule in
 [USAGE.md](USAGE.md#when-completion-is-unknown). If a release itself fails, the run reports

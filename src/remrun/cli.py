@@ -24,6 +24,7 @@ from typing import Any, NoReturn
 from . import __version__
 from .bootstrap import (
     BootstrapConfigError,
+    MAX_TIMEOUT_SECONDS as MAX_SETUP_SECONDS,
     bootstrap_inputs_match,
     commit_lock_input_problems,
     execute_bootstrap,
@@ -2421,7 +2422,8 @@ def _release_after_recovery(
 
 
 def _release_confirmed_ended(run_id: str, target: str, reporter: Reporter) -> None:
-    """After `resolve-unknown --confirmed-ended`: release the grant the run recorded."""
+    """After `resolve-unknown --confirmed-ended`: release the grant the run recorded, or,
+    when its records are gone, the one this controller's holder records name for it."""
     rdir = run_dir(run_id)
     try:
         record = read_json(_durable_record_path(rdir)) or read_json(rdir / "summary.json")
@@ -2430,12 +2432,15 @@ def _release_confirmed_ended(run_id: str, target: str, reporter: Reporter) -> No
     plan_doc = record.get("plan") if isinstance(record, dict) else None
     admission = plan_doc.get("admission") if isinstance(plan_doc, dict) else None
     project = plan_doc.get("project") if isinstance(plan_doc, dict) else None
-    if not isinstance(admission, dict) or not isinstance(project, dict):
+    if plan_doc is not None and not (isinstance(admission, dict) and isinstance(project, dict)):
         return
     try:
         config = load_config()
+        if plan_doc is None:
+            _end_orphaned_grants(reporter, config)
+            return
     except Exception as exc:  # noqa: BLE001
-        reporter.event("admission_release_failed", request_id=admission.get("request_id"),
+        reporter.event("admission_release_failed", request_id=(admission or {}).get("request_id"),
                        message=str(exc))
         return
     _release_admission(admission, str(project.get("project_id")), [run_id], reporter, config,
@@ -2592,9 +2597,13 @@ def _registry_answer(
     *, ask: bool, durable: bool, payloads: dict[str, object] | None = None,
 ) -> str | None:
     """What ``target``'s job registry says about the run's command: ``running`` (an
-    exact RUNNING row), ``absent`` (the registry was read in full and has none) or
-    ``unknown`` (it could not be read, or only in part). None when ``ask`` is false and
-    there is a target to ask.
+    exact RUNNING row), ``absent`` (the registry was read in full and has no row for it)
+    or ``unknown`` (it could not be read, or only in part, or cannot tell whether this
+    job is running). None when ``ask`` is false and there is a target to ask.
+
+    A ``partial`` answer that lists no errors was read in full: some rows' own state or
+    usage is unclear, and those rows are listed. Another job's unclear row, which can
+    stand until its target restarts, says nothing about this run.
 
     A durable run's target is always asked, since launching a durable run registers its
     job whether or not the target observes runs; a durable run on a target no longer
@@ -2637,13 +2646,17 @@ def _registry_answer(
     ).payload()
     keys = ("job_id", "project", "target") + (
         ("source_controller",) if controller is not None else ())
-    if any(
-        isinstance(job, dict) and job.get("state") == "RUNNING"
-        and all(job.get(key) == mine[key] for key in keys)
-        for job in (jobs if isinstance(jobs, list) else ())
-    ):
+    states = {
+        job.get("state") for job in (jobs if isinstance(jobs, list) else ())
+        if isinstance(job, dict) and all(job.get(key) == mine[key] for key in keys)
+    }
+    if "RUNNING" in states:
         return "running"
-    return "absent" if isinstance(jobs, list) and payload.get("status") == "ok" else "unknown"
+    if not isinstance(jobs, list):
+        return "unknown"
+    in_full = payload.get("status") == "ok" or (
+        payload.get("status") == "partial" and payload.get("errors") == [] and not states)
+    return "absent" if in_full else "unknown"
 
 
 def _release_bound_grant(
@@ -3045,6 +3058,8 @@ def _in_turn(kind: str, names: list[str], limit: int) -> list[str]:
 
 # How long a launched command may take to appear in its target's job registry.
 _REGISTRATION_GRACE = timedelta(minutes=2)
+# How long after its fence a run may still be setting up its environment.
+_SETUP_OVER = timedelta(seconds=MAX_SETUP_SECONDS) + _REGISTRATION_GRACE
 # How long a dead process's job that may still be running is not looked for again.
 _REGISTRY_RECHECK_SECONDS = 60.0
 
@@ -3104,13 +3119,18 @@ def _end_orphaned_grants(reporter: Reporter, config) -> None:  # noqa: ANN001
 
 def _held_command_ended(holder, config, payloads: dict[str, object]) -> bool:  # noqa: ANN001
     """Whether a dead process's run is not running its command: its records prove it, or
-    its target's job registry, read in full, shows no such job."""
+    its target's job registry, read in full, shows no such job.
+
+    A run whose journal folder was deleted has no records to say it was past environment
+    setup, which registers no job, so it waits until setup must have timed out."""
     request, run_id = holder.request, holder.run_id
     project_id, target = request.root_project, request.device
     if _possibly_running(project_id, [run_id], holder.grant) is None:
         return True
+    durable = _present(_durable_record_path(run_dir(run_id)))
+    lost = not durable and not _present(run_dir(run_id) / "summary.json")
     summary = read_json(run_dir(run_id) / "summary.json")
-    if not isinstance(summary, dict) or summary.get("phase") == "bootstrap":
+    if not lost and (not isinstance(summary, dict) or summary.get("phase") == "bootstrap"):
         return False  # environment setup runs on the target but registers no job
     fence = read_unknown_completion_hazard(project_id, run_id=run_id)
     if fence is None:
@@ -3120,9 +3140,8 @@ def _held_command_ended(holder, config, payloads: dict[str, object]) -> bool:  #
         # confirmed ended; only the release that should have followed is missing.
         return True
     age = fence_age(fence, datetime.now(timezone.utc))
-    durable = _present(_durable_record_path(run_dir(run_id)))
     device = config.devices.get(target)
-    if (age is None or age < _REGISTRATION_GRACE
+    if (age is None or age < (_SETUP_OVER if lost else _REGISTRATION_GRACE)
             or not durable and (device is None or not job_observation_enabled(device))):
         return False
     return _registry_answer(
@@ -6894,7 +6913,9 @@ def _load_resume_plan(
         or record.get("run_id") != run_id
     ):
         raise UnknownCompletionHazardError(
-            f"durable controller state is missing or malformed for {run_id!r}"
+            f"durable controller state is missing or malformed for {run_id!r}; without it "
+            "nothing can be delivered, so once the command has ended run "
+            f"`remrun resolve-unknown {run_id} --confirmed-ended`"
         )
     saved_plan = record.get("plan")
     if not isinstance(saved_plan, dict):
@@ -7568,12 +7589,20 @@ def cmd_resolve_unknown(args: argparse.Namespace, reporter: Reporter) -> int:
 
 def _resolve_lookup(run_id: str) -> tuple[Path, dict, str, dict, bool]:
     """``(summary_path, summary, project_id, fence, per_run)`` for `resolve-unknown`,
-    raising when the run has no summary or no fence of its own."""
+    raising when the run has no fence of its own or its summary is unreadable. A missing
+    summary (the journal folder was deleted) is replaced by a minimal one, as settling
+    does, with the identity its fence holds."""
     summary_path = run_dir(run_id) / "summary.json"
     summary = read_json(summary_path)
+    if summary is None and not _present(summary_path):
+        fences = unknown_completion_fences(errors=[])
+        summary = next(({"run_id": run_id, "project_id": fence["project_id"],
+                         "target": fence["target"]}
+                        for fence, _per_run in fences if fence["run_id"] == run_id), None)
     if not isinstance(summary, dict) or summary.get("run_id") != run_id:
         raise UnknownCompletionHazardError(
-            f"cannot record resolution because the original summary is missing at {summary_path}"
+            f"cannot record resolution: no unknown-completion fence names run {run_id!r}, and "
+            f"its summary at {summary_path} is missing or not a record of it"
         )
     # Some interrupted durable summaries carry identity only in their saved plan.
     project_id = summary.get("project_id")
