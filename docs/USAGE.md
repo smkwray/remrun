@@ -79,7 +79,7 @@ The steps that write into the local project tree (an ordinary run's preflight an
 
 If the SSH connection resets after `command_started`, the remote command may still be running. remrun exits `4`, records `completion_state=unknown`, and refuses further runs of the project until the run is settled. Check the target's processes or outputs first, then run `remrun resolve-unknown <run_id> --confirmed-ended`. For a durable run, run `remrun resume <run_id>` first; follow its guidance before clearing a remaining fence. `resolve-unknown` also works if the run's folder under `runs/` was deleted, but `resume` cannot deliver such a run's outputs. The fence is local to this controller's state folder.
 
-Nobody has to settle it. Once a fence is older than `[logging] abandon_unresolved_after_days` (7 days by default), or two to four times that for a durable run, remrun abandons the run by itself, unless its job is seen running. Until then, `remrun resume` finalizes a durable run and delivers its result. remrun looks for expired fences the next time a fence would refuse a run, at the prune after any run on this controller, before this controller next talks to the admission coordinator, and at `remrun clean`. Settling first takes the run's own lock without waiting, the one its `run`, `resume` and `cancel` take, so it never overlaps them; a run whose lock is held, or whose holder cannot be proved gone, is kept (`stale_run_kept`).
+Nobody has to settle it. Once a fence is older than `[logging] abandon_unresolved_after_days` (3 days by default), or two to four times that for a durable run, remrun abandons the run by itself, unless its job is seen running. Until then, `remrun resume` finalizes a durable run and delivers its result. remrun looks for expired fences the next time a fence would refuse a run, at the prune after any run on this controller, before this controller next talks to the admission coordinator, and at `remrun clean`. Settling first takes the run's own lock without waiting, the one its `run`, `resume` and `cancel` take, so it never overlaps them; a run whose lock is held, or whose holder cannot be proved gone, is kept (`stale_run_kept`).
 
 - A run that is not durable is driven by its controller, and owning its lock proves that controller is gone, so it settles at the configured age.
 - A durable job outlives its controller, and launching it registered the job in its target's job registry whether or not the target observes runs. Its run settles at twice the configured age once that registry, read in full, shows no such job running. While the registry cannot be read (the target is unreachable or no longer configured, or the query fails) the run is kept, and it settles anyway at four times the age, its end recorded as `assumed after 4x, registry unavailable`.
@@ -142,14 +142,14 @@ remrun keeps its own records outside the project: `~/.local/state/remrun` on mac
 | Setting | Default | Effect |
 |---|---|---|
 | `full_log_retention_days` | 3 | Remove logs and manifests of successful runs, keeping `summary.json` |
-| `failed_log_retention_days` | 7 | Keep the logs of failed runs this long |
+| `failed_log_retention_days` | 3 | Keep the logs of failed runs this long |
 | `git_cache_idle_days` | 1 | Keep a target's copy of a project's Git history this long after its last commit run |
 | `summary_retention_days` | 7 | Remove the run folder |
 | `max_full_log_mb` | 100 | Cap each captured log, keeping its head and tail |
 | `backup_below_mb` | 50 | Do not back up files larger than this before overwriting them |
 | `backup_retention_days` | 3 | Remove backups and conflict copies after this |
 | `max_backup_mb` | 1024 | Remove the oldest backups beyond this total |
-| `abandon_unresolved_after_days` | 7 | Abandon a run whose completion is still unknown ([When completion is unknown](#when-completion-is-unknown)); a positive integer |
+| `abandon_unresolved_after_days` | 3 | Abandon a run whose completion is still unknown ([When completion is unknown](#when-completion-is-unknown)); a positive integer |
 
 A run folder is kept while a fence names its run. An abandoned run's folder is aged from when it was abandoned, so its summary stays for `summary_retention_days` after that. Pruning also removes the lock folders a run took for itself under `locks/project/` once they are empty and have been idle for an hour, and, after the same hour, whatever a remrun process killed while taking or dropping a lock left there; a project's own lock folder stays.
 

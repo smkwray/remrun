@@ -1409,7 +1409,7 @@ def test_a_durable_run_settles_at_twice_the_age_once_its_registry_shows_no_job(
     assert status_reads == [] and fake.cleanup_calls == 0 and pullbacks == [1]
 
 
-@pytest.mark.parametrize(("days", "abandoned"), [(13.9, False), (14, True)])
+@pytest.mark.parametrize(("days", "abandoned"), [(5.9, False), (6, True)])
 def test_an_expired_durable_run_waits_twice_as_long_and_resume_is_the_way_sooner(
     durable_env, monkeypatch, capsys, days, abandoned
 ):
@@ -1449,9 +1449,9 @@ def test_a_durable_fence_expires_exactly_at_twice_the_configured_age(
             record, per_run=False, reporter=Reporter(), now=created + after
         )
 
-    assert abandon(timedelta(days=14) - timedelta(seconds=1)) is None
+    assert abandon(timedelta(days=6) - timedelta(seconds=1)) is None
     assert _project_fences(durable_env["state"]) == [fence]
-    assert abandon(timedelta(days=14))["run_id"] == run_id
+    assert abandon(timedelta(days=6))["run_id"] == run_id
     assert _project_fences(durable_env["state"]) == []
 
 
@@ -1585,7 +1585,7 @@ def _registered_row(durable_env, run_id: str) -> dict:
 def test_a_durable_job_still_running_keeps_its_fence_past_twice_the_age(
     durable_env, monkeypatch, capsys, registry
 ):
-    """A durable run that detached normally, 15 days on, while its target still runs the
+    """A durable run that detached normally, 7 days on, while its target still runs the
     job. Its launch registered the job whether or not the target observes runs, so the
     registry is asked either way, and a registry that cannot be read for now proves
     nothing: the fence stays, and the next ordinary run of the project is still kept
@@ -1605,7 +1605,7 @@ def test_a_durable_job_still_running_keeps_its_fence_past_twice_the_age(
     else:
         monkeypatch.setattr(fake, "query_observed_jobs",
                             lambda **_kwargs: {"status": "ok", "jobs": [row]})
-    _clock_ahead(monkeypatch, 15)
+    _clock_ahead(monkeypatch, 7)
     fence_bytes = fence.read_bytes()
 
     assert main(["clean"]) == EXIT_OK
@@ -1616,8 +1616,8 @@ def test_a_durable_job_still_running_keeps_its_fence_past_twice_the_age(
 
 
 @pytest.mark.parametrize(("days", "registry", "end"), [
-    (29, "unreadable", "assumed after 4x, registry unavailable"),
-    (15, "read, no such job", "assumed after 2x"),
+    (13, "unreadable", "assumed after 4x, registry unavailable"),
+    (7, "read, no such job", "assumed after 2x"),
 ])
 def test_a_durable_run_settles_at_4x_if_its_registry_stays_unreadable(
     durable_env, monkeypatch, capsys, days, registry, end

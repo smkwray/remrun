@@ -176,7 +176,7 @@ coordinator = ""
 # full_log_retention_days <= failed_log_retention_days <= summary_retention_days.
 [logging]
 full_log_retention_days = 3     # ok runs: strip logs+manifests after this, keep summary.json
-failed_log_retention_days = 7   # failed/aborted runs: keep heavy artifacts this long (debug)
+failed_log_retention_days = 3   # failed/aborted runs: keep heavy artifacts this long (debug)
 summary_retention_days = 7      # delete the whole run dir (tiny summary.json) after this
 # Each target keeps a copy of the Git history of every project that sent it a commit run,
 # one per linked worktree. Remove one that no run has used for this many days (a positive
@@ -192,7 +192,7 @@ max_backup_mb = 1024            # HARD size budget for conflicts/: prune oldest 
 # twice as many for a durable run (four times while its target's job registry cannot
 # be read), remrun abandons it by itself and delivers nothing, unless its job is seen
 # running.
-abandon_unresolved_after_days = 7
+abandon_unresolved_after_days = 3
 
 [output]
 default_format = "agent-text"

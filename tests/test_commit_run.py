@@ -1517,6 +1517,22 @@ def test_an_active_tree_is_pruned_only_once_its_controller_is_gone(commit_env):
     assert _work_dirs(env) == {live_id} and set(_registry(env)) == {live_id}
 
 
+def test_an_active_tree_whose_controllers_pid_was_reused_is_pruned(commit_env):
+    """A pid outlives its process: once another process has it, the controller that was
+    seeding the tree is gone, however long the new process runs."""
+    env = commit_env
+    assert main(["run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+                 *_py("raise SystemExit(3)")]) == 3
+    (record_path,) = (env["state"] / "commit-work").glob("*/*.json")
+    record = json.loads(record_path.read_text())
+    assert record["pid"] == os.getpid() and record["start"] > 1
+    record.update(state="active", start=record["start"] - 1, created_at="2000-01-01T00:00:00Z")
+    record_path.write_text(json.dumps(record))
+    assert main(["run", "LOCAL_SIM", "--transfer", "commit", "--output", "out/", "--",
+                 *_py("print(1)")]) == EXIT_OK
+    assert _work_dirs(env) == set() and _registry(env) == {}
+
+
 def test_a_home_relative_state_root_is_resolved_before_a_removal(commit_env, monkeypatch):
     """Resume and cleanup use a transport that has not probed, so a `~` state root is
     resolved with one read-only probe before the path is checked. If it still cannot

@@ -1090,7 +1090,7 @@ def test_an_expired_unknown_completion_is_abandoned_and_the_next_run_proceeds(en
     its fence is older than [logging] abandon_unresolved_after_days, the next run of the
     project abandons it, records why in its summary, and runs. Later, resolve-unknown
     says what became of the run instead of failing on a fence that is gone."""
-    summary_path = _stale_run(env, OLD_RUN, days=7)
+    summary_path = _stale_run(env, OLD_RUN, days=3)
 
     assert main(["run", "LOCAL_SIM", "--", "python", "-c", "open('ran.txt','w')"]) == EXIT_OK
 
@@ -1112,7 +1112,7 @@ def test_an_expired_unknown_completion_is_abandoned_and_the_next_run_proceeds(en
 
 
 def test_an_unexpired_unknown_completion_still_blocks_and_says_when_it_expires(env, capsys):
-    summary_path = _stale_run(env, OLD_RUN, days=6.9)
+    summary_path = _stale_run(env, OLD_RUN, days=2.9)
     fence = unknown_completion_hazard_path("proj1")
     fence_bytes, summary_bytes = fence.read_bytes(), summary_path.read_bytes()
 
@@ -1122,8 +1122,8 @@ def test_an_unexpired_unknown_completion_still_blocks_and_says_when_it_expires(e
     err = capsys.readouterr().err
     assert "unknown_completion_hazard" in err and "stale_run" not in err
     assert f"remrun resolve-unknown {OLD_RUN} --confirmed-ended" in err
-    assert ("once 7 days have passed since the run's fence was written, or 14 days if it "
-            "is durable (28 while its target's job registry cannot be read), remrun "
+    assert ("once 3 days have passed since the run's fence was written, or 6 days if it "
+            "is durable (12 while its target's job registry cannot be read), remrun "
             "abandons it by itself") in err
     assert (fence.read_bytes(), summary_path.read_bytes()) == (fence_bytes, summary_bytes)
 
@@ -1483,6 +1483,36 @@ def test_a_stale_grant_is_settled_before_the_next_coordinator_contact(
 
     assert released == [f"req-{OLD_RUN}"]
     assert json.loads(summary_path.read_text())["unknown_resolution"]["pending"] == []
+
+
+def test_a_dead_run_without_a_grant_is_settled_before_the_next_coordinator_contact(
+    env, monkeypatch, capsys
+):
+    """A run whose journal folder was deleted has no grant on record. Its fence still
+    keeps its work tree on the target, so it is settled like any other; the target's job
+    registry is read once for all of them, and a job it shows running is left alone."""
+    _fake_coordinator(monkeypatch, [], {"now": False})
+    monkeypatch.setattr(cli_module, "job_observation_enabled", lambda _device: True)
+    dead = [f"20260101T0000{i:02d}Z-LOCAL_SIM-proj1-aaaaaa" for i in range(3)]
+    live = "20260101T000100Z-LOCAL_SIM-proj1-bbbbbb"
+    for run_id in (*dead, live):
+        _stale_run(env, run_id, days=30, per_run=True, summary=False)
+    reads: list[str] = []
+
+    class Target:
+        def query_observed_jobs(self, **_kwargs):  # noqa: ANN003, ANN202
+            reads.append("read")
+            return {"status": "ok", "errors": [], "jobs": [{
+                "job_id": live, "project": "proj1", "target": "LOCAL_SIM",
+                "state": "RUNNING"}]}
+
+    monkeypatch.setattr(cli_module, "make_transport", lambda _device: Target())
+
+    assert main(["admit", "list"]) == EXIT_OK
+
+    left = {run_id for run_id in (*dead, live)
+            if read_unknown_completion_hazard("proj1", run_id=run_id)}
+    assert left == {live} and reads == ["read"]
 
 
 def test_owed_releases_that_keep_failing_never_starve_the_rest(env, monkeypatch, capsys):

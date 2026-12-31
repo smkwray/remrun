@@ -24,7 +24,6 @@ from functools import partial
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Iterator
 
-from ._durable_runner import pid_liveness
 from .config import RemrunConfig, work_min_free_fraction
 from .gitsync import (
     GitSyncError,
@@ -49,6 +48,7 @@ from .reconcile import PullbackResult, postrun_pullback
 from .remote.runner import INPUT_STAGED
 from .state import (
     ManifestFormatError,
+    ProjectLock,
     RetentionPolicy,
     UnknownCompletionHazardError,
     _safe_component,
@@ -59,6 +59,7 @@ from .state import (
     read_manifest,
     read_unknown_completion_hazard,
     run_dir,
+    started,
     utc_now_iso,
     write_json,
     write_manifest,
@@ -379,8 +380,9 @@ def record_work(
         "created_at": work.extra.get("created_at") or utc_now_iso(),
         "updated_at": utc_now_iso(), "state": state, "reason": reason,
         # The controller seeding the tree: until its fence is published at dispatch,
-        # this process being alive is what keeps the tree from being pruned.
-        "pid": os.getpid(),
+        # this process being alive is what keeps the tree from being pruned. Its start
+        # time tells it from a later process that was given the same pid.
+        "pid": os.getpid(), "start": started(os.getpid()),
     })
 
 
@@ -503,7 +505,7 @@ def _verdict(
     # proven gone, the tree may be mid-seed. Taking the fence before seeding instead
     # would hold the output lease through every pre-dispatch refusal, and a crash
     # there would leave it for a manual resolve-unknown; a dead pid needs no cleanup.
-    if record.get("state") == "active" and pid_liveness(record.get("pid")) is not False:
+    if record.get("state") == "active" and ProjectLock.holder_liveness(record)[0] is not False:
         return record, "seeding"
     # Any project's run on this target may own the record; its fence is checked.
     if read_unknown_completion_hazard(record["project_id"], run_id=record["run_id"]):

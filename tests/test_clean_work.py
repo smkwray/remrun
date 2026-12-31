@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import pytest
 
 import remrun.isolated as isolated
+import remrun.state as state_module
 from remrun.cli import EXIT_INFRA, EXIT_INTERNAL, EXIT_OK, main
 from remrun.config import load_config, load_retention
 from remrun.models import Device
@@ -352,7 +353,7 @@ def test_a_fence_published_as_its_controller_exits_keeps_the_tree(fleet, capsys,
     read the fence before seeing the controller gone would delete a running tree."""
     work_id = _kept_tree(fleet, "sim_a")
     record = _edit_record(fleet, "sim_a", work_id, state="active", pid=999_999)
-    real_liveness = isolated.pid_liveness
+    real_liveness = state_module.pid_liveness
 
     def dispatch_then_exit(pid):  # noqa: ANN001
         if pid == 999_999:
@@ -361,7 +362,7 @@ def test_a_fence_published_as_its_controller_exits_keeps_the_tree(fleet, capsys,
             return False
         return real_liveness(pid)
 
-    monkeypatch.setattr(isolated, "pid_liveness", dispatch_then_exit)
+    monkeypatch.setattr(state_module, "pid_liveness", dispatch_then_exit)
     code, events = _clean(capsys)
     assert code == EXIT_OK and _trees(fleet, "sim_a") == {work_id}
     assert [e["reason"] for e in _named(events, "work_kept")] == ["fenced"]

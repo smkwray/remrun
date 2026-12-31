@@ -1223,7 +1223,7 @@ class RetentionPolicy:
     full_log_days <= failed_log_days <= summary_days (the run dir can't be deleted before
     its own heavy artifacts)."""
     full_log_days: int = 3        # heavy artifacts (logs + manifests) for ok runs
-    failed_log_days: int = 7      # heavy artifacts for failed/aborted runs (debug headroom)
+    failed_log_days: int = 3      # heavy artifacts for failed/aborted runs (debug headroom)
     summary_days: int = 7         # the lightweight summary.json (run dir) lifetime
     max_log_bytes: int = 100 * 1024 * 1024
     # Conflict/backup area (rollback snapshots — full file copies, so the main growth
@@ -1231,7 +1231,7 @@ class RetentionPolicy:
     backup_below_bytes: int = 50 * 1024 * 1024   # don't snapshot files larger than this (0=unlimited)
     backup_days: int = 3                           # delete conflict/backup dirs older than this
     max_backup_bytes: int = 1024 * 1024 * 1024     # hard size budget for conflicts/ (0=unlimited)
-    abandon_unresolved_days: int = 7   # abandon a run whose completion stayed unknown this long
+    abandon_unresolved_days: int = 3   # abandon a run whose completion stayed unknown this long
     git_cache_idle_days: int = 1       # a target's copy of a project's history nothing used
 
 

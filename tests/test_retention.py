@@ -218,9 +218,9 @@ def _config(logging: dict) -> RemrunConfig:
 
 
 def test_abandon_unresolved_after_days_is_read_from_logging():
-    assert load_retention(_config({"abandon_unresolved_after_days": 3})) \
-        .abandon_unresolved_days == 3
-    assert load_retention(_config({})).abandon_unresolved_days == 7
+    assert load_retention(_config({"abandon_unresolved_after_days": 5})) \
+        .abandon_unresolved_days == 5
+    assert load_retention(_config({})).abandon_unresolved_days == 3
 
 
 @pytest.mark.parametrize("value", [0, -1, 2.5, "7", True])

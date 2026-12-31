@@ -2736,6 +2736,7 @@ def _settle_fence(
     probe: bool = True,
     dry_run: bool = False,
     now: datetime | None = None,
+    payloads: dict[str, object] | None = None,
     owned: bool = False,
 ) -> dict[str, object] | None:
     """Settle a run whose completion has stayed unknown too long, so no one has to.
@@ -2749,6 +2750,8 @@ def _settle_fence(
     grant is on another device's ledger. Returns what
     was settled (with ``dry_run``, what would be), its ``fence_cleared`` included; None
     while the fence stands untouched.
+
+    ``payloads`` shares each target's registry answer between the fences of one pass.
 
     A run that is not durable is driven by its controller, so it settles once its fence
     is ``[logging] abandon_unresolved_after_days`` (1x) old: owning its lock proves that
@@ -2830,7 +2833,7 @@ def _settle_fence(
         # fence still stands, and a job seen running now keeps it.
         answer = _registry_answer(
             run_id, project_id, target, _launch_controller(run_id, fence, durable),
-            config, ask=probe and not dry_run, durable=durable)
+            config, ask=probe and not dry_run, durable=durable, payloads=payloads)
         if answer is None:
             if dry_run:
                 reporter.event("stale_run_needs_live_check", **found)
@@ -3152,9 +3155,11 @@ def _held_command_ended(holder, config, payloads: dict[str, object]) -> bool:  #
 
 def _settle_before_admission(reporter: Reporter, config, *, limit: int = 8) -> None:  # noqa: ANN001
     """Before talking to the admission coordinator anyway, end the grants of processes that
-    died holding them (``_end_orphaned_grants``), settle up to ``limit`` expired fences
-    whose runs hold grants, then retry up to ``limit`` owed grant releases, so a
-    stale grant cannot outlast the next declared run or `remrun admit`.
+    died holding them (``_end_orphaned_grants``), settle up to ``limit`` expired fences,
+    then retry up to ``limit`` owed grant releases, so neither a stale grant nor a dead
+    run's fence, which keeps its work tree on the target, waits for someone to run
+    ``remrun clean``. A run whose journal folder was deleted has no grant on record and
+    is settled all the same. Each target's job registry is read at most once.
 
     Only fences old enough to settle (``_settles_after``) count toward the limit, and each
     bounded list is taken in turn (``_in_turn``), so runs whose locks stay busy, or whose
@@ -3182,19 +3187,21 @@ def _settle_before_admission(reporter: Reporter, config, *, limit: int = 8) -> N
             age = fence_age(fence, now)
             if age is None or age < _settles_after(run_id, days)[1]:
                 continue
-            _summary, grant, problem = _settle_records(
+            _summary, _grant, problem = _settle_records(
                 run_id, str(fence["project_id"]), str(fence["target"]))
-            if grant is not None and problem is None:
+            if problem is None:
                 due[run_id] = (fence, per_run)
         fences = _in_turn("fences", list(due), limit)
         releases = _in_turn("releases", _owed_releases(reporter), limit)
     except Exception as exc:  # noqa: BLE001
         reporter.event("stale_run_unsettled", reason=f"settling before admission: {exc}")
         return
+    payloads: dict[str, object] = {}
     for run_id in fences:
         fence, per_run = due[run_id]
         try:
-            _settle_fence(fence, per_run=per_run, reporter=reporter, config=config, now=now)
+            _settle_fence(fence, per_run=per_run, reporter=reporter, config=config, now=now,
+                          payloads=payloads)
         except Exception as exc:  # noqa: BLE001
             reporter.event("stale_run_unsettled", run_id=run_id,
                            reason=f"settling before admission: {exc}")
