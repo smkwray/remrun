@@ -3,7 +3,13 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from remrun.presence import parse_presence
+import pytest
+
+from remrun import presence as presence_mod
+from remrun.config import RemrunConfig
+from remrun.models import Device
+from remrun.presence import at_owner_cap, parse_presence
+from remrun.resource_envelope import ResourcePolicyError, parse_device_resource_policy
 
 DEVICES = ["macbox", "winbox", "tablet", "linuxbox"]
 ROUTING = """# Routing
@@ -323,3 +329,53 @@ def test_a_mistyped_directive_is_malformed_but_other_labels_are_prose():
     policy = parsed(text)
     assert policy.status == "valid", policy.detail
     assert policy.windows == parsed().windows
+
+
+CAPPED = {
+    "schema": 1, "mode": "interactive", "probe_timeout_sec": 5, "cpu_reserve_cores": 0,
+    "cpu_max_fraction": 0.8, "owner_cpu_max_fraction": 0.5, "ram_reserve_mib": 0,
+    "ram_max_fraction": 1.0, "gpu_busy_ceiling_pct": 100, "vram_reserve_mib": 0,
+    "vram_max_fraction": 1.0, "allow_static_fallback": False,
+}
+HOME = """## Owner presence
+Timezone: America/New_York
+- winbox: Mon 00:00-08:20; Mon 17:40-24:00
+
+## Owner presence overrides
+- winbox: 2027-01-18 00:00-24:00
+"""
+
+
+@pytest.mark.parametrize(("when", "routing", "share"), [
+    (datetime(2027, 1, 11, 8, 19), HOME, 0.5),
+    (datetime(2027, 1, 11, 8, 20), HOME, 0.8),
+    (datetime(2027, 1, 11, 17, 39), HOME, 0.8),
+    (datetime(2027, 1, 11, 17, 40), HOME, 0.5),
+    (datetime(2027, 1, 18, 12, 0), HOME, 0.5),  # a holiday: home on a Monday
+    (datetime(2027, 1, 11, 12, 0), HOME.replace("08:20", "8:20"), 0.5),
+    (datetime(2027, 1, 11, 12, 0), None, 0.5),
+], ids=["before-work", "left", "still-out", "back", "holiday", "malformed", "unreadable"])
+def test_the_owner_gets_half_the_cpu_back_unless_the_schedule_shows_them_away(
+    tmp_path, monkeypatch, when, routing, share,
+):
+    """Only a readable schedule that says "away" may hand out the larger share."""
+    from zoneinfo import ZoneInfo
+
+    path = tmp_path / "ROUTING.md"
+    if routing is not None:
+        path.write_text(routing, encoding="utf-8")
+    device = Device.from_mapping("winbox", {"resource_policy": CAPPED})
+    config = RemrunConfig(
+        repo_root=tmp_path, project_roots={}, devices={"winbox": device},
+        defaults={"scheduler": {"routing_file": {"default": str(path)}}},
+    )
+    monkeypatch.setattr(presence_mod, "local_now",
+                        lambda: when.replace(tzinfo=ZoneInfo("America/New_York")))
+    policy = parse_device_resource_policy(at_owner_cap(device, config).resource_policy)
+    assert policy.cpu_max_fraction == share
+
+
+def test_an_owner_cap_above_the_ordinary_one_is_refused():
+    """It would hand out more of the device exactly when its owner is using it."""
+    with pytest.raises(ResourcePolicyError, match="must not exceed"):
+        parse_device_resource_policy({**CAPPED, "owner_cpu_max_fraction": 0.9})

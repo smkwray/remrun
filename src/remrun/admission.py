@@ -41,6 +41,7 @@ from typing import Any
 from .config import RemrunConfig, admission_settings
 from .job_observation import local_device
 from .models import Device
+from .presence import at_owner_cap
 from .remote.runner import RESOURCE_KEY_RE, filesystem_probe
 from .resource_envelope import (
     MIB,
@@ -747,7 +748,7 @@ class AdmissionClient:
         with self._ledger() as ledger:
             facts = ledger.reading(device.name)
         if facts is None:
-            facts = probe_device_facts(device)
+            facts = probe_device_facts(at_owner_cap(device, self.config))
             with self._ledger() as ledger:
                 ledger.save_reading(facts)
         with self._ledger() as ledger:

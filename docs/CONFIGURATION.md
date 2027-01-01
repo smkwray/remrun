@@ -112,6 +112,18 @@ address_candidates = ["100.x.y.z", "macbox.local"]
 | `max_jobs` | `1` | Most jobs the device takes at once in fleet placement, and the cap on memory-guard leases of runs not granted their RAM by admission |
 | `perf_cores`, `eff_cores`, `ram_gb`, `vram_gb`, `tags` | | Hardware hints for placement and display |
 
+In `resource_policy`, `cpu_max_fraction` is the largest share of the device's CPU remrun hands out.
+The optional `owner_cpu_max_fraction` replaces it during the device's [owner
+presence](SCHEDULING_AND_TELEMETRY.md#owner-presence) windows, and whenever that schedule cannot be
+read; it must not be the larger of the two. Declared runs may then still go there. Running work is
+never stopped or slowed when a window opens: the lower share applies to what starts next.
+
+```toml
+[devices.winbox.resource_policy]   # with the other required keys
+cpu_max_fraction = 0.80
+owner_cpu_max_fraction = 0.50
+```
+
 A `local-sim` device needs absolute `project_root` and `state_root` paths; it runs the
 command on this machine against a separate copy of the project under its own
 `project_root`. Tables such as `memory_guard`, `resource_policy`, `cancel` and

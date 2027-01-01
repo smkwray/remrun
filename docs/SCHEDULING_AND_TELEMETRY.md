@@ -93,6 +93,11 @@ another reachable candidate remains. When that changes the pick it reports
 candidate is inside a window, the job still runs as `presence-fallback`. A named target is used
 as given, with an `owner_presence` warning.
 
+A device whose `resource_policy` sets `owner_cpu_max_fraction` is shared instead: a declared run may
+still go there during a window, within that smaller share of its CPU. An undeclared run takes no turn
+that could hold it to the share, so it keeps avoiding the device. If the schedule is not `valid`, the
+smaller share applies, because nothing shows that the owner is away.
+
 Presence never refuses work. A list item that does not parse (a numbered one included), or
 names an unknown device, or a mistyped directive, marks the whole policy `malformed`; a file
 without an `## Owner presence` section is `absent`; a file that cannot be read for any reason,
@@ -403,7 +408,8 @@ controller and process), and `--logical-thread` names the work stream when it di
   bound to that device and does not fail over, except when that device's disk is too full
   or its copy of the project conflicts with yours: nothing has started there, so the run
   gives its grant back and waits for a turn on the others. A device in an [owner
-  presence](#owner-presence) window is a candidate only when no other is reachable. A
+  presence](#owner-presence) window is a candidate only when no other is reachable, or when
+  its policy has an `owner_cpu_max_fraction`. A
   `--transfer commit` run, which works in a private tree, may also run on this controller,
   ranked like any other device. Its `resource_policy` reserve is what keeps it usable; set
   `automatic_placement = false` on its own entry to keep such runs off it.

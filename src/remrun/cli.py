@@ -71,7 +71,7 @@ from .profile import (
 from .protocol import (
     build_capabilities_document, build_error_document, format_capabilities_human,
 )
-from .presence import PresencePolicy, load_presence, local_now
+from .presence import PresencePolicy, at_owner_cap, has_owner_cap, load_presence, local_now
 from .scheduler import pick_by_load, rank_by_speed
 from .reconcile import (
     checkout_refusal, completion_manifest, estimate_push, postrun_pullback, preflight_reconcile,
@@ -1336,7 +1336,7 @@ def _resolve_targets(plan: RunPlan, target_name: str | None, sched: dict, report
     how long the job should take on each device instead of by load: admission probes a
     device's live load itself and grants only what fits. All the devices returned are
     then ones the run may wait on, so one in an owner window is among them only when
-    nothing else is reachable.
+    nothing else is reachable or its policy has an owner CPU cap.
     """
     entries: dict[str, dict] = {}
     pred_dur = (prediction or {}).get("dur_s")
@@ -1345,6 +1345,8 @@ def _resolve_targets(plan: RunPlan, target_name: str | None, sched: dict, report
     owner_until: dict[str, str] = {}
     if presence is not None and heavy:
         for device in plan.candidates:
+            if estimates is not None and has_owner_cap(device):
+                continue  # admission holds a declared run to the device's owner cap
             end = presence.window_end(device.name, now)
             if end is not None:
                 owner_until[device.name] = end.isoformat(timespec="minutes")
@@ -3580,7 +3582,8 @@ def _cmd_run(args: argparse.Namespace, reporter: Reporter, held: dict,
         resource_policy: ResourcePolicy | None = None
         if plan.workload is not None:
             try:
-                resource_policy = parse_device_resource_policy(plan.target.resource_policy)
+                resource_policy = parse_device_resource_policy(
+                    at_owner_cap(plan.target, config).resource_policy)
             except ResourcePolicyError as exc:
                 reporter.event(
                     "resource_policy_error",

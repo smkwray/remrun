@@ -416,6 +416,31 @@ def test_a_busy_fleet_never_pushes_a_run_onto_a_device_its_owner_is_using(
     assert transports["OTHER"].exec_calls >= 1 and transports["TEST"].exec_calls == 0
 
 
+@pytest.mark.parametrize(("declared", "ran_on"), [(["--cpu", "4"], "TEST"), ([], "OTHER")],
+                         ids=["declared", "undeclared"])
+def test_an_owner_capped_device_takes_only_work_that_can_be_held_to_the_cap(
+    admitted, monkeypatch, declared, ran_on,
+):
+    # The owner is at TEST, which shares half its CPU with them: 4 of 8 cores. A run that
+    # takes a turn may use those. One that declares nothing could take the whole machine.
+    from remrun.presence import PresencePolicy
+    from test_durable_run import _ranked_fakes
+
+    path = _config_path(admitted, "devices.toml")
+    path.write_text(path.read_text(encoding="utf-8").replace(
+        "[devices.TEST.resource_policy]\n",
+        "[devices.TEST.resource_policy]\nowner_cpu_max_fraction = 0.5\n"), encoding="utf-8")
+    transports = _ranked_fakes(monkeypatch)
+    monkeypatch.setattr(PresencePolicy, "window_end", lambda _self, name, now: (
+        now if name == "TEST" else None))
+    assert main(["run", "--auto", *declared, "--", sys.executable, "-c", WRITE_RAN]) == EXIT_OK
+    assert {name for name, fake in transports.items() if fake.exec_calls} == {ran_on}
+    if declared:  # and no more than the cap, though 8 cores are idle
+        assert main(["run", "TEST", "--cpu", "5", "--admission-wait", "0",
+                     "--", sys.executable, "-c", WRITE_RAN]) not in (EXIT_OK, None)
+        assert transports[ran_on].exec_calls == 1
+
+
 class _Guarded(_FakeDurableTransport):
     """A memory-guarded target that records how each reservation was asked for."""
 

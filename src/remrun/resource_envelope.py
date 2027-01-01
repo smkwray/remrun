@@ -44,6 +44,8 @@ _POLICY_KEYS = frozenset(
         "allow_static_fallback",
     }
 )
+# Replaces cpu_max_fraction while the owner may be at the device (presence.at_owner_cap).
+OWNER_CPU_KEY = "owner_cpu_max_fraction"
 
 
 class ResourcePolicyError(ValueError):
@@ -154,7 +156,7 @@ def parse_device_resource_policy(raw: Mapping[str, object] | None) -> ResourcePo
     if not isinstance(raw, Mapping):
         raise ResourcePolicyError("resource_policy must be a table")
 
-    unknown = sorted(set(raw) - _POLICY_KEYS)
+    unknown = sorted(set(raw) - _POLICY_KEYS - {OWNER_CPU_KEY})
     missing = sorted(_POLICY_KEYS - set(raw))
     if unknown:
         raise ResourcePolicyError(f"resource_policy has unknown keys: {', '.join(unknown)}")
@@ -175,6 +177,10 @@ def parse_device_resource_policy(raw: Mapping[str, object] | None) -> ResourcePo
     timeout = _number(raw["probe_timeout_sec"], "probe_timeout_sec", minimum=0, strict=True)
     cpu_reserve = _number(raw["cpu_reserve_cores"], "cpu_reserve_cores", minimum=0)
     cpu_fraction = _fraction(raw["cpu_max_fraction"], "cpu_max_fraction")
+    if OWNER_CPU_KEY in raw and _fraction(raw[OWNER_CPU_KEY], OWNER_CPU_KEY) > cpu_fraction:
+        raise ResourcePolicyError(
+            f"resource_policy.{OWNER_CPU_KEY} must not exceed cpu_max_fraction"
+        )
     ram_reserve_mib = _integer(raw["ram_reserve_mib"], "ram_reserve_mib", minimum=0)
     ram_fraction = _fraction(raw["ram_max_fraction"], "ram_max_fraction")
     gpu_ceiling = _number(

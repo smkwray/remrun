@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .config import RemrunConfig, current_os_key, expand_path, scheduler_config
+from .models import Device
+from .resource_envelope import OWNER_CPU_KEY
 
 SECTION = "owner presence"
 OVERRIDES = "owner presence overrides"
@@ -265,3 +267,23 @@ def load_presence(config: RemrunConfig) -> PresencePolicy:
         # Every failure to read is unavailable, a path holding NUL (a ValueError) included.
         return PresencePolicy("unavailable", str(path) if path is not None else raw, str(exc))
     return parse_presence(text, devices=list(config.devices), source=str(path))
+
+
+def has_owner_cap(device: Device) -> bool:
+    return isinstance(device.resource_policy, dict) and OWNER_CPU_KEY in device.resource_policy
+
+
+def at_owner_cap(device: Device, config: RemrunConfig) -> Device:
+    """``device`` with its owner CPU cap in force, when it has one and the owner may be there.
+
+    A schedule that cannot be read does not show that the owner is away, so it counts as
+    being there: the lower cap still admits work.
+    """
+    if not has_owner_cap(device):
+        return device
+    presence = load_presence(config)
+    if presence.status == "valid" and presence.window_end(device.name, local_now()) is None:
+        return device
+    policy = {**device.resource_policy,
+              "cpu_max_fraction": device.resource_policy[OWNER_CPU_KEY]}
+    return replace(device, resource_policy=policy)
